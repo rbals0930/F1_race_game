@@ -6,7 +6,7 @@ export interface CarState {
   x: number;
   y: number;
   z: number;
-  yaw: number; // radians, 0 = +Z, positive turns right/clockwise? Let's define forward = (sin(yaw), 0, cos(yaw))
+  yaw: number; // radians, forward = (sin(yaw), 0, cos(yaw))
   pitch: number;
   vx: number;
   vz: number;
@@ -48,13 +48,15 @@ const SURFACE_PHYSICS: Record<
   gravel: { grip: 0.4, dragMult: 5.5, maxSpeedMult: 0.42 },
 };
 
-// 8-speed F1-style gear speed tops (m/s)
-const GEAR_TOP_SPEEDS = [0, 26, 36, 47, 58, 69, 79, 87, 94];
+// 8-speed F1-style gear speed tops (m/s) & torque multipliers
+const GEAR_TOP_SPEEDS = [0, 27, 38, 49, 60, 71, 80, 88, 93];
+const GEAR_TORQUE_MULT = [0, 1.32, 1.18, 1.08, 1.0, 0.92, 0.85, 0.78, 0.72];
 
 export class CarPhysics {
   private readonly track: TrackSpline;
   public state: CarState;
   private lapArmed = false;
+  private revLimiterPhase = 0;
 
   constructor(track: TrackSpline) {
     this.track = track;
@@ -144,8 +146,23 @@ export class CarPhysics {
     this.state.rpm = 4200;
   }
 
+  private computeRpm(gear: number, forwardSpeed: number, throttle: number): number {
+    if (gear <= 0) {
+      return Math.min(13500, 4200 + throttle * 7500);
+    }
+    const low = gear === 1 ? 0 : GEAR_TOP_SPEEDS[gear - 1] * 0.68;
+    const high = GEAR_TOP_SPEEDS[gear];
+    const frac = Math.max(0, Math.min(1.04, (Math.abs(forwardSpeed) - low) / (high - low)));
+    let rpm = 4800 + frac * 8400 + throttle * 300;
+    if (rpm >= 13350 && throttle > 0.2) {
+      rpm = 13300 + Math.sin(this.revLimiterPhase) * 200;
+    }
+    return Math.min(13500, Math.max(4000, rpm));
+  }
+
   public step(dt: number, input: ControlInput): void {
     const s = this.state;
+    this.revLimiterPhase = (this.revLimiterPhase + dt * 65) % (Math.PI * 2);
 
     if (input.gearModeTogglePressed) {
       s.autoGear = !s.autoGear;
@@ -155,16 +172,6 @@ export class CarPhysics {
       return;
     }
 
-    // Manual shifting if enabled
-    if (!s.autoGear) {
-      if (input.shiftUpPressed && s.gear < 8) {
-        s.gear = s.gear === 0 ? 1 : s.gear + 1;
-      }
-      if (input.shiftDownPressed && s.gear > -1) {
-        s.gear = s.gear === 1 && s.forwardSpeed < 3 ? -1 : Math.max(1, s.gear - 1);
-      }
-    }
-
     const proj = this.track.projectPoint(s.x, s.z, s.splineIndex);
     s.splineIndex = proj.sampleIndex;
     s.surface = proj.surface;
@@ -172,70 +179,118 @@ export class CarPhysics {
     s.inTrackLimits = proj.inTrackLimits;
 
     const surfaceMod = SURFACE_PHYSICS[proj.surface];
-    const forwardX = Math.sin(s.yaw);
-    const forwardZ = Math.cos(s.yaw);
-    const rightX = Math.cos(s.yaw);
-    const rightZ = -Math.sin(s.yaw);
 
-    let vForward = s.vx * forwardX + s.vz * forwardZ;
-    let vLateral = s.vx * rightX + s.vz * rightZ;
+    // Pre-yaw basis (Three.js right-handed Y-up: forward = (sin(yaw), cos(yaw)), right = (-cos(yaw), sin(yaw)))
+    const prevForwardX = Math.sin(s.yaw);
+    const prevForwardZ = Math.cos(s.yaw);
+    const prevForwardSpeed = s.vx * prevForwardX + s.vz * prevForwardZ;
 
-    // Auto gearbox + reverse handling
-    if (s.autoGear) {
-      if (input.brake > 0.25 && vForward <= 1.0 && input.throttle < 0.1) {
+    // 1. Gearbox handling (Manual with downshift protection / Auto)
+    if (!s.autoGear) {
+      if (input.shiftUpPressed && s.gear < 8) {
+        s.gear = s.gear === 0 ? 1 : s.gear + 1;
+      }
+      if (input.shiftDownPressed && s.gear > -1) {
+        if (s.gear === 1 && prevForwardSpeed < 3) {
+          s.gear = -1;
+        } else if (s.gear >= 2) {
+          // F1 downshift protection: prevent catastrophic over-rev above 103% of lower gear's redline
+          const maxSafeDownshiftSpeed = GEAR_TOP_SPEEDS[s.gear - 1] * 1.03;
+          if (prevForwardSpeed <= maxSafeDownshiftSpeed) {
+            s.gear -= 1;
+          }
+        }
+      }
+    } else {
+      if (input.brake > 0.25 && prevForwardSpeed <= 1.0 && input.throttle < 0.1) {
         s.gear = -1;
       } else if (s.gear === -1 && input.throttle > 0.15) {
         s.gear = 1;
       } else if (s.gear >= 1) {
-        while (s.gear < 8 && vForward > GEAR_TOP_SPEEDS[s.gear] * 0.92) {
+        while (s.gear < 8 && prevForwardSpeed > GEAR_TOP_SPEEDS[s.gear] * 0.94) {
           s.gear++;
         }
-        while (s.gear > 1 && vForward < GEAR_TOP_SPEEDS[s.gear - 1] * 0.72) {
+        while (s.gear > 1 && prevForwardSpeed < GEAR_TOP_SPEEDS[s.gear - 1] * 0.7) {
           s.gear--;
         }
       }
     }
 
-    // Longitudinal acceleration / braking (Simcade with Auto ABS & TCS)
-    const speedRatio = Math.min(1, Math.max(0, Math.abs(vForward) / 92));
-    const baseMaxAccel = 22.5 * (1 - 0.52 * speedRatio); // F1 brutal low-speed launch, tapering at 320 km/h
-    const gearFactor = s.gear > 0 ? 1.0 : 0.65;
+    // 2. Steering & Yaw update first so world momentum projects naturally into lateral slip
+    const speedRatio = Math.min(1, Math.max(0, Math.abs(prevForwardSpeed) / 93));
+    const steerDir = Math.abs(prevForwardSpeed) > 0.2 ? Math.sign(prevForwardSpeed) : 1;
+    s.steerAngle = input.steer * 0.42;
+
+    const speedTurnFactor = Math.min(1, Math.abs(prevForwardSpeed) / 9.5);
+    const highSpeedStability = 1.0 - 0.34 * speedRatio;
+    const maxYawRate = 2.05 * surfaceMod.grip * highSpeedStability;
+    const yawDelta = -input.steer * steerDir * maxYawRate * speedTurnFactor * dt;
+    s.yaw += yawDelta;
+
+    const nForwardX = Math.sin(s.yaw);
+    const nForwardZ = Math.cos(s.yaw);
+    const nRightX = -Math.cos(s.yaw);
+    const nRightZ = Math.sin(s.yaw);
+
+    // Project existing world velocity onto updated car frame (real momentum-based lateral slip)
+    let vForward = s.vx * nForwardX + s.vz * nForwardZ;
+    let vLateral = s.vx * nRightX + s.vz * nRightZ;
+
+    // 3. RPM & Gear-Ratio Longitudinal Physics (Torque Curve + Rev Limiter + Engine Braking)
+    const preStepRpm = this.computeRpm(s.gear, vForward, input.throttle);
+    const rpmNorm = Math.max(0, Math.min(1, (preStepRpm - 4500) / 8800));
+    const powerBand = 0.65 + 0.35 * Math.sin(rpmNorm * Math.PI * 0.85);
+    const baseMaxAccel = 16.0 * (1 - 0.32 * speedRatio);
 
     let accelCmd = 0;
     if (s.gear === -1) {
       if (input.brake > 0.05) {
-        accelCmd = -12 * input.brake; // reverse thrust
+        accelCmd = -12 * input.brake;
       } else if (input.throttle > 0.05) {
         accelCmd = 18 * input.throttle;
       }
-    } else {
-      // Auto TCS limits excess wheelspin off-track
+    } else if (s.gear >= 1) {
+      const gearMult = GEAR_TORQUE_MULT[s.gear];
+      const gearTop = GEAR_TOP_SPEEDS[s.gear];
       const tcsScale = 0.65 + 0.35 * surfaceMod.grip;
-      accelCmd += input.throttle * baseMaxAccel * gearFactor * tcsScale;
 
+      if (vForward >= gearTop) {
+        // Per-gear rev-limiter: cut throttle thrust & gently bleed excess speed
+        accelCmd -= 6.0 * (vForward - gearTop);
+      } else {
+        accelCmd += input.throttle * baseMaxAccel * gearMult * powerBand * tcsScale;
+      }
+
+      // Engine braking when off throttle
+      if (input.throttle < 0.05 && vForward > 1.0) {
+        const engineBrake = (1.6 + 2.4 * rpmNorm) * (1 + (8 - s.gear) * 0.06);
+        accelCmd -= engineBrake;
+      }
+
+      // Auto ABS braking
       if (input.brake > 0.01) {
         if (vForward > 0.5) {
-          // Auto ABS braking scaled by surface grip
           const brakeDecel = 36.0 * (0.55 + 0.45 * surfaceMod.grip);
           accelCmd -= input.brake * brakeDecel;
-        } else if (!s.autoGear && s.gear === -1) {
-          accelCmd -= input.brake * 12;
         } else {
           vForward = Math.max(0, vForward);
         }
       }
     }
 
-    // Aerodynamic drag + rolling resistance
-    const aeroDrag = 0.0029 * vForward * Math.abs(vForward) * surfaceMod.dragMult;
-    const rollingDrag = (0.35 + 0.025 * Math.abs(vForward)) * surfaceMod.dragMult;
-    const slopeGravity = -9.81 * proj.slope * Math.cos(s.yaw - Math.atan2(proj.sample.tangent.x, proj.sample.tangent.z));
+    // Aerodynamic drag + rolling resistance + track slope gravity
+    const aeroDrag = 0.00062 * vForward * Math.abs(vForward) * surfaceMod.dragMult;
+    const rollingDrag = (0.35 + 0.015 * Math.abs(vForward)) * surfaceMod.dragMult;
+    const slopeGravity =
+      -9.81 *
+      proj.slope *
+      Math.cos(s.yaw - Math.atan2(proj.sample.tangent.x, proj.sample.tangent.z));
 
     const netLongAccel =
       accelCmd - aeroDrag - Math.sign(vForward) * rollingDrag + slopeGravity;
     vForward += netLongAccel * dt;
 
-    // Clamp top speed on off-track surfaces and reverse
+    // Off-track surface speed cap & reverse clamp
     const maxForward = 91.5 * surfaceMod.maxSpeedMult; // ~329 km/h on asphalt
     if (vForward > maxForward) {
       vForward += (maxForward - vForward) * Math.min(1, dt * 3.5);
@@ -245,44 +300,18 @@ export class CarPhysics {
       vForward = 0;
     }
 
-    // Steering & Simcade yaw dynamics
-    // Note: in right-handed (X, Y, Z) where yaw=0 faces +Z, right vector is (-cos(yaw), sin(yaw)) or check cross:
-    // Forward = (sin(yaw), cos(yaw)). Turning right (+steer) means yaw decreases!
-    // Let's verify: yaw=0 -> forward=(0, 1). Turn right (+X) -> sin(yaw)>0 -> yaw increases!
-    // Wait: if forward=(sin(yaw), cos(yaw)), at yaw=+0.1, sin(0.1)>0 (+X), cos(0.1)>0 (+Z).
-    // From +Z looking forward in Three.js (+Y up), +X is LEFT!
-    // Let's check carefully: in Three.js, camera looking toward +Z with +Y up has +X to the LEFT!
-    // Verify: forward=(0,0,1), up=(0,1,0). right = forward x up = (0,0,1) x (0,1,0) = (-1, 0, 0).
-    // Yes! (-1, 0, 0) is right when facing +Z!
-    // So decreasing yaw (negative yaw change) turns RIGHT, increasing yaw turns LEFT.
-    const steerDir = Math.abs(vForward) > 0.2 ? Math.sign(vForward) : 1;
-    s.steerAngle = input.steer * 0.42;
+    // 4. Lateral tire grip dampening (surface grip + high-speed aero downforce bonus)
+    const lateralStiffness = 24.0 * surfaceMod.grip * (0.9 + 0.25 * speedRatio);
+    vLateral *= Math.exp(-lateralStiffness * dt);
 
-    const speedTurnFactor = Math.min(1, Math.abs(vForward) / 9.5);
-    const highSpeedStability = 1.0 - 0.32 * speedRatio;
-    const maxYawRate = 2.05 * surfaceMod.grip * highSpeedStability;
-    const yawDelta = -input.steer * steerDir * maxYawRate * speedTurnFactor * dt;
-    s.yaw += yawDelta;
-
-    // Lateral tire grip (absorbs lateral velocity smoothly, leaves slight simcade slip)
-    const lateralStiffness = 10.5 * surfaceMod.grip;
-    const corneringSlipAdd = -input.steer * Math.abs(vForward) * 0.055 * (1.2 - surfaceMod.grip);
-    vLateral = (vLateral + corneringSlipAdd) * Math.exp(-lateralStiffness * dt);
-
-    // Reconstruct world velocity using updated yaw
-    const nForwardX = Math.sin(s.yaw);
-    const nForwardZ = Math.cos(s.yaw);
-    // Right vector in Three.js (+Y up): forward x up = (-cos(yaw), sin(yaw))
-    const nRightX = -Math.cos(s.yaw);
-    const nRightZ = Math.sin(s.yaw);
-
+    // Reconstruct world velocity
     s.vx = nForwardX * vForward + nRightX * vLateral;
     s.vz = nForwardZ * vForward + nRightZ * vLateral;
 
     s.x += s.vx * dt;
     s.z += s.vz * dt;
 
-    // Re-project for elevation, pitch, and guardrail bounds
+    // 5. Post-step projection for elevation, pitch, and guardrail boundary
     const postProj = this.track.projectPoint(s.x, s.z, s.splineIndex);
     s.splineIndex = postProj.sampleIndex;
     s.y = postProj.groundY;
@@ -290,14 +319,12 @@ export class CarPhysics {
       nForwardX * postProj.sample.tangent.x + nForwardZ * postProj.sample.tangent.z;
     s.pitch = Math.atan(postProj.slope * alignDot);
 
-    // Soft guardrail boundary at +/- 18.5m
     const barrierLimit = 18.5;
     if (Math.abs(postProj.lateralOffset) > barrierLimit) {
       const sign = Math.sign(postProj.lateralOffset);
       const excess = Math.abs(postProj.lateralOffset) - barrierLimit;
       s.x -= postProj.sample.right.x * sign * excess;
       s.z -= postProj.sample.right.z * sign * excess;
-      // Dampen velocity along wall normal & slight scrape speed loss
       s.vx *= 0.82;
       s.vz *= 0.82;
     }
@@ -308,26 +335,15 @@ export class CarPhysics {
     s.throttle = input.throttle;
     s.brake = input.brake;
     s.wheelSpinAngle = (s.wheelSpinAngle + (vForward / 0.33) * dt) % (Math.PI * 2);
+    s.rpm = this.computeRpm(s.gear, vForward, input.throttle);
 
-    // Compute RPM based on current gear & speed
-    if (s.gear <= 0) {
-      s.rpm = 4200 + input.throttle * 7500;
-    } else {
-      const low = s.gear === 1 ? 0 : GEAR_TOP_SPEEDS[s.gear - 1] * 0.68;
-      const high = GEAR_TOP_SPEEDS[s.gear];
-      const frac = Math.max(0, Math.min(1, (Math.abs(vForward) - low) / (high - low)));
-      s.rpm = 4800 + frac * 8400 + input.throttle * 300;
-    }
-    s.rpm = Math.min(13500, Math.max(4000, s.rpm));
+    // Real slip-angle audio signal
+    const slipAngleRad = Math.atan2(Math.abs(vLateral), Math.max(8, Math.abs(vForward)));
+    s.slipRatio =
+      s.speedMps > 8 ? Math.min(1, Math.max(0, (slipAngleRad - 0.035) / 0.12)) : 0;
+    s.kerbIntensity =
+      s.surface === 'kerb' && s.speedMps > 6 ? Math.min(1, s.speedMps / 45) : 0;
 
-    // Audio telemetry signals
-    s.slipRatio = Math.min(
-      1,
-      Math.max(0, (Math.abs(vLateral) - 2.2) / 10.0) * (s.speedMps > 8 ? 1 : 0)
-    );
-    s.kerbIntensity = s.surface === 'kerb' && s.speedMps > 6 ? Math.min(1, s.speedMps / 45) : 0;
-
-    // Lap & sector timing
     this.updateLapTiming(dt, postProj.t);
   }
 
