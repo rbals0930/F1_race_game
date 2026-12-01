@@ -3,13 +3,150 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>IMOLA GP — 3D F1 Simcade Prototype</title>
+    <title>APEX GP — IMOLA 3D F1 Simcade</title>
   </head>
   <body>
     <div id="app">
       <canvas id="game-canvas"></canvas>
 
-      <div id="hud">
+      <!-- Main Menu / Lobby / Solo / Garage Overlay -->
+      <div id="menu-overlay">
+        <!-- 1. Main Lobby View -->
+        <div class="menu-view" id="view-lobby">
+          <div class="lobby-panel">
+            <div class="brand-header">
+              <span class="brand-tag">SIMCADE F1 · WEB 3D</span>
+              <h1 class="brand-title">APEX <span>GP</span></h1>
+              <p class="brand-sub">Autodromo Internazionale Enzo e Dino Ferrari — IMOLA</p>
+            </div>
+
+            <div class="selected-banner" id="lobby-selected-banner">
+              <div class="selected-swatch" id="lobby-selected-swatch"></div>
+              <div class="selected-info">
+                <span class="label">SELECTED ENTRY</span>
+                <strong id="lobby-selected-team">Papaya Apex GP</strong>
+                <span class="selected-driver" id="lobby-selected-driver">#4 Landon North (NRT)</span>
+              </div>
+            </div>
+
+            <nav class="lobby-nav">
+              <button type="button" class="menu-btn primary" id="btn-menu-solo">
+                <span class="menu-btn-title">솔로 (SOLO)</span>
+                <span class="menu-btn-desc">개인 랩타임 · AI 퀵 레이스 · AI 풀 레이스</span>
+              </button>
+
+              <button type="button" class="menu-btn" id="btn-menu-multi">
+                <div class="menu-btn-head">
+                  <span class="menu-btn-title">멀티 (MULTIPLAYER)</span>
+                  <span class="soon-badge">예정</span>
+                </div>
+                <span class="menu-btn-desc">온라인 매치 &amp; 친구와 커스텀 룸</span>
+              </button>
+
+              <button type="button" class="menu-btn" id="btn-menu-garage">
+                <span class="menu-btn-title">개러지 (GARAGE)</span>
+                <span class="menu-btn-desc">11개 팀 차량 스펙 · 드라이버 · 리버리 선택</span>
+              </button>
+
+              <button type="button" class="menu-btn" id="btn-menu-settings">
+                <span class="menu-btn-title">세팅 (SETTINGS)</span>
+                <span class="menu-btn-desc">조작 키 설정 · 변속/보조 옵션</span>
+              </button>
+            </nav>
+          </div>
+        </div>
+
+        <!-- 2. Solo Mode Selection View -->
+        <div class="menu-view hidden" id="view-solo">
+          <div class="lobby-panel solo-panel">
+            <div class="subview-header">
+              <button type="button" class="back-btn" id="btn-solo-back">← 로비</button>
+              <div>
+                <span class="label">SOLO PLAY</span>
+                <h2>솔로 모드 선택</h2>
+              </div>
+            </div>
+
+            <div class="solo-cards">
+              <button type="button" class="menu-btn primary" id="btn-solo-timetrial">
+                <div class="menu-btn-head">
+                  <span class="menu-btn-title">개인 랩타임 (TIME TRIAL)</span>
+                  <span class="live-badge">PLAYABLE</span>
+                </div>
+                <span class="menu-btn-desc">Imola 서킷 단독 주행 · S1/S2/S3 및 베스트 랩 기록</span>
+              </button>
+
+              <button type="button" class="menu-btn" id="btn-solo-quick">
+                <div class="menu-btn-head">
+                  <span class="menu-btn-title">AI 퀵 레이스 (QUICK RACE)</span>
+                  <span class="soon-badge">Phase 2 예정</span>
+                </div>
+                <span class="menu-btn-desc">원샷 퀄리파잉 → 22대 그리드 스타트 · 21랩(1/3)</span>
+              </button>
+
+              <button type="button" class="menu-btn" id="btn-solo-full">
+                <div class="menu-btn-head">
+                  <span class="menu-btn-title">AI 풀 레이스 (FULL RACE)</span>
+                  <span class="soon-badge">Phase 3 예정</span>
+                </div>
+                <span class="menu-btn-desc">Q1/Q2/Q3 → 63랩 · S/M/H 타이어 피트스톱 · 풀 플래그</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. Garage (11 Teams & Drivers) View -->
+        <div class="menu-view hidden" id="view-garage">
+          <div class="garage-layout">
+            <div class="garage-left">
+              <div class="subview-header">
+                <button type="button" class="back-btn" id="btn-garage-back">← 로비</button>
+                <div>
+                  <span class="label">CONSTRUCTORS · 11 TEAMS</span>
+                  <h2>개러지 (GARAGE)</h2>
+                </div>
+              </div>
+              <div class="team-list" id="garage-team-list"></div>
+            </div>
+
+            <div class="garage-right">
+              <div class="garage-detail-card">
+                <div class="garage-team-head">
+                  <div class="team-color-bars">
+                    <span class="swatch-primary" id="garage-swatch-primary"></span>
+                    <span class="swatch-secondary" id="garage-swatch-secondary"></span>
+                  </div>
+                  <div>
+                    <span class="label">CONSTRUCTOR</span>
+                    <h3 id="garage-team-name">Papaya Apex GP</h3>
+                  </div>
+                </div>
+
+                <div class="garage-section">
+                  <span class="label">DRIVER SELECTION</span>
+                  <div class="driver-chips" id="garage-driver-chips"></div>
+                </div>
+
+                <div class="garage-section">
+                  <span class="label">CAR PERFORMANCE</span>
+                  <div class="stat-bars" id="garage-stat-bars"></div>
+                </div>
+
+                <div class="garage-actions">
+                  <button type="button" class="hud-btn" id="btn-garage-confirm">선택 완료 · 로비</button>
+                  <button type="button" class="hud-btn active" id="btn-garage-race">바로 랩타임 시작 →</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Toast notification for upcoming modes -->
+        <div class="menu-toast hidden" id="menu-toast"></div>
+      </div>
+
+      <!-- In-Game HUD (hidden until entering race) -->
+      <div id="hud" class="hidden">
         <!-- Top-Left: Circuit, Lap & Sector Timings -->
         <div class="hud-panel hud-top-left">
           <div class="circuit-header">
@@ -98,27 +235,28 @@
             <button type="button" class="hud-btn" id="btn-mute">AUDIO ON</button>
             <button type="button" class="hud-btn" id="btn-reset">RESET [R]</button>
             <button type="button" class="hud-btn" id="btn-keys">KEYS [ESC]</button>
+            <button type="button" class="hud-btn" id="btn-lobby">LOBBY</button>
           </div>
         </div>
 
         <!-- Start / Controls Hint Banner -->
         <div class="controls-hint" id="controls-hint"></div>
+      </div>
 
-        <!-- Keybind Settings Modal -->
-        <div class="modal-backdrop hidden" id="settings-modal">
-          <div class="modal-card">
-            <div class="modal-header">
-              <h2>조작 키 설정 (KEY BINDINGS)</h2>
-              <button type="button" class="modal-close" id="btn-settings-close">✕</button>
-            </div>
-            <p class="modal-desc">
-              변경할 항목의 버튼을 누른 뒤 새 키를 입력하세요. 중복되는 키는 서로 자동 교체됩니다.
-            </p>
-            <div class="keybind-list" id="keybind-list"></div>
-            <div class="modal-footer">
-              <button type="button" class="hud-btn" id="btn-keys-default">기본값 복원</button>
-              <button type="button" class="hud-btn active" id="btn-keys-done">완료 [ESC]</button>
-            </div>
+      <!-- Keybind Settings Modal (shared by Lobby & In-Game HUD) -->
+      <div class="modal-backdrop hidden" id="settings-modal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <h2>조작 키 설정 (KEY BINDINGS)</h2>
+            <button type="button" class="modal-close" id="btn-settings-close">✕</button>
+          </div>
+          <p class="modal-desc">
+            변경할 항목의 버튼을 누른 뒤 새 키를 입력하세요. 중복되는 키는 서로 자동 교체됩니다.
+          </p>
+          <div class="keybind-list" id="keybind-list"></div>
+          <div class="modal-footer">
+            <button type="button" class="hud-btn" id="btn-keys-default">기본값 복원</button>
+            <button type="button" class="hud-btn active" id="btn-keys-done">완료 [ESC]</button>
           </div>
         </div>
       </div>

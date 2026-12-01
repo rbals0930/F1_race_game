@@ -5,6 +5,7 @@ export interface CarVisuals {
   frontLeftPivot: THREE.Group;
   frontRightPivot: THREE.Group;
   wheels: THREE.Mesh[];
+  setLivery: (primaryHex: string, secondaryHex: string) => void;
   updatePose: (
     x: number,
     y: number,
@@ -132,6 +133,10 @@ export function buildCarVisuals(primaryHex: string, secondaryHex: string): CarVi
     frontLeftPivot,
     frontRightPivot,
     wheels,
+    setLivery: (nextPrimaryHex, nextSecondaryHex) => {
+      primaryMat.color.set(nextPrimaryHex);
+      secondaryMat.color.set(nextSecondaryHex);
+    },
     updatePose: (x, y, z, yaw, pitch, steerAngle, wheelSpinAngle) => {
       root.position.set(x, y, z);
       root.rotation.y = yaw;

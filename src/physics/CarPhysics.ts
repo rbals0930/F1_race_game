@@ -1,6 +1,6 @@
 import type { ControlInput } from '../input/InputManager';
 import { TrackSpline } from '../track/TrackSpline';
-import type { SurfaceType } from '../track/types';
+import type { SurfaceType, TeamDef } from '../track/types';
 
 export interface CarState {
   x: number;
@@ -57,11 +57,22 @@ export class CarPhysics {
   public state: CarState;
   private lapArmed = false;
   private revLimiterPhase = 0;
+  private topSpeedMult = 1;
+  private accelMult = 1;
+  private corneringMult = 1;
+  private brakingMult = 1;
 
   constructor(track: TrackSpline) {
     this.track = track;
     this.state = this.createInitialState();
     this.resetToGrid();
+  }
+
+  public setCarStats(stats: TeamDef['carStats']): void {
+    this.topSpeedMult = 1 + (stats.topSpeed - 90) * 0.0045;
+    this.accelMult = 1 + (stats.acceleration - 90) * 0.008;
+    this.corneringMult = 1 + (stats.cornering - 90) * 0.007;
+    this.brakingMult = 1 + (stats.braking - 90) * 0.008;
   }
 
   private createInitialState(): CarState {
@@ -223,7 +234,7 @@ export class CarPhysics {
 
     const speedTurnFactor = Math.min(1, Math.abs(prevForwardSpeed) / 9.5);
     const highSpeedStability = 1.0 - 0.34 * speedRatio;
-    const maxYawRate = 2.05 * surfaceMod.grip * highSpeedStability;
+    const maxYawRate = 2.05 * surfaceMod.grip * highSpeedStability * this.corneringMult;
     const yawDelta = -input.steer * steerDir * maxYawRate * speedTurnFactor * dt;
     s.yaw += yawDelta;
 
@@ -240,7 +251,7 @@ export class CarPhysics {
     const preStepRpm = this.computeRpm(s.gear, vForward, input.throttle);
     const rpmNorm = Math.max(0, Math.min(1, (preStepRpm - 4500) / 8800));
     const powerBand = 0.65 + 0.35 * Math.sin(rpmNorm * Math.PI * 0.85);
-    const baseMaxAccel = 16.0 * (1 - 0.32 * speedRatio);
+    const baseMaxAccel = 16.0 * (1 - 0.32 * speedRatio) * this.accelMult;
 
     let accelCmd = 0;
     if (s.gear === -1) {
@@ -251,7 +262,8 @@ export class CarPhysics {
       }
     } else if (s.gear >= 1) {
       const gearMult = GEAR_TORQUE_MULT[s.gear];
-      const gearTop = GEAR_TOP_SPEEDS[s.gear];
+      const gearTop =
+        s.gear === 8 ? GEAR_TOP_SPEEDS[8] * this.topSpeedMult : GEAR_TOP_SPEEDS[s.gear];
       const tcsScale = 0.65 + 0.35 * surfaceMod.grip;
 
       if (vForward >= gearTop) {
@@ -270,7 +282,7 @@ export class CarPhysics {
       // Auto ABS braking
       if (input.brake > 0.01) {
         if (vForward > 0.5) {
-          const brakeDecel = 36.0 * (0.55 + 0.45 * surfaceMod.grip);
+          const brakeDecel = 36.0 * (0.55 + 0.45 * surfaceMod.grip) * this.brakingMult;
           accelCmd -= input.brake * brakeDecel;
         } else {
           vForward = Math.max(0, vForward);
@@ -291,7 +303,7 @@ export class CarPhysics {
     vForward += netLongAccel * dt;
 
     // Off-track surface speed cap & reverse clamp
-    const maxForward = 91.5 * surfaceMod.maxSpeedMult; // ~329 km/h on asphalt
+    const maxForward = 91.5 * surfaceMod.maxSpeedMult * this.topSpeedMult; // ~329 km/h baseline on asphalt
     if (vForward > maxForward) {
       vForward += (maxForward - vForward) * Math.min(1, dt * 3.5);
     }
@@ -301,7 +313,7 @@ export class CarPhysics {
     }
 
     // 4. Lateral tire grip dampening (surface grip + high-speed aero downforce bonus)
-    const lateralStiffness = 24.0 * surfaceMod.grip * (0.9 + 0.25 * speedRatio);
+    const lateralStiffness = 24.0 * surfaceMod.grip * (0.9 + 0.25 * speedRatio) * this.corneringMult;
     vLateral *= Math.exp(-lateralStiffness * dt);
 
     // Reconstruct world velocity
@@ -319,14 +331,23 @@ export class CarPhysics {
       nForwardX * postProj.sample.tangent.x + nForwardZ * postProj.sample.tangent.z;
     s.pitch = Math.atan(postProj.slope * alignDot);
 
-    const barrierLimit = 18.5;
+    const barrierLimit = 29.5;
     if (Math.abs(postProj.lateralOffset) > barrierLimit) {
       const sign = Math.sign(postProj.lateralOffset);
       const excess = Math.abs(postProj.lateralOffset) - barrierLimit;
       s.x -= postProj.sample.right.x * sign * excess;
       s.z -= postProj.sample.right.z * sign * excess;
-      s.vx *= 0.82;
-      s.vz *= 0.82;
+
+      // Remove outward velocity into barrier while preserving smooth tangential slide
+      const normX = postProj.sample.right.x * sign;
+      const normZ = postProj.sample.right.z * sign;
+      const vOut = s.vx * normX + s.vz * normZ;
+      if (vOut > 0) {
+        s.vx -= normX * vOut;
+        s.vz -= normZ * vOut;
+      }
+      s.vx *= 0.95;
+      s.vz *= 0.95;
     }
 
     s.forwardSpeed = vForward;

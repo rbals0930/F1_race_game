@@ -164,7 +164,16 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
   ground.position.set(0, -0.55, 0);
   group.add(ground);
 
-  // 2. Runoff grass / gravel shoulders flanking the track (+/- 20m)
+  // Helper to cap inward shoulder/embankment width on tight curves so meshes never fold over
+  const safeOuterDist = (s: TrackSample, sideSign: number, desired: number): number => {
+    const isInside =
+      (sideSign < 0 && s.curvature > 0) || (sideSign > 0 && s.curvature < 0);
+    if (!isInside) return desired;
+    const minRadiusCap = 0.72 / Math.max(Math.abs(s.curvature), 1e-4);
+    return Math.min(desired, Math.max(12, minRadiusCap));
+  };
+
+  // 2. Runoff grass / gravel shoulders flanking the track (widened to +/- 31m)
   const runoffColor = (s: TrackSample, side: 'left' | 'right'): THREE.Color => {
     const type = side === 'left' ? s.runoffLeft : s.runoffRight;
     return type === 'gravel' ? new THREE.Color(0xc2a878) : new THREE.Color(0x356933);
@@ -174,7 +183,7 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
     samples,
     'left',
     (s) => s.widthLeft + 0.1,
-    () => 21,
+    (s) => safeOuterDist(s, -1, 31),
     () => true,
     0.01,
     (s) => runoffColor(s, 'left')
@@ -183,12 +192,46 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
     samples,
     'right',
     (s) => s.widthRight + 0.1,
-    () => 21,
+    (s) => safeOuterDist(s, 1, 31),
     () => true,
     0.01,
     (s) => runoffColor(s, 'right')
   );
   group.add(leftShoulder, rightShoulder);
+
+  // 2.5 Sloped Roadbed Embankments (connects elevated track sections cleanly to base terrain)
+  const buildEmbankment = (sideSign: number) => {
+    const n = samples.length;
+    const pos: number[] = [];
+    const idx: number[] = [];
+    for (let i = 0; i <= n; i++) {
+      const s = samples[i % n];
+      const innerDist = safeOuterDist(s, sideSign, 30.8) * sideSign;
+      const outerDist = safeOuterDist(s, sideSign, 52.0) * sideSign;
+      const ix = s.position.x + s.right.x * innerDist;
+      const iz = s.position.z + s.right.z * innerDist;
+      const ox = s.position.x + s.right.x * outerDist;
+      const oz = s.position.z + s.right.z * outerDist;
+      pos.push(ix, s.position.y + 0.005, iz, ox, -1.2, oz);
+      if (i < n) {
+        const b = i * 2;
+        if (sideSign > 0) {
+          idx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+        } else {
+          idx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
+        }
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    return new THREE.Mesh(
+      geo,
+      new THREE.MeshLambertMaterial({ color: 0x2d5a2b, flatShading: true, side: THREE.DoubleSide })
+    );
+  };
+  group.add(buildEmbankment(-1), buildEmbankment(1));
 
   // 3. Main Asphalt Strip
   const asphaltGeo = buildStripGeometry(
@@ -246,30 +289,70 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
   );
   group.add(leftKerb, rightKerb);
 
-  // 6. Outer Low-Poly Guardrails (+/- 19.5m)
+  // 6. Wide Outer Low-Poly Guardrails (+/- 30.5m), automatically omitted on tight slalom/chicane insides
   const barrierMat = new THREE.MeshLambertMaterial({
-    color: 0x94a3b8,
+    vertexColors: true,
     side: THREE.DoubleSide,
   });
+  const barrierSteel = new THREE.Color(0x94a3b8);
+  const barrierRed = new THREE.Color(0xdc2626);
+  const barrierWhite = new THREE.Color(0xf1f5f9);
+  const canPlaceWallVertex = (s: TrackSample, offsetSign: number): boolean => {
+    const isInside =
+      (offsetSign < 0 && s.curvature > 0) || (offsetSign > 0 && s.curvature < 0);
+    if (isInside && Math.abs(s.curvature) > 0.015) return false;
+
+    const wx = s.position.x + s.right.x * 30.5 * offsetSign;
+    const wz = s.position.z + s.right.z * 30.5 * offsetSign;
+    for (let j = 0; j < samples.length; j += 2) {
+      const other = samples[j].position;
+      const dx = wx - other.x;
+      const dz = wz - other.z;
+      if (dx * dx + dz * dz < 24 * 24) return false;
+    }
+    return true;
+  };
+
   const buildWall = (offsetSign: number) => {
     const n = samples.length;
     const pos: number[] = [];
+    const col: number[] = [];
     const idx: number[] = [];
-    const dist = 19.5 * offsetSign;
+    const dist = 30.5 * offsetSign;
     const height = 1.15;
-    for (let i = 0; i <= n; i++) {
-      const s = samples[i % n];
-      const wx = s.position.x + s.right.x * dist;
-      const wz = s.position.z + s.right.z * dist;
-      const wy = s.position.y;
-      pos.push(wx, wy, wz, wx, wy + height, wz);
-      if (i < n) {
-        const b = i * 2;
-        idx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
-      }
+    const valid = samples.map((s) => canPlaceWallVertex(s, offsetSign));
+
+    for (let i = 0; i < n; i++) {
+      if (!valid[i] || !valid[(i + 1) % n]) continue;
+      const s0 = samples[i];
+      const s1 = samples[(i + 1) % n];
+
+      const wx0 = s0.position.x + s0.right.x * dist;
+      const wz0 = s0.position.z + s0.right.z * dist;
+      const wx1 = s1.position.x + s1.right.x * dist;
+      const wz1 = s1.position.z + s1.right.z * dist;
+
+      const base = pos.length / 3;
+      pos.push(
+        wx0, s0.position.y, wz0,
+        wx0, s0.position.y + height, wz0,
+        wx1, s1.position.y, wz1,
+        wx1, s1.position.y + height, wz1
+      );
+
+      const isCornerBarrier = Math.abs(s0.curvature) > 0.0042;
+      const c = isCornerBarrier
+        ? Math.floor(i / 2) % 2 === 0
+          ? barrierRed
+          : barrierWhite
+        : barrierSteel;
+      col.push(c.r, c.g, c.b, c.r, c.g, c.b, c.r, c.g, c.b, c.r, c.g, c.b);
+      idx.push(base, base + 2, base + 1, base + 1, base + 2, base + 3);
     }
+
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
     geo.setIndex(idx);
     geo.computeVertexNormals();
     return new THREE.Mesh(geo, barrierMat);
@@ -279,10 +362,7 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
   // 7. Start/Finish Line + Gantry + Grandstands
   addStartFinishStructures(group, samples[0]);
 
-  // 8. Instanced Low-Poly Trees outside track perimeter
-  addLowPolyTrees(group, samples);
-
-  // 9. Dynamic Braking Line Strip
+  // 8. Dynamic Braking Line Strip
   const n = samples.length;
   const lineColors = new Float32Array((n + 1) * 2 * 3);
   const brakingGeo = buildStripGeometry(
@@ -399,68 +479,16 @@ function addStartFinishStructures(group: THREE.Group, start: TrackSample): void 
     sfGroup.add(pod, bulb);
   }
 
-  // Pit wall & Main Grandstand (right side / outside)
+  // Pit wall & Main Grandstand (behind 30.5m barrier)
   const standMat = new THREE.MeshLambertMaterial({ color: 0x475569 });
   const roofMat = new THREE.MeshLambertMaterial({ color: 0xe11d48 });
   for (let i = -1; i <= 1; i++) {
     const stand = new THREE.Mesh(new THREE.BoxGeometry(8, 7, 36), standMat);
-    stand.position.set(-28, 3.5, i * 44);
+    stand.position.set(-38, 3.5, i * 44);
     const roof = new THREE.Mesh(new THREE.BoxGeometry(10, 0.6, 37), roofMat);
-    roof.position.set(-27, 7.4, i * 44);
+    roof.position.set(-37, 7.4, i * 44);
     sfGroup.add(stand, roof);
   }
 
   group.add(sfGroup);
-}
-
-function addLowPolyTrees(group: THREE.Group, samples: TrackSample[]): void {
-  const treeCount = 260;
-  const trunkGeo = new THREE.CylinderGeometry(0.35, 0.5, 2.4, 5);
-  const trunkMat = new THREE.MeshLambertMaterial({ color: 0x5c4033 });
-  const crownGeo = new THREE.ConeGeometry(2.3, 6.2, 6);
-  const crownMat = new THREE.MeshLambertMaterial({ color: 0x1e5631 });
-
-  const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
-  const crowns = new THREE.InstancedMesh(crownGeo, crownMat, treeCount);
-  const dummy = new THREE.Object3D();
-
-  let placed = 0;
-  for (let i = 0; i < treeCount; i++) {
-    // Deterministic pseudo-random scatter along outer track perimeters
-    const sampleIdx = Math.floor(((i * 37) % samples.length));
-    const s = samples[sampleIdx];
-    const side = i % 2 === 0 ? 1 : -1;
-    const dist = 27 + ((i * 19) % 38);
-    const wx = s.position.x + s.right.x * dist * side;
-    const wz = s.position.z + s.right.z * dist * side;
-
-    // Avoid placing trees too close to another segment of the track
-    let tooClose = false;
-    for (let j = 0; j < samples.length; j += 8) {
-      const other = samples[j].position;
-      const d2 = (wx - other.x) ** 2 + (wz - other.z) ** 2;
-      if (d2 < 24 * 24) {
-        tooClose = true;
-        break;
-      }
-    }
-    if (tooClose) continue;
-
-    const scale = 0.85 + ((i * 13) % 10) * 0.06;
-    dummy.position.set(wx, s.position.y + 1.2 * scale, wz);
-    dummy.scale.setScalar(scale);
-    dummy.updateMatrix();
-    trunks.setMatrixAt(placed, dummy.matrix);
-
-    dummy.position.set(wx, s.position.y + 4.8 * scale, wz);
-    dummy.updateMatrix();
-    crowns.setMatrixAt(placed, dummy.matrix);
-    placed++;
-  }
-
-  trunks.count = placed;
-  crowns.count = placed;
-  trunks.instanceMatrix.needsUpdate = true;
-  crowns.instanceMatrix.needsUpdate = true;
-  group.add(trunks, crowns);
 }

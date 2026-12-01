@@ -37,11 +37,14 @@ export interface HudCallbacks {
   onToggleGearMode: () => void;
   onToggleMute: () => void;
   onReset: () => void;
+  onReturnToLobby: () => void;
   onBindingsChanged: (bindings: KeyBindings) => void;
   onSettingsOpenChanged: (open: boolean) => void;
+  isSettingsShortcutAllowed: () => boolean;
 }
 
 export class HudController {
+  private readonly hudRoot = document.getElementById('hud')!;
   private readonly lapEl = document.getElementById('hud-lap')!;
   private readonly currentLapEl = document.getElementById('hud-current-lap')!;
   private readonly bestLapEl = document.getElementById('hud-best-lap')!;
@@ -67,6 +70,7 @@ export class HudController {
   private readonly btnMute = document.getElementById('btn-mute')!;
   private readonly btnReset = document.getElementById('btn-reset')!;
   private readonly btnKeys = document.getElementById('btn-keys')!;
+  private readonly btnLobby = document.getElementById('btn-lobby')!;
   private readonly hintBanner = document.getElementById('controls-hint')!;
 
   private readonly settingsModal = document.getElementById('settings-modal')!;
@@ -114,6 +118,7 @@ export class HudController {
     this.btnGearMode.addEventListener('click', callbacks.onToggleGearMode);
     this.btnMute.addEventListener('click', callbacks.onToggleMute);
     this.btnReset.addEventListener('click', callbacks.onReset);
+    this.btnLobby.addEventListener('click', callbacks.onReturnToLobby);
 
     // Settings Modal Listeners
     this.btnKeys.addEventListener('click', () => this.toggleSettingsModal());
@@ -133,13 +138,19 @@ export class HudController {
 
   private onGlobalKeyDown = (e: KeyboardEvent): void => {
     if (e.code === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
       if (this.capturingAction) {
+        e.preventDefault();
+        e.stopPropagation();
         this.capturingAction = null;
         this.refreshKeybindButtons();
-      } else {
-        this.toggleSettingsModal();
+      } else if (this.settingsOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.setSettingsOpen(false);
+      } else if (this.callbacks.isSettingsShortcutAllowed()) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.setSettingsOpen(true);
       }
       return;
     }
@@ -150,6 +161,25 @@ export class HudController {
       this.assignKeyToAction(this.capturingAction, e.code);
     }
   };
+
+  public isSettingsOpen(): boolean {
+    return this.settingsOpen;
+  }
+
+  public openSettings(): void {
+    this.setSettingsOpen(true);
+  }
+
+  public setVisible(visible: boolean): void {
+    this.hudRoot.classList.toggle('hidden', !visible);
+  }
+
+  public setTeamDisplay(teamShortName: string, driverCode: string, primaryHex: string): void {
+    this.teamPillEl.textContent = `${teamShortName} · ${driverCode}`;
+    this.teamPillEl.style.borderColor = primaryHex;
+    this.teamPillEl.style.color = '#f8fafc';
+    this.teamPillEl.style.backgroundColor = `${primaryHex}44`;
+  }
 
   private toggleSettingsModal(): void {
     this.setSettingsOpen(!this.settingsOpen);

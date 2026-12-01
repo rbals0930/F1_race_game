@@ -13,6 +13,7 @@ export class AudioEngine {
   private gravelGain: GainNode | null = null;
 
   public muted = false;
+  private active = false;
   private unlocked = false;
 
   public unlock(): void {
@@ -29,7 +30,7 @@ export class AudioEngine {
 
       const ctx = new AudioCtx();
       const master = ctx.createGain();
-      master.gain.value = this.muted ? 0 : 0.25;
+      master.gain.value = this.muted || !this.active ? 0 : 0.25;
       master.connect(ctx.destination);
 
       // Engine harmonic synth
@@ -116,11 +117,21 @@ export class AudioEngine {
     }
   }
 
+  private syncMasterGain(): void {
+    if (this.masterGain && this.ctx) {
+      const target = this.muted || !this.active ? 0 : 0.25;
+      this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.03);
+    }
+  }
+
+  public setActive(active: boolean): void {
+    this.active = active;
+    this.syncMasterGain();
+  }
+
   public setMuted(muted: boolean): void {
     this.muted = muted;
-    if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(muted ? 0 : 0.25, this.ctx.currentTime, 0.03);
-    }
+    this.syncMasterGain();
   }
 
   public toggleMute(): boolean {

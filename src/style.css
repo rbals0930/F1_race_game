@@ -531,3 +531,453 @@ body,
   padding-top: 12px;
   border-top: 1px solid rgba(255, 255, 255, 0.12);
 }
+
+.hidden {
+  display: none !important;
+}
+
+/* Main Menu / Lobby / Solo / Garage Overlay */
+#menu-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(8, 12, 20, 0.84) 0%,
+    rgba(8, 12, 20, 0.48) 46%,
+    rgba(8, 12, 20, 0.12) 100%
+  );
+}
+
+.menu-view {
+  position: absolute;
+  inset: 0;
+  padding: 28px 34px;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+}
+
+.lobby-panel {
+  width: min(410px, 92vw);
+  background: rgba(12, 16, 25, 0.86);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 16px;
+  padding: 22px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+  pointer-events: auto;
+}
+
+.brand-header {
+  padding-bottom: 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.brand-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: var(--accent-orange);
+  background: rgba(255, 128, 0, 0.14);
+  border: 1px solid rgba(255, 128, 0, 0.4);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.brand-title {
+  margin-top: 8px;
+  font-size: 34px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  line-height: 1;
+}
+
+.brand-title span {
+  color: var(--accent-red);
+}
+
+.brand-sub {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.selected-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.selected-swatch {
+  width: 8px;
+  height: 36px;
+  border-radius: 4px;
+  background: var(--accent-orange);
+  flex-shrink: 0;
+}
+
+.selected-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.selected-info strong {
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.selected-driver {
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.lobby-nav,
+.solo-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.menu-btn {
+  appearance: none;
+  text-align: left;
+  width: 100%;
+  padding: 13px 15px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-main);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+}
+
+.menu-btn:hover {
+  transform: translateX(4px);
+  border-color: rgba(255, 255, 255, 0.35);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.menu-btn.primary {
+  background: linear-gradient(135deg, rgba(225, 6, 0, 0.28), rgba(255, 128, 0, 0.18));
+  border-color: rgba(255, 128, 0, 0.55);
+}
+
+.menu-btn.primary:hover {
+  border-color: var(--accent-orange);
+  background: linear-gradient(135deg, rgba(225, 6, 0, 0.38), rgba(255, 128, 0, 0.28));
+}
+
+.menu-btn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.menu-btn-title {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.menu-btn-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.soon-badge {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+}
+
+.live-badge {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.22);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.5);
+}
+
+.subview-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.subview-header h2 {
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.back-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-main);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.back-btn:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+
+/* Garage Split Layout */
+.garage-layout {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: stretch;
+  gap: 20px;
+  pointer-events: none;
+}
+
+.garage-left {
+  width: min(350px, 38vw);
+  background: rgba(12, 16, 25, 0.88);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 16px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  pointer-events: auto;
+}
+
+.team-list {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.team-item {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-main);
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.team-item:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.team-item.selected {
+  border-color: var(--accent-orange);
+  background: rgba(255, 128, 0, 0.14);
+}
+
+.team-item-bar {
+  width: 6px;
+  height: 28px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.team-item-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.team-item-name {
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.team-item-drivers {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.garage-right {
+  width: min(350px, 36vw);
+  display: flex;
+  align-items: flex-end;
+  pointer-events: none;
+}
+
+.garage-detail-card {
+  width: 100%;
+  background: rgba(12, 16, 25, 0.88);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 16px;
+  padding: 18px;
+  pointer-events: auto;
+}
+
+.garage-team-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.garage-team-head h3 {
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.team-color-bars {
+  display: flex;
+  gap: 3px;
+}
+
+.swatch-primary,
+.swatch-secondary {
+  width: 10px;
+  height: 32px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+.garage-section {
+  margin-top: 14px;
+}
+
+.driver-chips {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.driver-chip {
+  appearance: none;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-main);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.driver-chip.selected {
+  border-color: var(--accent-orange);
+  background: rgba(255, 128, 0, 0.18);
+}
+
+.driver-chip-code {
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--accent-orange);
+}
+
+.driver-chip-name {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.stat-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.stat-row {
+  display: grid;
+  grid-template-columns: 62px 1fr 28px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.stat-name {
+  color: #cbd5e1;
+  font-weight: 600;
+}
+
+.stat-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.stat-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #ff8000, #facc15);
+  transition: width 0.22s ease;
+}
+
+.stat-val {
+  text-align: right;
+  font-family: ui-monospace, Menlo, monospace;
+  font-weight: 700;
+}
+
+.garage-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.garage-actions .hud-btn {
+  padding: 9px 10px;
+  font-size: 11px;
+}
+
+/* Toast Notification */
+.menu-toast {
+  position: fixed;
+  bottom: 26px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(255, 128, 0, 0.65);
+  color: #fef3c7;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 10px 18px;
+  border-radius: 999px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  z-index: 40;
+}
