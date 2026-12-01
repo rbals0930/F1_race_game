@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>IMOLA GP — 3D F1 Simcade Prototype</title>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="game-canvas"></canvas>
+
+      <div id="hud">
+        <!-- Top-Left: Circuit, Lap & Sector Timings -->
+        <div class="hud-panel hud-top-left">
+          <div class="circuit-header">
+            <span class="badge-live">LIVE</span>
+            <span class="circuit-title">IMOLA CIRCUIT</span>
+            <span class="team-pill" id="hud-team-pill">PAPAYA APEX</span>
+          </div>
+
+          <div class="lap-row">
+            <div class="lap-box">
+              <span class="label">LAP</span>
+              <span class="value" id="hud-lap">1</span>
+            </div>
+            <div class="time-main">
+              <span class="label">CURRENT</span>
+              <span class="value mono" id="hud-current-lap">0:00.000</span>
+            </div>
+          </div>
+
+          <div class="lap-sub-row">
+            <div>
+              <span class="label">BEST</span>
+              <span class="value mono accent-purple" id="hud-best-lap">--:--.---</span>
+            </div>
+            <div>
+              <span class="label">LAST</span>
+              <span class="value mono" id="hud-last-lap">--:--.---</span>
+            </div>
+          </div>
+
+          <div class="sector-row">
+            <div class="sector-pill" id="hud-s1">S1 --.--</div>
+            <div class="sector-pill" id="hud-s2">S2 --.--</div>
+            <div class="sector-pill" id="hud-s3">S3 --.--</div>
+          </div>
+
+          <div class="surface-row">
+            <span class="label">SURFACE</span>
+            <span class="surface-badge surface-asphalt" id="hud-surface">ASPHALT</span>
+          </div>
+        </div>
+
+        <!-- Top-Right: Minimap + Camera & Input Status -->
+        <div class="hud-panel hud-top-right">
+          <div class="status-badges">
+            <span class="status-chip" id="hud-camera-badge">CAM: CHASE</span>
+            <span class="status-chip" id="hud-input-badge">KEYBOARD</span>
+          </div>
+          <canvas id="minimap-canvas" width="210" height="150"></canvas>
+        </div>
+
+        <!-- Bottom-Center: Telemetry Cluster -->
+        <div class="hud-panel hud-bottom-center">
+          <div class="rpm-leds" id="hud-rpm-leds"></div>
+
+          <div class="telemetry-main">
+            <div class="pedal-bar-wrap">
+              <span class="pedal-label">BRK</span>
+              <div class="pedal-track">
+                <div class="pedal-fill brake-fill" id="hud-brake-bar"></div>
+              </div>
+            </div>
+
+            <div class="speed-block">
+              <span class="speed-value mono" id="hud-speed">0</span>
+              <span class="speed-unit">KM/H</span>
+            </div>
+
+            <div class="gear-block">
+              <span class="gear-value mono" id="hud-gear">N</span>
+              <span class="gear-mode" id="hud-gear-mode">AUTO</span>
+            </div>
+
+            <div class="pedal-bar-wrap">
+              <span class="pedal-label">THR</span>
+              <div class="pedal-track">
+                <div class="pedal-fill throttle-fill" id="hud-throttle-bar"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="hud-actions">
+            <button type="button" class="hud-btn" id="btn-cam">CAM [C]</button>
+            <button type="button" class="hud-btn active" id="btn-line">LINE [L]</button>
+            <button type="button" class="hud-btn" id="btn-gear-mode">AUTO [M]</button>
+            <button type="button" class="hud-btn" id="btn-mute">AUDIO ON</button>
+            <button type="button" class="hud-btn" id="btn-reset">RESET [R]</button>
+            <button type="button" class="hud-btn" id="btn-keys">KEYS [ESC]</button>
+          </div>
+        </div>
+
+        <!-- Start / Controls Hint Banner -->
+        <div class="controls-hint" id="controls-hint"></div>
+
+        <!-- Keybind Settings Modal -->
+        <div class="modal-backdrop hidden" id="settings-modal">
+          <div class="modal-card">
+            <div class="modal-header">
+              <h2>조작 키 설정 (KEY BINDINGS)</h2>
+              <button type="button" class="modal-close" id="btn-settings-close">✕</button>
+            </div>
+            <p class="modal-desc">
+              변경할 항목의 버튼을 누른 뒤 새 키를 입력하세요. 중복되는 키는 서로 자동 교체됩니다.
+            </p>
+            <div class="keybind-list" id="keybind-list"></div>
+            <div class="modal-footer">
+              <button type="button" class="hud-btn" id="btn-keys-default">기본값 복원</button>
+              <button type="button" class="hud-btn active" id="btn-keys-done">완료 [ESC]</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
