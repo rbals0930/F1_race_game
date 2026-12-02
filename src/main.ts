@@ -3,6 +3,9 @@ import * as THREE from 'three';
 import type { AiDifficulty } from './ai/AiDriver';
 import { AudioEngine } from './audio/AudioEngine';
 import { GameLoop } from './core/GameLoop';
+import { loadGamepadSettings } from './input/GamepadConfig';
+import { GamepadHaptics } from './input/GamepadHaptics';
+import { GamepadMenuNavigator } from './input/GamepadMenuNavigator';
 import { InputManager } from './input/InputManager';
 import { loadKeyBindings } from './input/KeyBindings';
 import { RaceSessionManager } from './race/RaceSessionManager';
@@ -28,14 +31,16 @@ async function bootstrap(): Promise<void> {
   const trackDef = (await trackRes.json()) as TrackDefinition;
   const teamsData = (await teamsRes.json()) as TeamsData;
 
-  // 1. Pure simulation core (1600 samples for high-fidelity real Imola chicanes)
+  // 1. 순수 시뮬레이션 코어 및 입력/햅틱 설정 초기화
   const trackSpline = new TrackSpline(trackDef, 1600);
   const raceManager = new RaceSessionManager(trackSpline, teamsData.teams);
   const initialBindings = loadKeyBindings();
-  const inputManager = new InputManager(initialBindings);
+  const initialGamepadSettings = loadGamepadSettings();
+  const inputManager = new InputManager(initialBindings, initialGamepadSettings);
   inputManager.setInputPaused(true);
+  const haptics = new GamepadHaptics(initialGamepadSettings);
 
-  // 2. Three.js renderer & clean low-poly scene
+  // 2. Three.js 렌더러 및 로우폴리 씬 구성
   const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -59,7 +64,7 @@ async function bootstrap(): Promise<void> {
   scene.add(trackVisuals.group);
   trackVisuals.setGantryLights(0);
 
-  // Pool of 22 low-poly F1 car meshes (reused across Time Trial & 22-car Quick Race)
+  // 22대 로우폴리 F1 차량 메시 풀 (타임 트라이얼 및 22대 퀵 레이스 공용)
   const defaultTeam = teamsData.teams[0];
   const carPool: CarVisuals[] = [];
   for (let i = 0; i < 22; i++) {
@@ -78,7 +83,7 @@ async function bootstrap(): Promise<void> {
   );
   const cameraController = new CameraController();
 
-  // 3. Audio, HUD & Lobby
+  // 3. 오디오, HUD, 로비 및 게임패드 메뉴 네비게이터 초기화
   const audioEngine = new AudioEngine();
   audioEngine.setActive(false);
 
@@ -86,6 +91,7 @@ async function bootstrap(): Promise<void> {
   let audioUnlocked = false;
   let lastDevice: 'keyboard' | 'gamepad' = 'keyboard';
   let lobbyController!: LobbyController;
+  let menuNavigator!: GamepadMenuNavigator;
   let lastQuickConfig: { difficulty: AiDifficulty; laps: number } = {
     difficulty: 'normal',
     laps: 21,
@@ -135,6 +141,7 @@ async function bootstrap(): Promise<void> {
   };
 
   const enterTimeTrialRace = (): void => {
+    haptics.stopTestSequence();
     const team = lobbyController.getSelectedTeam();
     const driver = lobbyController.getSelectedDriver();
     raceManager.setupTimeTrial(team, driver);
@@ -146,10 +153,13 @@ async function bootstrap(): Promise<void> {
     unlockAudioOnce();
     audioEngine.setActive(true);
     inputManager.resetState();
+    inputManager.syncGamepadButtons();
+    menuNavigator.syncButtons();
     inputManager.setInputPaused(false);
   };
 
   const enterQuickRace = (difficulty: AiDifficulty, raceLaps: number): void => {
+    haptics.stopTestSequence();
     lastQuickConfig = { difficulty, laps: raceLaps };
     const team = lobbyController.getSelectedTeam();
     const driver = lobbyController.getSelectedDriver();
@@ -162,10 +172,13 @@ async function bootstrap(): Promise<void> {
     unlockAudioOnce();
     audioEngine.setActive(true);
     inputManager.resetState();
+    inputManager.syncGamepadButtons();
+    menuNavigator.syncButtons();
     inputManager.setInputPaused(false);
   };
 
   const returnToLobby = (): void => {
+    haptics.stopTestSequence();
     hud.closeAllMenus();
     inputManager.resetState();
     inputManager.setInputPaused(true);
@@ -177,85 +190,114 @@ async function bootstrap(): Promise<void> {
     syncCarPoolToRacers();
     hud.setVisible(false);
     lobbyController.setScreenMode('lobby');
+    menuNavigator.syncButtons();
   };
 
-  const hud = new HudController(trackSpline, defaultTeam.shortName, initialBindings, {
-    onToggleCamera: () => {
-      unlockAudioOnce();
-      cameraController.cycleMode();
-    },
-    onToggleLine: () => {
-      unlockAudioOnce();
-      toggleBrakingLine();
-    },
-    onToggleGearMode: () => {
-      unlockAudioOnce();
-      const st = raceManager.player.physics.state;
-      st.autoGear = !st.autoGear;
-    },
-    onToggleMute: () => {
-      unlockAudioOnce();
-      const muted = audioEngine.toggleMute();
-      hud.setMuteButtonState(muted);
-    },
-    onReset: () => {
-      unlockAudioOnce();
-      raceManager.player.physics.resetToNearestTrackPoint();
-    },
-    onRestartSession: () => {
-      unlockAudioOnce();
-      if (raceManager.mode === 'TIME_TRIAL') {
-        enterTimeTrialRace();
-      } else if (raceManager.phase === 'QUALIFYING') {
-        enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
-      } else {
-        // 퀵 레이스 본 레이스 진행 중일 때는 그리드 출발부터 즉시 재시작
+  const hud = new HudController(
+    trackSpline,
+    defaultTeam.shortName,
+    initialBindings,
+    initialGamepadSettings,
+    {
+      onToggleCamera: () => {
+        unlockAudioOnce();
+        cameraController.cycleMode();
+      },
+      onToggleLine: () => {
+        unlockAudioOnce();
+        toggleBrakingLine();
+      },
+      onToggleGearMode: () => {
+        unlockAudioOnce();
+        const st = raceManager.player.physics.state;
+        st.autoGear = !st.autoGear;
+      },
+      onToggleMute: () => {
+        unlockAudioOnce();
+        const muted = audioEngine.toggleMute();
+        hud.setMuteButtonState(muted);
+      },
+      onReset: () => {
+        unlockAudioOnce();
+        raceManager.player.physics.resetToNearestTrackPoint();
+      },
+      onRestartSession: () => {
+        unlockAudioOnce();
+        if (raceManager.mode === 'TIME_TRIAL') {
+          enterTimeTrialRace();
+        } else if (raceManager.phase === 'QUALIFYING') {
+          enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
+        } else {
+          // 퀵 레이스 본 레이스 진행 중일 때는 그리드 출발부터 즉시 재시작
+          raceManager.startMainRace();
+          syncCarPoolToRacers();
+          trackVisuals.setGantryLights(0);
+          hud.closeAllMenus();
+          audioEngine.setActive(true);
+          inputManager.resetState();
+          inputManager.syncGamepadButtons();
+          menuNavigator.syncButtons();
+          inputManager.setInputPaused(false);
+        }
+      },
+      onReturnToLobby: returnToLobby,
+      onSkipQualifying: () => {
+        unlockAudioOnce();
+        haptics.stopTestSequence();
+        raceManager.skipQualifying();
+        inputManager.setInputPaused(true);
+        audioEngine.setActive(false);
+        menuNavigator.syncButtons();
+      },
+      onStartMainRace: () => {
+        unlockAudioOnce();
+        haptics.stopTestSequence();
         raceManager.startMainRace();
         syncCarPoolToRacers();
-        trackVisuals.setGantryLights(0);
         hud.closeAllMenus();
         audioEngine.setActive(true);
         inputManager.resetState();
+        inputManager.syncGamepadButtons();
+        menuNavigator.syncButtons();
         inputManager.setInputPaused(false);
-      }
-    },
-    onReturnToLobby: returnToLobby,
-    onSkipQualifying: () => {
-      unlockAudioOnce();
-      raceManager.skipQualifying();
-      inputManager.setInputPaused(true);
-      audioEngine.setActive(false);
-    },
-    onStartMainRace: () => {
-      unlockAudioOnce();
-      raceManager.startMainRace();
-      syncCarPoolToRacers();
-      hud.closeAllMenus();
-      audioEngine.setActive(true);
-      inputManager.resetState();
-      inputManager.setInputPaused(false);
-    },
-    onReplayQuickRace: () => {
-      enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
-    },
-    onBindingsChanged: (nextBindings) => {
-      inputManager.setBindings(nextBindings);
-    },
-    onPauseStateChanged: (paused) => {
-      if (lobbyController.getScreenMode() === 'race') {
-        const blockingModal =
-          raceManager.phase === 'QUALI_RESULTS' || raceManager.phase === 'RACE_RESULTS';
-        const shouldPause = paused || blockingModal;
-        inputManager.resetState();
-        inputManager.setInputPaused(shouldPause);
-        audioEngine.setActive(!shouldPause);
-      }
-    },
-    isSettingsShortcutAllowed: () =>
-      lobbyController.getScreenMode() === 'race' &&
-      raceManager.phase !== 'QUALI_RESULTS' &&
-      raceManager.phase !== 'RACE_RESULTS',
-  });
+      },
+      onReplayQuickRace: () => {
+        enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
+      },
+      onBindingsChanged: (nextBindings) => {
+        inputManager.setBindings(nextBindings);
+      },
+      onGamepadSettingsChanged: (nextSettings) => {
+        inputManager.setGamepadSettings(nextSettings);
+        haptics.setSettings(nextSettings);
+      },
+      onTestRumble: () => {
+        haptics.startOrToggleTestSequence((label) => hud.setRumbleTestLabel(label));
+      },
+      onPauseStateChanged: (paused) => {
+        if (!hud.isSettingsOpen()) {
+          haptics.stopTestSequence();
+        }
+        if (paused) {
+          menuNavigator?.syncButtons();
+        } else {
+          inputManager.syncGamepadButtons();
+        }
+        if (lobbyController.getScreenMode() === 'race') {
+          const blockingModal =
+            raceManager.phase === 'QUALI_RESULTS' || raceManager.phase === 'RACE_RESULTS';
+          const shouldPause = paused || blockingModal;
+          inputManager.resetState();
+          inputManager.setInputPaused(shouldPause);
+          audioEngine.setActive(!shouldPause);
+        }
+      },
+      isSettingsShortcutAllowed: () =>
+        lobbyController.getScreenMode() === 'race' &&
+        raceManager.phase !== 'QUALI_RESULTS' &&
+        raceManager.phase !== 'RACE_RESULTS',
+    }
+  );
   hud.setVisible(false);
 
   lobbyController = new LobbyController(teamsData.teams, {
@@ -266,6 +308,52 @@ async function bootstrap(): Promise<void> {
     onStartQuickRace: enterQuickRace,
     onOpenSettings: () => hud.openSettings(),
     isSettingsOpen: () => hud.isSettingsOpen(),
+  });
+
+  menuNavigator = new GamepadMenuNavigator({
+    isMenuActive: () =>
+      lobbyController.getScreenMode() !== 'race' ||
+      hud.isAnyMenuOpen() ||
+      raceManager.phase === 'QUALI_RESULTS' ||
+      raceManager.phase === 'RACE_RESULTS',
+    isCapturingGamepad: () => hud.isCapturingGamepad(),
+    onBack: () => {
+      if (hud.handleBackAction()) {
+        return;
+      }
+      const mode = lobbyController.getScreenMode();
+      if (mode === 'solo' || mode === 'garage') {
+        lobbyController.setScreenMode('lobby');
+        menuNavigator.syncButtons();
+      }
+    },
+    onSettingsTabCycle: (dir) => {
+      hud.cycleSettingsTab(dir);
+    },
+    onPauseToggle: () => {
+      if (hud.isPauseMenuOpen()) {
+        hud.togglePauseMenu();
+      }
+    },
+    onGamepadActivity: unlockAudioOnce,
+  });
+
+  // 초기 컨트롤러 연결 상태 반영 및 실시간 연결/해제 알림 리스너 등록
+  hud.updateGamepadStatus(
+    inputManager.isGamepadConnected(),
+    inputManager.getConnectedGamepadName(),
+    inputManager.isConnectedGamepadSwitchMode()
+  );
+  inputManager.onGamepadConnectionChange((connected, name) => {
+    hud.updateGamepadStatus(connected, name, inputManager.isConnectedGamepadSwitchMode());
+    if (connected) {
+      hud.showGamepadToast(`컨트롤러 연결됨 · ${name ?? 'Standard Gamepad'}`, true);
+      inputManager.syncGamepadButtons();
+      menuNavigator.syncButtons();
+    } else {
+      haptics.stopTestSequence();
+      hud.showGamepadToast('컨트롤러 연결 해제됨 · 키보드 모드로 전환', false);
+    }
   });
 
   applyLobbySelection(
@@ -279,28 +367,72 @@ async function bootstrap(): Promise<void> {
     renderer.setSize(window.innerWidth, window.innerHeight);
   });
 
-  // 4. Fixed-timestep simulation + render loop
+  // 4. 고정 타임스텝 시뮬레이션 + 렌더링 루프
   let frameRenderCounter = 0;
   let menuOrbitAngle = 0.65;
 
+  // 로비·메뉴·일시정지 상태에서 테스트 시퀀스가 실행 중이면 중단하지 않고 재생을 이어간다.
+  const stepIdleHaptics = (dt: number): void => {
+    if (haptics.isTestSequenceActive()) {
+      if (!hud.isSettingsOpen()) {
+        haptics.stopTestSequence();
+      } else {
+        haptics.updateTestSequence(dt);
+      }
+    } else {
+      haptics.stop();
+    }
+  };
+
   const loop = new GameLoop(
     (dt) => {
+      inputManager.pollConnectionStatus();
       envVisuals.update(dt);
-      const mode = lobbyController.getScreenMode();
 
+      // 설정 모달에서 패드 버튼 또는 아날로그 트리거 캘리브레이션 입력 대기 중일 때 감지
+      if (hud.isCapturingGamepad()) {
+        const triggerRole = hud.getCapturingTriggerRole();
+        if (triggerRole) {
+          const baseline = hud.getCapturingTriggerBaseline();
+          if (baseline) {
+            const capturedTrigger = inputManager.pollRawTriggerCapture(baseline);
+            if (capturedTrigger) {
+              hud.handleCapturedTrigger(capturedTrigger);
+              menuNavigator.syncButtons();
+              inputManager.syncGamepadButtons();
+            }
+          }
+        } else {
+          const capturedBtn = inputManager.pollRawGamepadButtonPress(hud.getCapturingBaseline());
+          if (capturedBtn !== null) {
+            hud.handleCapturedGamepadButton(capturedBtn);
+            menuNavigator.syncButtons();
+            inputManager.syncGamepadButtons();
+          }
+        }
+        return;
+      }
+
+      const mode = lobbyController.getScreenMode();
       if (mode !== 'race') {
         menuOrbitAngle = (menuOrbitAngle + dt * 0.34) % (Math.PI * 2);
+        stepIdleHaptics(dt);
+        menuNavigator.update(dt);
         return;
       }
 
       if (raceManager.phase === 'QUALI_RESULTS' || raceManager.phase === 'RACE_RESULTS') {
         inputManager.setInputPaused(true);
         audioEngine.setActive(false);
+        stepIdleHaptics(dt);
+        menuNavigator.update(dt);
         return;
       }
 
-      // ESC 일시정지 메뉴 또는 조작 설정이 열려 있는 동안 물리 시뮬레이션을 완전히 정지
+      // ESC/Start 일시정지 메뉴 또는 조작 설정이 열려 있는 동안 물리 정지 및 패드 메뉴 탐색
       if (hud.isAnyMenuOpen()) {
+        stepIdleHaptics(dt);
+        menuNavigator.update(dt);
         return;
       }
 
@@ -310,6 +442,12 @@ async function bootstrap(): Promise<void> {
       if (input.anyInputTriggered) {
         unlockAudioOnce();
       }
+      if (input.pausePressed) {
+        hud.togglePauseMenu();
+        haptics.stop();
+        menuNavigator.syncButtons();
+        return;
+      }
       if (input.cameraTogglePressed) {
         cameraController.cycleMode();
       }
@@ -318,11 +456,17 @@ async function bootstrap(): Promise<void> {
       }
 
       raceManager.step(dt, input);
+
+      const pState = raceManager.player.physics.state;
+      if (pState.wallImpactIntensity > 0) {
+        haptics.triggerCollision(pState.wallImpactIntensity);
+      }
+      haptics.updateContinuous(dt, pState);
     },
     () => {
       const snapshot = raceManager.consumeSnapshot();
 
-      // Update 3D car poses & visual states (DRS flap + front-wing damage)
+      // 3D 차량 자세 및 상태(DRS 플랩, 프론트 윙 파손) 업데이트
       for (const r of snapshot.racers) {
         const cv = carVisualMap.get(r.id);
         if (!cv || !cv.root.visible) continue;
@@ -340,10 +484,10 @@ async function bootstrap(): Promise<void> {
         cv.setDamage(st.frontWingDamage);
       }
 
-      // Sync gantry 5 red lights during Grid Countdown
+      // 스타트 갠트리 5개 적색등 동기화
       trackVisuals.setGantryLights(snapshot.lightsCount);
 
-      // Process discrete race SFX events
+      // 이산 레이스 효과음 및 충돌 진동 처리
       for (const ev of snapshot.sfxEvents) {
         if (ev.type === 'light_beep') {
           audioEngine.playLightBeep(ev.isGo);
@@ -351,11 +495,17 @@ async function bootstrap(): Promise<void> {
           audioEngine.playDrsChime(ev.open);
         } else if (ev.type === 'collision') {
           audioEngine.playCollisionThud(ev.intensity);
+          haptics.triggerCollision(ev.intensity);
         }
       }
 
       const mode = lobbyController.getScreenMode();
       const playerState = snapshot.player.physics.state;
+
+      // 설정 모달의 게임패드 탭이 열려 있으면 실시간 조향·트리거 모니터를 갱신한다.
+      if (hud.isGamepadSettingsTabActive()) {
+        hud.updateGamepadLiveTelemetry(inputManager.getGamepadLiveTelemetry());
+      }
 
       if (mode === 'race') {
         cameraController.update(camera, playerState, 1 / 60);

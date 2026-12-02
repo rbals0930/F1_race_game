@@ -43,6 +43,7 @@ export interface CarState {
   surface: SurfaceType;
   slipRatio: number; // 0..1 for skid SFX
   kerbIntensity: number; // 0..1 for kerb SFX
+  wallImpactIntensity: number; // 0..1 for haptic rumble on barrier collision
   wheelSpinAngle: number;
 
   // Race & Simcade telemetry
@@ -164,6 +165,7 @@ export class CarPhysics {
       surface: 'asphalt',
       slipRatio: 0,
       kerbIntensity: 0,
+      wallImpactIntensity: 0,
       wheelSpinAngle: 0,
       tireLife: 1.0,
       frontWingDamage: 0,
@@ -224,6 +226,7 @@ export class CarPhysics {
     this.state.surface = 'asphalt';
     this.state.slipRatio = 0;
     this.state.kerbIntensity = 0;
+    this.state.wallImpactIntensity = 0;
     this.state.tireLife = 1.0;
     this.state.frontWingDamage = 0;
     this.state.drsActive = false;
@@ -236,6 +239,8 @@ export class CarPhysics {
     this.state.finishTime = null;
     this.state.lap = Math.max(1, Math.floor(initialCumulativeDist / total) + 1);
     this.state.currentLapTime = 0;
+    this.state.lastLapTime = null;
+    this.state.bestLapTime = null;
     this.state.sectorTimes = [null, null, null];
     this.state.currentSectorStart = 0;
     this.state.lastSectorIdx = 0;
@@ -285,6 +290,7 @@ export class CarPhysics {
 
   public step(dt: number, input: ControlInput, ext?: ExternalRaceFactors): StepEvent | null {
     const s = this.state;
+    s.wallImpactIntensity = 0;
     this.revLimiterPhase = (this.revLimiterPhase + dt * 65) % (Math.PI * 2);
     this.trackLimitCooldown = Math.max(0, this.trackLimitCooldown - dt);
     this.barrierDamageCooldown = Math.max(0, this.barrierDamageCooldown - dt);
@@ -545,6 +551,9 @@ export class CarPhysics {
       const normZ = srz * wallSign;
       const vOut = s.vx * normX + s.vz * normZ;
       if (vOut > 0) {
+        if (vOut > 4.5) {
+          s.wallImpactIntensity = Math.min(1, (vOut - 3.5) / 22);
+        }
         if (ext?.enableDamage && vOut > 8 && this.barrierDamageCooldown <= 0) {
           this.applyImpactDamage((vOut - 6) / 25);
           this.barrierDamageCooldown = 0.8;

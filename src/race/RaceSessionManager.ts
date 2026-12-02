@@ -407,6 +407,7 @@ export class RaceSessionManager {
             lineTogglePressed: false,
             gearModeTogglePressed: false,
             resetPressed: false,
+            pausePressed: false,
             activeDevice: 'keyboard',
             anyInputTriggered: false,
           },

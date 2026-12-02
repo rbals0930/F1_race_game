@@ -292,6 +292,7 @@ export class AiDriver {
           lineTogglePressed: false,
           gearModeTogglePressed: false,
           resetPressed: false,
+          pausePressed: false,
           activeDevice: 'keyboard',
           anyInputTriggered: false,
         };
@@ -318,6 +319,7 @@ export class AiDriver {
           lineTogglePressed: false,
           gearModeTogglePressed: false,
           resetPressed: false,
+          pausePressed: false,
           activeDevice: 'keyboard',
           anyInputTriggered: false,
         };
@@ -410,6 +412,7 @@ export class AiDriver {
       lineTogglePressed: false,
       gearModeTogglePressed: false,
       resetPressed: false,
+      pausePressed: false,
       activeDevice: 'keyboard',
       anyInputTriggered: false,
     };

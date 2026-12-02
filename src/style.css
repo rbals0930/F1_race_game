@@ -1371,12 +1371,38 @@ body,
 
 /* Qualifying & Race Results Summary Modal */
 .summary-card {
-  width: min(640px, 94vw);
+  width: min(650px, 94vw);
+  padding: 13px 16px;
+}
+
+.summary-card .modal-header {
+  padding-bottom: 8px;
+  gap: 10px;
+}
+
+.summary-card .modal-header h2 {
+  font-size: 14px;
+}
+
+.summary-card .modal-footer {
+  margin-top: 10px;
+  padding-top: 9px;
+}
+
+.summary-fl-chip {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(192, 132, 252, 0.2);
+  border: 1px solid rgba(192, 132, 252, 0.55);
+  color: #e9d5ff;
+  white-space: nowrap;
 }
 
 .summary-table-wrap {
-  margin-top: 12px;
-  max-height: 58vh;
+  margin-top: 8px;
+  max-height: 74vh;
   overflow-y: auto;
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 8px;
@@ -1385,7 +1411,8 @@ body,
 .summary-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 1.25;
 }
 
 .summary-table th {
@@ -1393,15 +1420,17 @@ body,
   top: 0;
   background: #111827;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: 9.5px;
   text-align: left;
-  padding: 8px 10px;
+  padding: 5px 8px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  white-space: nowrap;
 }
 
 .summary-table td {
-  padding: 6px 10px;
+  padding: 3px 8px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  white-space: nowrap;
 }
 
 .summary-table tr.player-row {
@@ -1412,11 +1441,299 @@ body,
 .summary-team-cell {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
 }
 
 .summary-swatch {
   width: 4px;
-  height: 14px;
+  height: 11px;
   border-radius: 2px;
+}
+
+.fastest-lap-cell {
+  color: var(--accent-purple);
+  font-weight: 800;
+}
+
+.fl-tag {
+  display: inline-block;
+  margin-left: 4px;
+  font-size: 9px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(192, 132, 252, 0.25);
+  color: #f3e8ff;
+  border: 1px solid rgba(192, 132, 252, 0.55);
+}
+
+/* 설정 모달 탭 및 게임패드 튜닝 UI */
+.settings-card {
+  width: min(490px, 94vw);
+}
+
+.settings-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 12px;
+  padding: 4px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.settings-tab {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  padding: 7px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.settings-tab:hover {
+  color: var(--text-main);
+}
+
+.settings-tab.active {
+  background: rgba(255, 128, 0, 0.22);
+  border-color: rgba(255, 128, 0, 0.55);
+  color: #fff7ed;
+}
+
+.gp-status-bar {
+  margin-top: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  color: #cbd5e1;
+}
+
+.gp-status-bar.connected {
+  background: rgba(34, 197, 94, 0.16);
+  border-color: rgba(34, 197, 94, 0.5);
+  color: #bbf7d0;
+}
+
+.gp-sliders {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.gp-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.gp-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.gp-rumble-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.gp-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  outline: none;
+  cursor: pointer;
+}
+
+.gp-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--accent-orange);
+  border: 2px solid #fff7ed;
+  box-shadow: 0 0 8px rgba(255, 128, 0, 0.65);
+  cursor: pointer;
+}
+
+.gp-range::-moz-range-thumb {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--accent-orange);
+  border: 2px solid #fff7ed;
+  box-shadow: 0 0 8px rgba(255, 128, 0, 0.65);
+  cursor: pointer;
+}
+
+.gp-settings-scroll {
+  max-height: 58vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.gp-live-monitor {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(8, 12, 20, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.gp-live-grid {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr 1fr;
+  gap: 10px;
+}
+
+.gp-live-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.gp-live-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.gp-live-track {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.gp-live-fill {
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.04s linear;
+}
+
+.gp-live-fill.thr {
+  background: #22c55e;
+}
+
+.gp-live-fill.brk {
+  background: #ef4444;
+}
+
+.gp-live-steer-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.gp-live-steer-center {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  transform: translateX(-50%);
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.gp-live-steer-thumb {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 12px;
+  border-radius: 999px;
+  transform: translateX(-50%);
+  background: var(--accent-orange);
+  transition: left 0.04s linear;
+}
+
+.gp-live-raw {
+  margin-top: 8px;
+  font-size: 10px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gp-trigger-binds {
+  max-height: none;
+  overflow-y: visible;
+  margin-top: 8px;
+}
+
+.gp-bind-list {
+  max-height: none;
+  overflow-y: visible;
+}
+
+/* HUD 게임패드 활성 배지 강조 */
+.status-chip.gamepad-active {
+  background: rgba(34, 197, 94, 0.22);
+  border: 1px solid rgba(34, 197, 94, 0.5);
+  color: #bbf7d0;
+}
+
+/* 전역 게임패드 연결/해제 알림 토스트 */
+.gamepad-toast {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  z-index: 75;
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  color: #e2e8f0;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.gamepad-toast.connected {
+  border-color: rgba(34, 197, 94, 0.75);
+  color: #bbf7d0;
+}
+
+.gamepad-toast.disconnected {
+  border-color: rgba(245, 158, 11, 0.75);
+  color: #fde68a;
+}
+
+/* 게임패드 메뉴/모달 포커스 링 */
+.gp-focus {
+  outline: 2px solid var(--accent-orange) !important;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(255, 128, 0, 0.28) !important;
 }

@@ -1,4 +1,18 @@
 import {
+  DEFAULT_GAMEPAD_SETTINGS,
+  GAMEPAD_ACTION_LABELS,
+  GAMEPAD_ACTION_ORDER,
+  cloneGamepadSettings,
+  findActiveGamepad,
+  formatGamepadButton,
+  formatTriggerSource,
+  saveGamepadSettings,
+  type GamepadButtonAction,
+  type GamepadSettings,
+  type GamepadTriggerSource,
+} from '../input/GamepadConfig';
+import type { GamepadLiveTelemetry, TriggerCaptureBaseline } from '../input/InputManager';
+import {
   DEFAULT_KEY_BINDINGS,
   KEY_ACTION_LABELS,
   KEY_ACTION_ORDER,
@@ -43,6 +57,8 @@ export interface HudCallbacks {
   onStartMainRace: () => void;
   onReplayQuickRace: () => void;
   onBindingsChanged: (bindings: KeyBindings) => void;
+  onGamepadSettingsChanged: (settings: GamepadSettings) => void;
+  onTestRumble: () => void;
   onPauseStateChanged: (paused: boolean) => void;
   isSettingsShortcutAllowed: () => boolean;
 }
@@ -94,6 +110,8 @@ export class HudController {
   private readonly summarySubtitleEl = document.getElementById('summary-subtitle')!;
   private readonly summaryTitleEl = document.getElementById('summary-title')!;
   private readonly summaryColTimeEl = document.getElementById('summary-col-time')!;
+  private readonly summaryColBestEl = document.getElementById('summary-col-best')!;
+  private readonly summaryFlChipEl = document.getElementById('summary-fl-chip')!;
   private readonly summaryTbodyEl = document.getElementById('summary-tbody')!;
   private readonly btnSummaryLobby = document.getElementById('btn-summary-lobby')!;
   private readonly btnSummaryPrimary = document.getElementById('btn-summary-primary')!;
@@ -107,7 +125,7 @@ export class HudController {
   private readonly btnLobby = document.getElementById('btn-lobby')!;
   private readonly hintBanner = document.getElementById('controls-hint')!;
 
-  // 일시정지 (ESC) 메뉴 모달 요소
+  // 일시정지 (ESC / Start) 메뉴 모달 요소
   private readonly pauseModal = document.getElementById('pause-modal')!;
   private readonly pauseSubtitleEl = document.getElementById('pause-subtitle')!;
   private readonly btnPauseClose = document.getElementById('btn-pause-close')!;
@@ -119,11 +137,50 @@ export class HudController {
   private readonly pauseAudioLabelEl = document.getElementById('pause-audio-label')!;
   private readonly btnPauseLobby = document.getElementById('btn-pause-lobby')!;
 
+  // 조작 설정 (키보드 / 게임패드 탭) 모달 요소
   private readonly settingsModal = document.getElementById('settings-modal')!;
+  private readonly tabBtnKeyboard = document.getElementById('tab-btn-keyboard')!;
+  private readonly tabBtnGamepad = document.getElementById('tab-btn-gamepad')!;
+  private readonly panelKeyboard = document.getElementById('settings-panel-keyboard')!;
+  private readonly panelGamepad = document.getElementById('settings-panel-gamepad')!;
   private readonly keybindListEl = document.getElementById('keybind-list')!;
+  private readonly gpStatusBadgeEl = document.getElementById('gp-status-badge')!;
+  private readonly gpLiveSteerBarEl = document.getElementById('gp-live-steer-bar')!;
+  private readonly gpLiveSteerValEl = document.getElementById('gp-live-steer-val')!;
+  private readonly gpLiveThrBarEl = document.getElementById('gp-live-thr-bar')!;
+  private readonly gpLiveThrValEl = document.getElementById('gp-live-thr-val')!;
+  private readonly gpLiveBrkBarEl = document.getElementById('gp-live-brk-bar')!;
+  private readonly gpLiveBrkValEl = document.getElementById('gp-live-brk-val')!;
+  private readonly gpLiveRawInfoEl = document.getElementById('gp-live-raw-info')!;
+  private readonly gpDeadzoneInput = document.getElementById('gp-deadzone') as HTMLInputElement;
+  private readonly gpDeadzoneValEl = document.getElementById('gp-deadzone-val')!;
+  private readonly gpTriggerDeadzoneInput = document.getElementById(
+    'gp-trigger-deadzone'
+  ) as HTMLInputElement;
+  private readonly gpTriggerDeadzoneValEl = document.getElementById('gp-trigger-deadzone-val')!;
+  private readonly gpExponentInput = document.getElementById('gp-exponent') as HTMLInputElement;
+  private readonly gpExponentValEl = document.getElementById('gp-exponent-val')!;
+  private readonly btnGpRumbleToggle = document.getElementById('btn-gp-rumble-toggle')!;
+  private readonly btnGpRumbleTest = document.getElementById('btn-gp-rumble-test')!;
+  private readonly btnGpDigitalSmooth = document.getElementById('btn-gp-digital-smooth')!;
+  private readonly gpRumbleStrengthInput = document.getElementById(
+    'gp-rumble-strength'
+  ) as HTMLInputElement;
+  private readonly gpRumbleStrengthValEl = document.getElementById('gp-rumble-strength-val')!;
+  private readonly btnGpBindThrottle = document.getElementById(
+    'btn-gp-bind-throttle'
+  ) as HTMLButtonElement;
+  private readonly btnGpBindBrake = document.getElementById(
+    'btn-gp-bind-brake'
+  ) as HTMLButtonElement;
+  private readonly gpBindListEl = document.getElementById('gp-bind-list')!;
   private readonly btnSettingsClose = document.getElementById('btn-settings-close')!;
   private readonly btnKeysDefault = document.getElementById('btn-keys-default')!;
   private readonly btnKeysDone = document.getElementById('btn-keys-done')!;
+
+  // 전역 컨트롤러 연결/해제 알림 토스트
+  private readonly gamepadToastEl = document.getElementById('gamepad-toast')!;
+  private gamepadToastTimer: number | null = null;
 
   private readonly minimapCanvas = document.getElementById('minimap-canvas') as HTMLCanvasElement;
   private readonly minimapCtx = this.minimapCanvas.getContext('2d')!;
@@ -132,11 +189,19 @@ export class HudController {
   private sectors: [number, number, number] = [0, 0.33, 0.67];
 
   private bindings: KeyBindings;
+  private gamepadSettings: GamepadSettings;
+  private activeSettingsTab: 'keyboard' | 'gamepad' = 'keyboard';
   private pauseMenuOpen = false;
   private settingsOpen = false;
   private settingsOpenedFromPause = false;
   private capturingAction: KeyAction | null = null;
+  private capturingGamepadAction: GamepadButtonAction | null = null;
+  private capturingGamepadBaseline = new Set<number>();
+  private capturingTriggerRole: 'throttle' | 'brake' | null = null;
+  private capturingTriggerBaseline: TriggerCaptureBaseline | null = null;
   private keybindButtons = new Map<KeyAction, HTMLButtonElement>();
+  private gpBindButtons = new Map<GamepadButtonAction, HTMLButtonElement>();
+  private lastDisplayedDevice: 'keyboard' | 'gamepad' = 'keyboard';
   private readonly callbacks: HudCallbacks;
   private towerTick = 0;
   private lastSummaryPhase: SessionPhase | null = null;
@@ -145,9 +210,11 @@ export class HudController {
     track: TrackSpline,
     teamShortName: string,
     initialBindings: KeyBindings,
+    initialGamepadSettings: GamepadSettings,
     callbacks: HudCallbacks
   ) {
     this.bindings = { ...initialBindings };
+    this.gamepadSettings = cloneGamepadSettings(initialGamepadSettings);
     this.callbacks = callbacks;
     this.sectors = track.definition.sectors;
     this.teamPillEl.textContent = teamShortName;
@@ -184,7 +251,7 @@ export class HudController {
       }
     });
 
-    // 일시정지 (ESC) 메뉴 및 조작 설정 모달 이벤트 연결
+    // 일시정지 (ESC / Start) 메뉴 및 조작 설정 모달 이벤트 연결
     this.btnMenu.addEventListener('click', () => this.togglePauseMenu());
     this.btnPauseClose.addEventListener('click', () => this.setPauseMenuOpen(false));
     this.btnPauseResume.addEventListener('click', () => this.setPauseMenuOpen(false));
@@ -204,9 +271,53 @@ export class HudController {
       }
     });
 
+    // 설정 모달 탭 전환 및 게임패드 튜닝 컨트롤 연결
+    this.tabBtnKeyboard.addEventListener('click', () => this.setSettingsTab('keyboard'));
+    this.tabBtnGamepad.addEventListener('click', () => this.setSettingsTab('gamepad'));
+
+    this.gpDeadzoneInput.addEventListener('input', () => {
+      this.gamepadSettings.deadzone = Number(this.gpDeadzoneInput.value);
+      this.commitGamepadSettings();
+    });
+    this.gpTriggerDeadzoneInput.addEventListener('input', () => {
+      this.gamepadSettings.triggerDeadzone = Number(this.gpTriggerDeadzoneInput.value);
+      this.commitGamepadSettings();
+    });
+    this.gpExponentInput.addEventListener('input', () => {
+      this.gamepadSettings.steeringExponent = Number(this.gpExponentInput.value);
+      this.commitGamepadSettings();
+    });
+    this.gpRumbleStrengthInput.addEventListener('input', () => {
+      this.gamepadSettings.rumbleStrength = Number(this.gpRumbleStrengthInput.value);
+      this.commitGamepadSettings();
+    });
+    this.btnGpRumbleToggle.addEventListener('click', () => {
+      this.gamepadSettings.rumbleEnabled = !this.gamepadSettings.rumbleEnabled;
+      this.commitGamepadSettings();
+    });
+    this.btnGpRumbleTest.addEventListener('click', () => {
+      this.callbacks.onTestRumble();
+    });
+    this.btnGpDigitalSmooth.addEventListener('click', () => {
+      this.gamepadSettings.digitalTriggerSmoothing = !this.gamepadSettings.digitalTriggerSmoothing;
+      this.commitGamepadSettings();
+    });
+    this.btnGpBindThrottle.addEventListener('click', () => {
+      this.toggleTriggerCapture('throttle');
+    });
+    this.btnGpBindBrake.addEventListener('click', () => {
+      this.toggleTriggerCapture('brake');
+    });
+
     this.btnSettingsClose.addEventListener('click', () => this.closeSettingsModal());
     this.btnKeysDone.addEventListener('click', () => this.closeSettingsModal());
-    this.btnKeysDefault.addEventListener('click', () => this.resetDefaultBindings());
+    this.btnKeysDefault.addEventListener('click', () => {
+      if (this.activeSettingsTab === 'gamepad') {
+        this.resetDefaultGamepadSettings();
+      } else {
+        this.resetDefaultBindings();
+      }
+    });
     this.settingsModal.addEventListener('click', (e) => {
       if (e.target === this.settingsModal) {
         this.closeSettingsModal();
@@ -215,7 +326,10 @@ export class HudController {
     window.addEventListener('keydown', this.onGlobalKeyDown, { capture: true });
 
     this.buildKeybindRows();
+    this.buildGamepadBindRows();
     this.refreshBindingsDisplay();
+    this.refreshGamepadControlsDisplay();
+    this.setSettingsTab('keyboard');
   }
 
   private onGlobalKeyDown = (e: KeyboardEvent): void => {
@@ -225,6 +339,13 @@ export class HudController {
         e.stopPropagation();
         this.capturingAction = null;
         this.refreshKeybindButtons();
+      } else if (this.capturingGamepadAction || this.capturingTriggerRole) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.capturingGamepadAction = null;
+        this.capturingTriggerRole = null;
+        this.capturingTriggerBaseline = null;
+        this.refreshGamepadBindButtons();
       } else if (this.settingsOpen) {
         e.preventDefault();
         e.stopPropagation();
@@ -260,6 +381,102 @@ export class HudController {
     return this.pauseMenuOpen || this.settingsOpen;
   }
 
+  /** 현재 게임패드 버튼 또는 트리거 캘리브레이션 입력을 대기 중인지 반환한다. */
+  public isCapturingGamepad(): boolean {
+    return (
+      this.settingsOpen &&
+      (this.capturingGamepadAction !== null || this.capturingTriggerRole !== null)
+    );
+  }
+
+  /** 패드 버튼 캡처 시작 당시 이미 눌려 있던 버튼 집합을 반환한다. */
+  public getCapturingBaseline(): Set<number> {
+    return this.capturingGamepadBaseline;
+  }
+
+  /** 현재 아날로그 트리거 캘리브레이션 대기 대상('throttle' | 'brake' | null)을 반환한다. */
+  public getCapturingTriggerRole(): 'throttle' | 'brake' | null {
+    return this.settingsOpen ? this.capturingTriggerRole : null;
+  }
+
+  /** 트리거 캘리브레이션 시작 시점의 축/버튼 기준값 스냅샷을 반환한다. */
+  public getCapturingTriggerBaseline(): TriggerCaptureBaseline | null {
+    return this.capturingTriggerBaseline;
+  }
+
+  /** 새로 감지된 게임패드 버튼을 현재 대기 중인 액션에 할당하고 중복을 자동 스왑한다. */
+  public handleCapturedGamepadButton(buttonIndex: number): void {
+    const action = this.capturingGamepadAction;
+    if (!action) return;
+
+    const prevIndex = this.gamepadSettings.buttonBindings[action];
+    for (const other of GAMEPAD_ACTION_ORDER) {
+      if (other !== action && this.gamepadSettings.buttonBindings[other] === buttonIndex) {
+        this.gamepadSettings.buttonBindings[other] = prevIndex;
+      }
+    }
+    this.gamepadSettings.buttonBindings[action] = buttonIndex;
+    this.capturingGamepadAction = null;
+    this.commitGamepadSettings();
+  }
+
+  /** 새로 감지된 아날로그 트리거(축 또는 버튼)를 가속/브레이크에 할당한다. */
+  public handleCapturedTrigger(source: GamepadTriggerSource): void {
+    const role = this.capturingTriggerRole;
+    if (!role) return;
+
+    if (role === 'throttle') {
+      this.gamepadSettings.throttleTrigger = source;
+    } else {
+      this.gamepadSettings.brakeTrigger = source;
+    }
+    this.capturingTriggerRole = null;
+    this.capturingTriggerBaseline = null;
+    this.commitGamepadSettings();
+  }
+
+  /** 현재 설정 모달의 게임패드 탭이 열려 있는지 반환한다. */
+  public isGamepadSettingsTabActive(): boolean {
+    return this.settingsOpen && this.activeSettingsTab === 'gamepad';
+  }
+
+  /** 게임패드 탭 내 실시간 조향·가속·브레이크 입력 모니터 UI를 갱신한다. */
+  public updateGamepadLiveTelemetry(telemetry: GamepadLiveTelemetry): void {
+    const steerPct = 50 + telemetry.steer * 46;
+    this.gpLiveSteerBarEl.style.left = `${steerPct.toFixed(1)}%`;
+    this.gpLiveSteerValEl.textContent = telemetry.steer.toFixed(2);
+
+    const thrPct = Math.round(telemetry.throttle * 100);
+    this.gpLiveThrBarEl.style.width = `${thrPct}%`;
+    this.gpLiveThrValEl.textContent = `${thrPct}%`;
+
+    const brkPct = Math.round(telemetry.brake * 100);
+    this.gpLiveBrkBarEl.style.width = `${brkPct}%`;
+    this.gpLiveBrkValEl.textContent = `${brkPct}%`;
+
+    if (telemetry.connected) {
+      const modeTag = telemetry.isAnalogDetected
+        ? '[아날로그]'
+        : telemetry.isSwitchMode
+          ? '[Switch 디지털]'
+          : '[디지털/대기]';
+      this.gpLiveRawInfoEl.textContent = `${modeTag} ${telemetry.rawTriggerInfo}`;
+    } else {
+      this.gpLiveRawInfoEl.textContent = telemetry.rawTriggerInfo;
+    }
+  }
+
+  /** 5종 순차 진동 테스트 시퀀스의 현재 진행 단계 라벨을 버튼에 표시한다. */
+  public setRumbleTestLabel(label: string | null): void {
+    if (label !== null) {
+      this.btnGpRumbleTest.textContent = `테스트: ${label}`;
+      this.btnGpRumbleTest.classList.add('active');
+    } else {
+      this.btnGpRumbleTest.textContent = '진동 테스트';
+      this.btnGpRumbleTest.classList.remove('active');
+    }
+  }
+
   /** 로비 등 외부 화면에서 조작 설정 모달을 직접 연다. */
   public openSettings(): void {
     this.settingsOpenedFromPause = false;
@@ -272,11 +489,98 @@ export class HudController {
     this.settingsOpen = false;
     this.settingsOpenedFromPause = false;
     this.capturingAction = null;
+    this.capturingGamepadAction = null;
+    this.capturingTriggerRole = null;
+    this.capturingTriggerBaseline = null;
     this.pauseModal.classList.add('hidden');
     this.settingsModal.classList.add('hidden');
     this.btnMenu.classList.remove('active');
     this.refreshKeybindButtons();
+    this.refreshGamepadBindButtons();
     this.callbacks.onPauseStateChanged(false);
+  }
+
+  /** 일시정지 메뉴를 토글한다 (주행 중 ESC 또는 패드 Start 버튼 공용). */
+  public togglePauseMenu(): void {
+    if (!this.callbacks.isSettingsShortcutAllowed() && !this.pauseMenuOpen) return;
+    this.setPauseMenuOpen(!this.pauseMenuOpen);
+  }
+
+  /** 게임패드 B/○ 버튼으로 현재 열린 캡처·설정·일시정지 창을 한 단계 닫는다. */
+  public handleBackAction(): boolean {
+    if (this.capturingAction) {
+      this.capturingAction = null;
+      this.refreshKeybindButtons();
+      return true;
+    }
+    if (this.capturingGamepadAction || this.capturingTriggerRole) {
+      this.capturingGamepadAction = null;
+      this.capturingTriggerRole = null;
+      this.capturingTriggerBaseline = null;
+      this.refreshGamepadBindButtons();
+      return true;
+    }
+    if (this.settingsOpen) {
+      this.closeSettingsModal();
+      return true;
+    }
+    if (this.pauseMenuOpen) {
+      this.setPauseMenuOpen(false);
+      return true;
+    }
+    return false;
+  }
+
+  /** 설정 모달 내 탭('keyboard' | 'gamepad')을 전환한다. */
+  public setSettingsTab(tab: 'keyboard' | 'gamepad'): void {
+    this.activeSettingsTab = tab;
+    this.capturingAction = null;
+    this.capturingGamepadAction = null;
+    this.capturingTriggerRole = null;
+    this.capturingTriggerBaseline = null;
+    this.tabBtnKeyboard.classList.toggle('active', tab === 'keyboard');
+    this.tabBtnGamepad.classList.toggle('active', tab === 'gamepad');
+    this.panelKeyboard.classList.toggle('hidden', tab !== 'keyboard');
+    this.panelGamepad.classList.toggle('hidden', tab !== 'gamepad');
+    this.refreshKeybindButtons();
+    this.refreshGamepadBindButtons();
+  }
+
+  /** LB/RB 입력으로 설정 모달 탭을 좌우 순환 전환한다. */
+  public cycleSettingsTab(dir: -1 | 1): void {
+    const next =
+      this.activeSettingsTab === 'keyboard'
+        ? dir > 0
+          ? 'gamepad'
+          : 'gamepad'
+        : 'keyboard';
+    this.setSettingsTab(next);
+  }
+
+  /** 설정 모달 내 연결된 컨트롤러 상태 배지를 갱신한다. */
+  public updateGamepadStatus(connected: boolean, name: string | null, isSwitchMode = false): void {
+    this.gpStatusBadgeEl.classList.toggle('connected', connected);
+    if (!connected) {
+      this.gpStatusBadgeEl.textContent = '연결된 컨트롤러 없음 · USB 또는 블루투스로 연결하세요';
+    } else if (isSwitchMode) {
+      this.gpStatusBadgeEl.textContent = `연결됨 · ${name ?? 'Switch Controller'} (Switch 모드: 디지털 트리거 · 2.4G/USB 연결 시 아날로그 지원)`;
+    } else {
+      this.gpStatusBadgeEl.textContent = `연결됨 · ${name ?? 'Standard Gamepad'}`;
+    }
+  }
+
+  /** 로비·인게임 화면 공통으로 컨트롤러 연결/해제 알림 토스트를 표시한다. */
+  public showGamepadToast(message: string, connected: boolean): void {
+    this.gamepadToastEl.textContent = message;
+    this.gamepadToastEl.classList.remove('hidden', 'connected', 'disconnected');
+    this.gamepadToastEl.classList.add(connected ? 'connected' : 'disconnected');
+    if (this.gamepadToastTimer !== null) {
+      window.clearTimeout(this.gamepadToastTimer);
+    }
+    this.gamepadToastTimer = window.setTimeout(() => {
+      this.gamepadToastEl.classList.add('hidden');
+      this.gamepadToastTimer = null;
+    }, 3200);
   }
 
   public setVisible(visible: boolean): void {
@@ -301,17 +605,15 @@ export class HudController {
     this.teamPillEl.style.backgroundColor = `${primaryHex}44`;
   }
 
-  private togglePauseMenu(): void {
-    if (!this.callbacks.isSettingsShortcutAllowed() && !this.pauseMenuOpen) return;
-    this.setPauseMenuOpen(!this.pauseMenuOpen);
-  }
-
   private setPauseMenuOpen(open: boolean): void {
     this.pauseMenuOpen = open;
     if (open) {
       this.settingsOpen = false;
       this.settingsOpenedFromPause = false;
       this.capturingAction = null;
+      this.capturingGamepadAction = null;
+      this.capturingTriggerRole = null;
+      this.capturingTriggerBaseline = null;
       this.settingsModal.classList.add('hidden');
     }
     this.pauseModal.classList.toggle('hidden', !open);
@@ -337,9 +639,13 @@ export class HudController {
   private setSettingsOpen(open: boolean): void {
     this.settingsOpen = open;
     this.capturingAction = null;
+    this.capturingGamepadAction = null;
+    this.capturingTriggerRole = null;
+    this.capturingTriggerBaseline = null;
     this.settingsModal.classList.toggle('hidden', !open);
     this.btnMenu.classList.toggle('active', this.isAnyMenuOpen());
     this.refreshKeybindButtons();
+    this.refreshGamepadBindButtons();
     this.callbacks.onPauseStateChanged(this.isAnyMenuOpen());
   }
 
@@ -369,6 +675,70 @@ export class HudController {
     }
   }
 
+  /** 게임패드 7개 액션 버튼 매핑 행을 생성한다. */
+  private buildGamepadBindRows(): void {
+    this.gpBindListEl.innerHTML = '';
+    this.gpBindButtons.clear();
+
+    for (const action of GAMEPAD_ACTION_ORDER) {
+      const row = document.createElement('div');
+      row.className = 'keybind-row';
+
+      const label = document.createElement('span');
+      label.className = 'keybind-label';
+      label.textContent = GAMEPAD_ACTION_LABELS[action];
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'keybind-btn';
+      btn.addEventListener('click', () => {
+        this.capturingTriggerRole = null;
+        this.capturingTriggerBaseline = null;
+        if (this.capturingGamepadAction === action) {
+          this.capturingGamepadAction = null;
+        } else {
+          this.capturingGamepadAction = action;
+          this.capturingGamepadBaseline = this.captureCurrentlyHeldGamepadButtons();
+        }
+        this.refreshGamepadBindButtons();
+      });
+
+      row.append(label, btn);
+      this.gpBindListEl.appendChild(row);
+      this.gpBindButtons.set(action, btn);
+    }
+  }
+
+  /** 가속/브레이크 아날로그 트리거 캘리브레이션 대기를 시작하거나 취소한다. */
+  private toggleTriggerCapture(role: 'throttle' | 'brake'): void {
+    this.capturingGamepadAction = null;
+    if (this.capturingTriggerRole === role) {
+      this.capturingTriggerRole = null;
+      this.capturingTriggerBaseline = null;
+    } else {
+      this.capturingTriggerRole = role;
+      const gp = findActiveGamepad();
+      this.capturingTriggerBaseline = gp
+        ? {
+            axes: gp.axes.map((v) => v ?? 0),
+            buttons: gp.buttons.map((b) => b?.value ?? 0),
+          }
+        : { axes: [], buttons: [] };
+    }
+    this.refreshGamepadBindButtons();
+  }
+
+  /** 버튼 캡처 시작 시점에 이미 눌려 있는 패드 버튼(예: A 버튼 클릭)을 기준점으로 기록한다. */
+  private captureCurrentlyHeldGamepadButtons(): Set<number> {
+    const held = new Set<number>();
+    const gp = findActiveGamepad();
+    if (!gp) return held;
+    for (let i = 0; i < gp.buttons.length; i++) {
+      if (gp.buttons[i]?.pressed) held.add(i);
+    }
+    return held;
+  }
+
   private assignKeyToAction(action: KeyAction, newCode: string): void {
     const prevCode = this.bindings[action];
     for (const other of KEY_ACTION_ORDER) {
@@ -391,6 +761,21 @@ export class HudController {
     this.refreshBindingsDisplay();
   }
 
+  private resetDefaultGamepadSettings(): void {
+    this.gamepadSettings = cloneGamepadSettings(DEFAULT_GAMEPAD_SETTINGS);
+    this.capturingGamepadAction = null;
+    this.capturingTriggerRole = null;
+    this.capturingTriggerBaseline = null;
+    this.commitGamepadSettings();
+  }
+
+  private commitGamepadSettings(): void {
+    saveGamepadSettings(this.gamepadSettings);
+    this.callbacks.onGamepadSettingsChanged(cloneGamepadSettings(this.gamepadSettings));
+    this.refreshGamepadControlsDisplay();
+    this.refreshHintBanner(this.lastDisplayedDevice);
+  }
+
   private refreshKeybindButtons(): void {
     for (const action of KEY_ACTION_ORDER) {
       const btn = this.keybindButtons.get(action);
@@ -405,6 +790,69 @@ export class HudController {
     }
   }
 
+  private refreshGamepadBindButtons(): void {
+    if (this.capturingTriggerRole === 'throttle') {
+      this.btnGpBindThrottle.textContent = '트리거를 끝까지 밟으세요...';
+      this.btnGpBindThrottle.classList.add('listening');
+    } else {
+      this.btnGpBindThrottle.textContent = formatTriggerSource(
+        this.gamepadSettings.throttleTrigger,
+        'throttle'
+      );
+      this.btnGpBindThrottle.classList.remove('listening');
+    }
+
+    if (this.capturingTriggerRole === 'brake') {
+      this.btnGpBindBrake.textContent = '트리거를 끝까지 밟으세요...';
+      this.btnGpBindBrake.classList.add('listening');
+    } else {
+      this.btnGpBindBrake.textContent = formatTriggerSource(
+        this.gamepadSettings.brakeTrigger,
+        'brake'
+      );
+      this.btnGpBindBrake.classList.remove('listening');
+    }
+
+    for (const action of GAMEPAD_ACTION_ORDER) {
+      const btn = this.gpBindButtons.get(action);
+      if (!btn) continue;
+      if (this.capturingGamepadAction === action) {
+        btn.textContent = '패드 버튼 입력...';
+        btn.classList.add('listening');
+      } else {
+        btn.textContent = formatGamepadButton(this.gamepadSettings.buttonBindings[action]);
+        btn.classList.remove('listening');
+      }
+    }
+  }
+
+  private refreshGamepadControlsDisplay(): void {
+    this.gpDeadzoneInput.value = this.gamepadSettings.deadzone.toFixed(2);
+    this.gpDeadzoneValEl.textContent = this.gamepadSettings.deadzone.toFixed(2);
+
+    this.gpTriggerDeadzoneInput.value = this.gamepadSettings.triggerDeadzone.toFixed(2);
+    this.gpTriggerDeadzoneValEl.textContent = this.gamepadSettings.triggerDeadzone.toFixed(2);
+
+    this.gpExponentInput.value = this.gamepadSettings.steeringExponent.toFixed(2);
+    this.gpExponentValEl.textContent = this.gamepadSettings.steeringExponent.toFixed(2);
+
+    this.btnGpRumbleToggle.textContent = this.gamepadSettings.rumbleEnabled ? '진동 ON' : '진동 OFF';
+    this.btnGpRumbleToggle.classList.toggle('active', this.gamepadSettings.rumbleEnabled);
+
+    this.btnGpDigitalSmooth.textContent = this.gamepadSettings.digitalTriggerSmoothing
+      ? '보정 ON'
+      : '보정 OFF';
+    this.btnGpDigitalSmooth.classList.toggle(
+      'active',
+      this.gamepadSettings.digitalTriggerSmoothing
+    );
+
+    this.gpRumbleStrengthInput.value = this.gamepadSettings.rumbleStrength.toFixed(2);
+    this.gpRumbleStrengthValEl.textContent = `${Math.round(this.gamepadSettings.rumbleStrength * 100)}%`;
+
+    this.refreshGamepadBindButtons();
+  }
+
   private refreshBindingsDisplay(): void {
     this.refreshKeybindButtons();
 
@@ -413,6 +861,24 @@ export class HudController {
     this.btnLine.textContent = `LINE [${k('brakingLine')}]`;
     this.btnReset.textContent = `RESET [${k('reset')}]`;
 
+    this.refreshHintBanner(this.lastDisplayedDevice);
+  }
+
+  private refreshHintBanner(device: 'keyboard' | 'gamepad'): void {
+    if (device === 'gamepad') {
+      const gb = this.gamepadSettings.buttonBindings;
+      const g = (act: GamepadButtonAction) => formatGamepadButton(gb[act]);
+      const thrLabel = formatTriggerSource(this.gamepadSettings.throttleTrigger, 'throttle');
+      const brkLabel = formatTriggerSource(this.gamepadSettings.brakeTrigger, 'brake');
+      this.hintBanner.innerHTML =
+        `<strong>GAMEPAD:</strong> ` +
+        `${thrLabel} 가속 · ${brkLabel} 브레이크 · L스틱 조향 · ` +
+        `${g('camera')} 시점 · ${g('brakingLine')} 라인 · ${g('gearMode')} 변속(${g('shiftUp')}/${g('shiftDown')}) · ` +
+        `${g('reset')} 복귀 · ${g('pause')} 메뉴`;
+      return;
+    }
+
+    const k = (act: KeyAction) => formatKeyCode(this.bindings[act]);
     this.hintBanner.innerHTML =
       `<strong>CONTROLS:</strong> ` +
       `${k('throttle')} 가속 · ${k('brake')} 브레이크 · ${k('steerLeft')}/${k('steerRight')} 조향 · ` +
@@ -488,9 +954,10 @@ export class HudController {
       this.pauseRestartLabelEl.textContent = '본 레이스 재시작';
     }
 
-    this.lapEl.textContent = isQuick && snapshot.phase === 'RACING'
-      ? `${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`
-      : String(car.lap);
+    this.lapEl.textContent =
+      isQuick && snapshot.phase === 'RACING'
+        ? `${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`
+        : String(car.lap);
     this.currentLapEl.textContent = formatTime(car.currentLapTime);
     this.bestLapEl.textContent = car.bestLapTime !== null ? formatTime(car.bestLapTime) : '--:--.---';
     this.lastLapEl.textContent = car.lastLapTime !== null ? formatTime(car.lastLapTime) : '--:--.---';
@@ -505,6 +972,12 @@ export class HudController {
 
     this.cameraBadgeEl.textContent = `CAM: ${cameraMode === 'TOP' ? 'TOP VIEW' : cameraMode === 'TCAM' ? 'T-CAM' : 'CHASE'}`;
     this.inputBadgeEl.textContent = activeDevice === 'gamepad' ? 'GAMEPAD' : 'KEYBOARD';
+    this.inputBadgeEl.classList.toggle('gamepad-active', activeDevice === 'gamepad');
+
+    if (activeDevice !== this.lastDisplayedDevice) {
+      this.lastDisplayedDevice = activeDevice;
+      this.refreshHintBanner(activeDevice);
+    }
 
     this.speedEl.textContent = String(Math.round(car.speedMps * 3.6));
     this.gearEl.textContent = car.gear === -1 ? 'R' : car.gear === 0 ? 'N' : String(car.gear);
@@ -681,7 +1154,30 @@ export class HudController {
       ? 'ONE-SHOT QUALIFYING GRID'
       : `QUICK RACE RESULTS (${snapshot.raceLaps} LAPS)`;
     this.summaryColTimeEl.textContent = isQuali ? 'QUALI TIME' : 'GAP / TIME';
+    this.summaryColBestEl.classList.toggle('hidden', isQuali);
     this.btnSummaryPrimary.textContent = isQuali ? '본 레이스 출발 →' : '다시 레이스';
+
+    // 본 레이스 전체 차량 중 최단 베스트랩(Fastest Lap) 탐색
+    let fastestLap = Infinity;
+    let fastestRacerId: string | null = null;
+    let fastestRacer: RaceRacer | null = null;
+    if (!isQuali) {
+      for (const r of snapshot.racers) {
+        const best = r.physics.state.bestLapTime;
+        if (best !== null && best > 0 && best < fastestLap) {
+          fastestLap = best;
+          fastestRacerId = r.id;
+          fastestRacer = r;
+        }
+      }
+    }
+
+    if (!isQuali && fastestRacer !== null && Number.isFinite(fastestLap)) {
+      this.summaryFlChipEl.textContent = `FL · ${fastestRacer.driver.code} ${formatTime(fastestLap)}`;
+      this.summaryFlChipEl.classList.remove('hidden');
+    } else {
+      this.summaryFlChipEl.classList.add('hidden');
+    }
 
     this.summaryTbodyEl.innerHTML = '';
     snapshot.racers.forEach((r, idx) => {
@@ -721,7 +1217,23 @@ export class HudController {
       tdPen.textContent =
         r.physics.state.penaltySeconds > 0 ? `+${r.physics.state.penaltySeconds}s` : '-';
 
-      tr.append(tdPos, tdDrv, tdTeam, tdTime, tdPen);
+      if (isQuali) {
+        tr.append(tdPos, tdDrv, tdTeam, tdTime, tdPen);
+      } else {
+        const tdBest = document.createElement('td');
+        tdBest.className = 'mono';
+        const bestLap = r.physics.state.bestLapTime;
+        tdBest.textContent = bestLap !== null ? formatTime(bestLap) : '--:--.---';
+        if (r.id === fastestRacerId) {
+          tdBest.classList.add('fastest-lap-cell');
+          const flTag = document.createElement('span');
+          flTag.className = 'fl-tag';
+          flTag.textContent = 'FL';
+          tdBest.appendChild(flTag);
+        }
+        tr.append(tdPos, tdDrv, tdTeam, tdTime, tdBest, tdPen);
+      }
+
       this.summaryTbodyEl.appendChild(tr);
     });
 

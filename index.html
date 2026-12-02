@@ -313,6 +313,7 @@
               <span class="label" id="summary-subtitle">IMOLA CIRCUIT · 22 CARS</span>
               <h2 id="summary-title">QUALIFYING RESULTS</h2>
             </div>
+            <span class="summary-fl-chip hidden mono" id="summary-fl-chip">FL --:--.---</span>
           </div>
           <div class="summary-table-wrap">
             <table class="summary-table">
@@ -322,6 +323,7 @@
                   <th>DRIVER</th>
                   <th>TEAM</th>
                   <th id="summary-col-time">TIME</th>
+                  <th id="summary-col-best">BEST LAP</th>
                   <th>PEN</th>
                 </tr>
               </thead>
@@ -370,23 +372,146 @@
         </div>
       </div>
 
-      <!-- Keybind Settings Modal (shared by Lobby & In-Game HUD) -->
+      <!-- Keybind & Gamepad Settings Modal (shared by Lobby & In-Game HUD) -->
       <div class="modal-backdrop hidden" id="settings-modal">
-        <div class="modal-card">
+        <div class="modal-card settings-card">
           <div class="modal-header">
-            <h2>조작 키 설정 (KEY BINDINGS)</h2>
+            <h2>조작 설정 (CONTROLS)</h2>
             <button type="button" class="modal-close" id="btn-settings-close">✕</button>
           </div>
-          <p class="modal-desc">
-            변경할 항목의 버튼을 누른 뒤 새 키를 입력하세요. 중복되는 키는 서로 자동 교체됩니다.
-          </p>
-          <div class="keybind-list" id="keybind-list"></div>
+
+          <div class="settings-tabs">
+            <button type="button" class="settings-tab active" id="tab-btn-keyboard">키보드 (KEYBOARD)</button>
+            <button type="button" class="settings-tab" id="tab-btn-gamepad">게임패드 (GAMEPAD)</button>
+          </div>
+
+          <div id="settings-panel-keyboard">
+            <p class="modal-desc">
+              변경할 항목의 버튼을 누른 뒤 새 키를 입력하세요. 중복되는 키는 서로 자동 교체됩니다.
+            </p>
+            <div class="keybind-list" id="keybind-list"></div>
+          </div>
+
+          <div id="settings-panel-gamepad" class="hidden">
+            <div class="gp-settings-scroll">
+              <div class="gp-status-bar" id="gp-status-badge">연결된 컨트롤러 없음 · USB 또는 블루투스로 연결하세요</div>
+
+              <!-- 실시간 패드 조향·아날로그 트리거 입력 모니터 -->
+              <div class="gp-live-monitor">
+                <div class="gp-live-grid">
+                  <div class="gp-live-row">
+                    <div class="gp-live-head">
+                      <span>조향 (Steer)</span>
+                      <span class="mono" id="gp-live-steer-val">0.00</span>
+                    </div>
+                    <div class="gp-live-steer-track">
+                      <div class="gp-live-steer-center"></div>
+                      <div class="gp-live-steer-thumb" id="gp-live-steer-bar"></div>
+                    </div>
+                  </div>
+                  <div class="gp-live-row">
+                    <div class="gp-live-head">
+                      <span>가속 (THR)</span>
+                      <span class="mono" id="gp-live-thr-val">0%</span>
+                    </div>
+                    <div class="gp-live-track">
+                      <div class="gp-live-fill thr" id="gp-live-thr-bar"></div>
+                    </div>
+                  </div>
+                  <div class="gp-live-row">
+                    <div class="gp-live-head">
+                      <span>브레이크 (BRK)</span>
+                      <span class="mono" id="gp-live-brk-val">0%</span>
+                    </div>
+                    <div class="gp-live-track">
+                      <div class="gp-live-fill brk" id="gp-live-brk-bar"></div>
+                    </div>
+                  </div>
+                </div>
+                <div class="gp-live-raw mono" id="gp-live-raw-info">컨트롤러 미연결</div>
+              </div>
+
+              <div class="gp-sliders">
+                <div class="gp-slider-row">
+                  <div class="gp-slider-head">
+                    <span>스틱 데드존 (Stick Deadzone)</span>
+                    <span class="mono" id="gp-deadzone-val">0.08</span>
+                  </div>
+                  <input type="range" class="gp-range" id="gp-deadzone" min="0" max="0.25" step="0.01" value="0.08" />
+                </div>
+
+                <div class="gp-slider-row">
+                  <div class="gp-slider-head">
+                    <span>트리거 데드존 (Trigger Deadzone)</span>
+                    <span class="mono" id="gp-trigger-deadzone-val">0.04</span>
+                  </div>
+                  <input type="range" class="gp-range" id="gp-trigger-deadzone" min="0" max="0.20" step="0.01" value="0.04" />
+                </div>
+
+                <div class="gp-slider-row">
+                  <div class="gp-slider-head">
+                    <span>디지털 트리거 보정 (Switch 모드 등 0/1 입력 완화)</span>
+                    <button type="button" class="hud-btn active" id="btn-gp-digital-smooth">보정 ON</button>
+                  </div>
+                </div>
+
+                <div class="gp-slider-row">
+                  <div class="gp-slider-head">
+                    <span>조향 감도 커브 (Linearity)</span>
+                    <span class="mono" id="gp-exponent-val">1.35</span>
+                  </div>
+                  <input type="range" class="gp-range" id="gp-exponent" min="1.0" max="2.5" step="0.05" value="1.35" />
+                </div>
+
+                <div class="gp-slider-row">
+                  <div class="gp-slider-head">
+                    <span>진동 피드백 (Rumble)</span>
+                    <div class="gp-rumble-actions">
+                      <button type="button" class="hud-btn active" id="btn-gp-rumble-toggle">진동 ON</button>
+                      <button type="button" class="hud-btn" id="btn-gp-rumble-test">진동 테스트</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="gp-slider-row">
+                  <div class="gp-slider-head">
+                    <span>진동 강도 (Strength)</span>
+                    <span class="mono" id="gp-rumble-strength-val">80%</span>
+                  </div>
+                  <input type="range" class="gp-range" id="gp-rumble-strength" min="0" max="1" step="0.05" value="0.8" />
+                </div>
+              </div>
+
+              <p class="modal-desc">
+                아날로그 트리거가 반응하지 않으면 아래 버튼을 누른 뒤 원하는 트리거를 끝까지 밟아 직접 지정하세요.
+              </p>
+              <div class="keybind-list gp-trigger-binds">
+                <div class="keybind-row">
+                  <span class="keybind-label">아날로그 가속 (Throttle)</span>
+                  <button type="button" class="keybind-btn" id="btn-gp-bind-throttle">자동 (RT / R2)</button>
+                </div>
+                <div class="keybind-row">
+                  <span class="keybind-label">아날로그 브레이크 (Brake)</span>
+                  <button type="button" class="keybind-btn" id="btn-gp-bind-brake">자동 (LT / L2)</button>
+                </div>
+              </div>
+
+              <p class="modal-desc">
+                버튼 항목을 누른 뒤 컨트롤러의 새 버튼을 누르세요. (LB/RB로 탭 전환, D-Pad로 항목 이동 및 슬라이더 조절)
+              </p>
+              <div class="keybind-list gp-bind-list" id="gp-bind-list"></div>
+            </div>
+          </div>
+
           <div class="modal-footer">
             <button type="button" class="hud-btn" id="btn-keys-default">기본값 복원</button>
             <button type="button" class="hud-btn active" id="btn-keys-done">완료 [ESC]</button>
           </div>
         </div>
       </div>
+
+      <!-- 전역 게임패드 연결/해제 알림 토스트 -->
+      <div class="gamepad-toast hidden" id="gamepad-toast"></div>
     </div>
 
     <script type="module" src="/src/main.ts"></script>
