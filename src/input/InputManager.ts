@@ -60,14 +60,21 @@ export class InputManager {
   public setInputPaused(paused: boolean): void {
     this.inputPaused = paused;
     if (paused) {
-      this.keysDown.clear();
-      this.queuedActions.shiftUp = false;
-      this.queuedActions.shiftDown = false;
-      this.queuedActions.cameraToggle = false;
-      this.queuedActions.lineToggle = false;
-      this.queuedActions.gearModeToggle = false;
-      this.queuedActions.reset = false;
+      this.resetState();
     }
+  }
+
+  public resetState(): void {
+    this.keysDown.clear();
+    this.smoothedSteer = 0;
+    this.smoothedThrottle = 0;
+    this.smoothedBrake = 0;
+    this.queuedActions.shiftUp = false;
+    this.queuedActions.shiftDown = false;
+    this.queuedActions.cameraToggle = false;
+    this.queuedActions.lineToggle = false;
+    this.queuedActions.gearModeToggle = false;
+    this.queuedActions.reset = false;
   }
 
   public dispose(): void {

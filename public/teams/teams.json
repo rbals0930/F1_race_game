@@ -5,7 +5,7 @@
       "name": "Papaya Apex GP",
       "shortName": "PAPAYA APEX",
       "colors": { "primary": "#FF8000", "secondary": "#1E1E24" },
-      "carStats": { "topSpeed": 93, "acceleration": 95, "cornering": 95, "braking": 93, "tireManagement": 96 },
+      "carStats": { "topSpeed": 89, "acceleration": 91, "cornering": 91, "braking": 87, "tireManagement": 92 },
       "drivers": [
         { "name": "Landon North", "code": "NRT", "number": 4, "skillDelta": 0.6, "aggression": 0.72, "consistency": 0.90 },
         { "name": "Oscar Piazzi", "code": "PZI", "number": 81, "skillDelta": 0.5, "aggression": 0.68, "consistency": 0.92 }
@@ -16,7 +16,7 @@
       "name": "Crimson Toro Racing",
       "shortName": "CRIMSON TORO",
       "colors": { "primary": "#121F45", "secondary": "#E10600" },
-      "carStats": { "topSpeed": 92, "acceleration": 94, "cornering": 96, "braking": 95, "tireManagement": 91 },
+      "carStats": { "topSpeed": 85, "acceleration": 90, "cornering": 97, "braking": 89, "tireManagement": 89 },
       "drivers": [
         { "name": "Maxx Vanstrom", "code": "VAN", "number": 1, "skillDelta": 1.2, "aggression": 0.88, "consistency": 0.93 },
         { "name": "Luka Lindqvist", "code": "LIN", "number": 30, "skillDelta": -0.2, "aggression": 0.74, "consistency": 0.82 }
@@ -27,7 +27,7 @@
       "name": "Scuderia Cavallo",
       "shortName": "CAVALLO",
       "colors": { "primary": "#DC0000", "secondary": "#FFF200" },
-      "carStats": { "topSpeed": 96, "acceleration": 96, "cornering": 92, "braking": 94, "tireManagement": 86 },
+      "carStats": { "topSpeed": 96, "acceleration": 95, "cornering": 85, "braking": 86, "tireManagement": 88 },
       "drivers": [
         { "name": "Carlo Leclaire", "code": "LCL", "number": 16, "skillDelta": 0.8, "aggression": 0.78, "consistency": 0.88 },
         { "name": "Lewis Hamilford", "code": "HMF", "number": 44, "skillDelta": 0.7, "aggression": 0.75, "consistency": 0.94 }
@@ -38,7 +38,7 @@
       "name": "Silver Arrow Werke",
       "shortName": "SILVER ARROW",
       "colors": { "primary": "#C0C6CC", "secondary": "#00D2BE" },
-      "carStats": { "topSpeed": 93, "acceleration": 90, "cornering": 92, "braking": 95, "tireManagement": 92 },
+      "carStats": { "topSpeed": 88, "acceleration": 86, "cornering": 90, "braking": 96, "tireManagement": 90 },
       "drivers": [
         { "name": "George Ruston", "code": "RST", "number": 63, "skillDelta": 0.5, "aggression": 0.71, "consistency": 0.90 },
         { "name": "Kimi Antonini", "code": "ANT", "number": 12, "skillDelta": 0.1, "aggression": 0.76, "consistency": 0.83 }
@@ -49,7 +49,7 @@
       "name": "Emerald Crest Racing",
       "shortName": "EMERALD CREST",
       "colors": { "primary": "#006F62", "secondary": "#CEDC00" },
-      "carStats": { "topSpeed": 85, "acceleration": 89, "cornering": 91, "braking": 89, "tireManagement": 88 },
+      "carStats": { "topSpeed": 84, "acceleration": 92, "cornering": 94, "braking": 89, "tireManagement": 91 },
       "drivers": [
         { "name": "Fernando Alfonzo", "code": "ALF", "number": 14, "skillDelta": 0.9, "aggression": 0.84, "consistency": 0.95 },
         { "name": "Lance Strolman", "code": "STM", "number": 18, "skillDelta": -0.6, "aggression": 0.62, "consistency": 0.78 }
@@ -60,7 +60,7 @@
       "name": "Grove Heritage GP",
       "shortName": "GROVE GP",
       "colors": { "primary": "#005AFF", "secondary": "#38B6FF" },
-      "carStats": { "topSpeed": 95, "acceleration": 90, "cornering": 83, "braking": 84, "tireManagement": 86 },
+      "carStats": { "topSpeed": 98, "acceleration": 91, "cornering": 83, "braking": 88, "tireManagement": 90 },
       "drivers": [
         { "name": "Alex Alburn", "code": "ALN", "number": 23, "skillDelta": 0.3, "aggression": 0.66, "consistency": 0.87 },
         { "name": "Carlos Sainzo", "code": "SNZ", "number": 55, "skillDelta": 0.6, "aggression": 0.70, "consistency": 0.91 }
@@ -71,7 +71,7 @@
       "name": "Veloce Bulls Junior",
       "shortName": "VELOCE BULLS",
       "colors": { "primary": "#F4F6F9", "secondary": "#1D4ED8" },
-      "carStats": { "topSpeed": 87, "acceleration": 88, "cornering": 87, "braking": 89, "tireManagement": 82 },
+      "carStats": { "topSpeed": 88, "acceleration": 94, "cornering": 91, "braking": 90, "tireManagement": 87 },
       "drivers": [
         { "name": "Yuki Tsuda", "code": "TSD", "number": 22, "skillDelta": 0.2, "aggression": 0.80, "consistency": 0.82 },
         { "name": "Isack Hadjari", "code": "HDJ", "number": 6, "skillDelta": 0.0, "aggression": 0.77, "consistency": 0.80 }
@@ -82,7 +82,7 @@
       "name": "Tricolore Alpinist",
       "shortName": "ALPINIST",
       "colors": { "primary": "#0090FF", "secondary": "#FF69B4" },
-      "carStats": { "topSpeed": 84, "acceleration": 84, "cornering": 88, "braking": 87, "tireManagement": 87 },
+      "carStats": { "topSpeed": 86, "acceleration": 85, "cornering": 95, "braking": 93, "tireManagement": 91 },
       "drivers": [
         { "name": "Pierre Gaslyne", "code": "GSL", "number": 10, "skillDelta": 0.3, "aggression": 0.69, "consistency": 0.86 },
         { "name": "Franco Colapini", "code": "CLP", "number": 43, "skillDelta": -0.2, "aggression": 0.75, "consistency": 0.79 }
@@ -93,7 +93,7 @@
       "name": "Iron Forge Motorsport",
       "shortName": "IRON FORGE",
       "colors": { "primary": "#2B2D30", "secondary": "#E6002B" },
-      "carStats": { "topSpeed": 90, "acceleration": 89, "cornering": 82, "braking": 84, "tireManagement": 80 },
+      "carStats": { "topSpeed": 94, "acceleration": 94, "cornering": 84, "braking": 91, "tireManagement": 87 },
       "drivers": [
         { "name": "Esteban Ocone", "code": "OCN", "number": 31, "skillDelta": 0.2, "aggression": 0.79, "consistency": 0.85 },
         { "name": "Oliver Bearcroft", "code": "BRC", "number": 87, "skillDelta": -0.1, "aggression": 0.73, "consistency": 0.81 }
@@ -104,7 +104,7 @@
       "name": "Rheinring Works",
       "shortName": "RHEINRING",
       "colors": { "primary": "#8D99AE", "secondary": "#EF233C" },
-      "carStats": { "topSpeed": 83, "acceleration": 82, "cornering": 84, "braking": 85, "tireManagement": 91 },
+      "carStats": { "topSpeed": 87, "acceleration": 88, "cornering": 91, "braking": 90, "tireManagement": 94 },
       "drivers": [
         { "name": "Nico Hulkner", "code": "HLK", "number": 27, "skillDelta": 0.4, "aggression": 0.65, "consistency": 0.89 },
         { "name": "Gabriel Bortoli", "code": "BRT", "number": 5, "skillDelta": -0.2, "aggression": 0.67, "consistency": 0.83 }
@@ -115,7 +115,7 @@
       "name": "Metro Star Motorsport",
       "shortName": "METRO STAR",
       "colors": { "primary": "#111317", "secondary": "#D4AF37" },
-      "carStats": { "topSpeed": 88, "acceleration": 86, "cornering": 80, "braking": 82, "tireManagement": 84 },
+      "carStats": { "topSpeed": 95, "acceleration": 92, "cornering": 84, "braking": 89, "tireManagement": 90 },
       "drivers": [
         { "name": "Colton Harton", "code": "HRT", "number": 26, "skillDelta": 0.0, "aggression": 0.74, "consistency": 0.80 },
         { "name": "Valtteri Bottan", "code": "BTN", "number": 77, "skillDelta": 0.3, "aggression": 0.58, "consistency": 0.91 }

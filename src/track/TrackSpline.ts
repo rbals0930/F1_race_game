@@ -302,7 +302,7 @@ export class TrackSpline {
     };
   }
 
-  private classifySurface(sample: TrackSample, lateralOffset: number): SurfaceType {
+  public classifySurface(sample: TrackSample, lateralOffset: number): SurfaceType {
     const kerbWidth = 1.45;
     if (lateralOffset < 0) {
       const dist = -lateralOffset;

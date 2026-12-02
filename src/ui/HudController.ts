@@ -7,7 +7,7 @@ import {
   type KeyAction,
   type KeyBindings,
 } from '../input/KeyBindings';
-import type { CarState } from '../physics/CarPhysics';
+import type { RaceRacer, SessionPhase, SessionSnapshot } from '../race/RaceSessionManager';
 import type { CameraMode } from '../render/CameraController';
 import { TrackSpline } from '../track/TrackSpline';
 import type { SurfaceType } from '../track/types';
@@ -38,6 +38,9 @@ export interface HudCallbacks {
   onToggleMute: () => void;
   onReset: () => void;
   onReturnToLobby: () => void;
+  onSkipQualifying: () => void;
+  onStartMainRace: () => void;
+  onReplayQuickRace: () => void;
   onBindingsChanged: (bindings: KeyBindings) => void;
   onSettingsOpenChanged: (open: boolean) => void;
   isSettingsShortcutAllowed: () => boolean;
@@ -64,6 +67,36 @@ export class HudController {
   private readonly brakeBarEl = document.getElementById('hud-brake-bar')!;
   private readonly rpmLedEls: HTMLDivElement[] = [];
 
+  // Quick Race UI
+  private readonly timingTowerEl = document.getElementById('hud-timing-tower')!;
+  private readonly towerRowsEl = document.getElementById('hud-tower-rows')!;
+  private readonly raceControlEl = document.getElementById('hud-race-control')!;
+  private readonly rcSessionEl = document.getElementById('hud-rc-session')!;
+  private readonly rcPosEl = document.getElementById('hud-rc-pos')!;
+  private readonly rcFlagEl = document.getElementById('hud-rc-flag')!;
+  private readonly rcDrsEl = document.getElementById('hud-rc-drs')!;
+  private readonly rcTowEl = document.getElementById('hud-rc-tow')!;
+  private readonly rcAlertEl = document.getElementById('hud-rc-alert')!;
+  private readonly btnSkipQuali = document.getElementById('btn-skip-quali')!;
+  private readonly startLightsEl = document.getElementById('hud-start-lights')!;
+  private readonly lightsCaptionEl = document.getElementById('hud-lights-caption')!;
+  private readonly lightBulbs: HTMLElement[] = [1, 2, 3, 4, 5].map(
+    (n) => document.getElementById(`light-pod-${n}`)!
+  );
+  private readonly quickTelemetryEl = document.getElementById('hud-quick-telemetry')!;
+  private readonly tireLifeEl = document.getElementById('hud-tire-life')!;
+  private readonly wingStatusEl = document.getElementById('hud-wing-status')!;
+  private readonly penaltyPillEl = document.getElementById('hud-penalty-pill')!;
+
+  // Qualifying / Race Summary Modal
+  private readonly summaryModal = document.getElementById('race-summary-modal')!;
+  private readonly summarySubtitleEl = document.getElementById('summary-subtitle')!;
+  private readonly summaryTitleEl = document.getElementById('summary-title')!;
+  private readonly summaryColTimeEl = document.getElementById('summary-col-time')!;
+  private readonly summaryTbodyEl = document.getElementById('summary-tbody')!;
+  private readonly btnSummaryLobby = document.getElementById('btn-summary-lobby')!;
+  private readonly btnSummaryPrimary = document.getElementById('btn-summary-primary')!;
+
   private readonly btnCam = document.getElementById('btn-cam')!;
   private readonly btnLine = document.getElementById('btn-line')!;
   private readonly btnGearMode = document.getElementById('btn-gear-mode')!;
@@ -83,12 +116,15 @@ export class HudController {
   private readonly minimapCtx = this.minimapCanvas.getContext('2d')!;
   private readonly minimapPoints: { x: number; y: number }[] = [];
   private minimapTransform = { minX: 0, minZ: 0, scale: 1, offsetX: 0, offsetY: 0 };
+  private sectors: [number, number, number] = [0, 0.33, 0.67];
 
   private bindings: KeyBindings;
   private settingsOpen = false;
   private capturingAction: KeyAction | null = null;
   private keybindButtons = new Map<KeyAction, HTMLButtonElement>();
   private readonly callbacks: HudCallbacks;
+  private towerTick = 0;
+  private lastSummaryPhase: SessionPhase | null = null;
 
   constructor(
     track: TrackSpline,
@@ -98,9 +134,9 @@ export class HudController {
   ) {
     this.bindings = { ...initialBindings };
     this.callbacks = callbacks;
+    this.sectors = track.definition.sectors;
     this.teamPillEl.textContent = teamShortName;
 
-    // Build 15 RPM LEDs
     const rpmContainer = document.getElementById('hud-rpm-leds')!;
     rpmContainer.innerHTML = '';
     for (let i = 0; i < 15; i++) {
@@ -110,7 +146,6 @@ export class HudController {
       this.rpmLedEls.push(led);
     }
 
-    // Precompute minimap projection
     this.prepareMinimap(track);
 
     this.btnCam.addEventListener('click', callbacks.onToggleCamera);
@@ -119,8 +154,21 @@ export class HudController {
     this.btnMute.addEventListener('click', callbacks.onToggleMute);
     this.btnReset.addEventListener('click', callbacks.onReset);
     this.btnLobby.addEventListener('click', callbacks.onReturnToLobby);
+    this.btnSkipQuali.addEventListener('click', callbacks.onSkipQualifying);
+    this.btnSummaryLobby.addEventListener('click', () => {
+      this.hideSummaryModal();
+      callbacks.onReturnToLobby();
+    });
+    this.btnSummaryPrimary.addEventListener('click', () => {
+      const phase = this.lastSummaryPhase;
+      this.hideSummaryModal();
+      if (phase === 'QUALI_RESULTS') {
+        callbacks.onStartMainRace();
+      } else {
+        callbacks.onReplayQuickRace();
+      }
+    });
 
-    // Settings Modal Listeners
     this.btnKeys.addEventListener('click', () => this.toggleSettingsModal());
     this.btnSettingsClose.addEventListener('click', () => this.setSettingsOpen(false));
     this.btnKeysDone.addEventListener('click', () => this.setSettingsOpen(false));
@@ -172,6 +220,14 @@ export class HudController {
 
   public setVisible(visible: boolean): void {
     this.hudRoot.classList.toggle('hidden', !visible);
+    if (!visible) {
+      this.hideSummaryModal();
+    }
+  }
+
+  public hideSummaryModal(): void {
+    this.summaryModal.classList.add('hidden');
+    this.lastSummaryPhase = null;
   }
 
   public setTeamDisplay(teamShortName: string, driverCode: string, primaryHex: string): void {
@@ -222,7 +278,6 @@ export class HudController {
 
   private assignKeyToAction(action: KeyAction, newCode: string): void {
     const prevCode = this.bindings[action];
-    // If another action already uses newCode, swap keys cleanly
     for (const other of KEY_ACTION_ORDER) {
       if (other !== action && this.bindings[other] === newCode) {
         this.bindings[other] = prevCode;
@@ -320,11 +375,16 @@ export class HudController {
   }
 
   public update(
-    car: CarState,
+    snapshot: SessionSnapshot,
     cameraMode: CameraMode,
     activeDevice: 'keyboard' | 'gamepad'
   ): void {
-    this.lapEl.textContent = String(car.lap);
+    const car = snapshot.player.physics.state;
+    const isQuick = snapshot.mode === 'QUICK_RACE';
+
+    this.lapEl.textContent = isQuick && snapshot.phase === 'RACING'
+      ? `${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`
+      : String(car.lap);
     this.currentLapEl.textContent = formatTime(car.currentLapTime);
     this.bestLapEl.textContent = car.bestLapTime !== null ? formatTime(car.bestLapTime) : '--:--.---';
     this.lastLapEl.textContent = car.lastLapTime !== null ? formatTime(car.lastLapTime) : '--:--.---';
@@ -361,7 +421,205 @@ export class HudController {
       }
     }
 
-    this.drawMinimap(car.x, car.z);
+    // Quick Race specific panels
+    this.hintBanner.classList.toggle('hidden', isQuick);
+    this.raceControlEl.classList.toggle(
+      'hidden',
+      !isQuick || snapshot.phase === 'QUALI_RESULTS' || snapshot.phase === 'RACE_RESULTS'
+    );
+
+    const showTower = isQuick && (snapshot.phase === 'GRID_LIGHTS' || snapshot.phase === 'RACING');
+    this.timingTowerEl.classList.toggle('hidden', !showTower);
+    if (showTower) {
+      if (this.towerTick % 6 === 0) {
+        this.renderTimingTower(snapshot.racers);
+      }
+      this.towerTick++;
+    }
+
+    // 5 Red Lights Overlay
+    const showLights = isQuick && snapshot.phase === 'GRID_LIGHTS';
+    this.startLightsEl.classList.toggle('hidden', !showLights);
+    if (showLights) {
+      for (let i = 0; i < 5; i++) {
+        this.lightBulbs[i].classList.toggle('lit', i < snapshot.lightsCount);
+      }
+      this.lightsCaptionEl.textContent = snapshot.jumpStartTriggered
+        ? 'JUMP START! +5.0s PENALTY'
+        : snapshot.lightsCount === 5
+          ? 'READY FOR LIGHTS OUT...'
+          : 'HOLD FOR LIGHTS OUT';
+    }
+
+    // Race Control Banner
+    if (isQuick) {
+      this.updateRaceControlBanner(snapshot);
+    }
+
+    // Quick Race Tire / Wing / Penalty telemetry
+    const showQuickTel = isQuick && (snapshot.phase === 'GRID_LIGHTS' || snapshot.phase === 'RACING');
+    this.quickTelemetryEl.classList.toggle('hidden', !showQuickTel);
+    if (showQuickTel) {
+      const tirePct = Math.round(car.tireLife * 100);
+      this.tireLifeEl.textContent = `TIRE ${tirePct}%`;
+      this.tireLifeEl.className = `qt-pill${tirePct <= 40 ? ' danger' : tirePct <= 65 ? ' warn' : ''}`;
+
+      const dmgPct = Math.round((car.frontWingDamage / 0.4) * 100);
+      this.wingStatusEl.textContent = dmgPct <= 5 ? 'WING OK' : `WING -${dmgPct}%`;
+      this.wingStatusEl.className = `qt-pill${dmgPct >= 50 ? ' danger' : dmgPct > 5 ? ' warn' : ''}`;
+
+      this.penaltyPillEl.textContent = `PEN +${car.penaltySeconds}s`;
+      this.penaltyPillEl.className = `qt-pill${car.penaltySeconds > 0 ? ' danger' : ''}`;
+    }
+
+    // Qualifying / Race Results Summary Modal
+    if (snapshot.phase === 'QUALI_RESULTS' || snapshot.phase === 'RACE_RESULTS') {
+      if (this.lastSummaryPhase !== snapshot.phase) {
+        this.openSummaryModal(snapshot);
+      }
+    } else if (this.lastSummaryPhase !== null) {
+      this.hideSummaryModal();
+    }
+
+    this.drawMinimap(snapshot);
+  }
+
+  private updateRaceControlBanner(snapshot: SessionSnapshot): void {
+    const car = snapshot.player.physics.state;
+    const isQuali = snapshot.phase === 'QUALIFYING';
+
+    this.rcSessionEl.textContent = isQuali
+      ? 'ONE-SHOT QUALIFYING'
+      : `QUICK RACE · LAP ${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`;
+    this.btnSkipQuali.classList.toggle('hidden', !isQuali);
+
+    this.rcPosEl.classList.toggle('hidden', isQuali);
+    if (!isQuali) {
+      this.rcPosEl.textContent = `P${snapshot.player.position} / ${snapshot.racers.length}`;
+    }
+
+    const yellowSectors: string[] = [];
+    snapshot.sectorYellowFlags.forEach((y, idx) => {
+      if (y) yellowSectors.push(`S${idx + 1}`);
+    });
+    if (yellowSectors.length > 0) {
+      this.rcFlagEl.textContent = `YELLOW ${yellowSectors.join(' ')}`;
+      this.rcFlagEl.className = 'rc-chip rc-flag-yellow';
+    } else {
+      this.rcFlagEl.textContent = 'GREEN FLAG';
+      this.rcFlagEl.className = 'rc-chip rc-flag-green';
+    }
+
+    if (car.drsActive) {
+      this.rcDrsEl.textContent = 'DRS OPEN';
+      this.rcDrsEl.className = 'rc-chip rc-drs open';
+    } else if (car.drsArmed) {
+      this.rcDrsEl.textContent = 'DRS ARMED';
+      this.rcDrsEl.className = 'rc-chip rc-drs armed';
+    } else {
+      this.rcDrsEl.textContent = 'DRS';
+      this.rcDrsEl.className = 'rc-chip rc-drs off';
+    }
+
+    this.rcTowEl.classList.toggle('hidden', car.slipstream < 0.15);
+
+    if (snapshot.alert) {
+      this.rcAlertEl.textContent = snapshot.alert.text;
+      this.rcAlertEl.className = `rc-alert ${snapshot.alert.tone}`;
+      this.rcAlertEl.classList.remove('hidden');
+    } else {
+      this.rcAlertEl.classList.add('hidden');
+    }
+  }
+
+  private renderTimingTower(racers: RaceRacer[]): void {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < racers.length; i++) {
+      const r = racers[i];
+      const row = document.createElement('div');
+      row.className = `tower-row${r.isPlayer ? ' player' : ''}`;
+
+      const posEl = document.createElement('span');
+      posEl.textContent = String(r.position);
+
+      const barEl = document.createElement('span');
+      barEl.className = 'tower-color';
+      barEl.style.backgroundColor = r.team.colors.primary;
+
+      const drvEl = document.createElement('span');
+      drvEl.className = 'tower-driver';
+      drvEl.textContent = r.driver.code;
+      if (r.physics.state.penaltySeconds > 0) {
+        const pen = document.createElement('span');
+        pen.className = 'tower-pen';
+        pen.textContent = `+${r.physics.state.penaltySeconds}s`;
+        drvEl.appendChild(pen);
+      }
+
+      const gapEl = document.createElement('span');
+      gapEl.className = 'tower-gap';
+      gapEl.textContent = i === 0 ? 'LEADER' : `+${r.gapToLeaderSec.toFixed(1)}s`;
+
+      row.append(posEl, barEl, drvEl, gapEl);
+      frag.appendChild(row);
+    }
+    this.towerRowsEl.innerHTML = '';
+    this.towerRowsEl.appendChild(frag);
+  }
+
+  private openSummaryModal(snapshot: SessionSnapshot): void {
+    this.lastSummaryPhase = snapshot.phase;
+    const isQuali = snapshot.phase === 'QUALI_RESULTS';
+    this.summarySubtitleEl.textContent = `IMOLA CIRCUIT · ${snapshot.racers.length} CARS · ${snapshot.difficulty.toUpperCase()}`;
+    this.summaryTitleEl.textContent = isQuali
+      ? 'ONE-SHOT QUALIFYING GRID'
+      : `QUICK RACE RESULTS (${snapshot.raceLaps} LAPS)`;
+    this.summaryColTimeEl.textContent = isQuali ? 'QUALI TIME' : 'GAP / TIME';
+    this.btnSummaryPrimary.textContent = isQuali ? '본 레이스 출발 →' : '다시 레이스';
+
+    this.summaryTbodyEl.innerHTML = '';
+    snapshot.racers.forEach((r, idx) => {
+      const tr = document.createElement('tr');
+      if (r.isPlayer) tr.className = 'player-row';
+
+      const tdPos = document.createElement('td');
+      tdPos.textContent = `P${idx + 1}`;
+
+      const tdDrv = document.createElement('td');
+      tdDrv.textContent = `#${r.driver.number} ${r.driver.name} (${r.driver.code})`;
+
+      const tdTeam = document.createElement('td');
+      const teamWrap = document.createElement('div');
+      teamWrap.className = 'summary-team-cell';
+      const sw = document.createElement('span');
+      sw.className = 'summary-swatch';
+      sw.style.backgroundColor = r.team.colors.primary;
+      const tName = document.createElement('span');
+      tName.textContent = r.team.shortName;
+      teamWrap.append(sw, tName);
+      tdTeam.appendChild(teamWrap);
+
+      const tdTime = document.createElement('td');
+      tdTime.className = 'mono';
+      if (isQuali) {
+        tdTime.textContent = r.qualiTimeSec !== null ? formatTime(r.qualiTimeSec) : '--:--.---';
+      } else {
+        tdTime.textContent =
+          idx === 0
+            ? formatTime(r.estimatedFinishSec ?? snapshot.raceElapsedSec)
+            : `+${r.gapToLeaderSec.toFixed(2)}s`;
+      }
+
+      const tdPen = document.createElement('td');
+      tdPen.className = 'mono';
+      tdPen.textContent =
+        r.physics.state.penaltySeconds > 0 ? `+${r.physics.state.penaltySeconds}s` : '-';
+
+      tr.append(tdPos, tdDrv, tdTeam, tdTime, tdPen);
+      this.summaryTbodyEl.appendChild(tr);
+    });
+
+    this.summaryModal.classList.remove('hidden');
   }
 
   private updateSectorPill(el: HTMLElement, idx: number, time: number | null): void {
@@ -369,7 +627,7 @@ export class HudController {
     el.classList.toggle('recorded', time !== null);
   }
 
-  private drawMinimap(carX: number, carZ: number): void {
+  private drawMinimap(snapshot: SessionSnapshot): void {
     const ctx = this.minimapCtx;
     const w = this.minimapCanvas.width;
     const h = this.minimapCanvas.height;
@@ -377,6 +635,7 @@ export class HudController {
 
     if (this.minimapPoints.length === 0) return;
 
+    // Draw base track outline
     ctx.beginPath();
     ctx.moveTo(this.minimapPoints[0].x, this.minimapPoints[0].y);
     for (let i = 1; i < this.minimapPoints.length; i++) {
@@ -384,23 +643,55 @@ export class HudController {
     }
     ctx.closePath();
     ctx.lineWidth = 4;
-    ctx.strokeStyle = 'rgba(226, 232, 240, 0.55)';
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.52)';
     ctx.stroke();
+
+    // Highlight yellow flag sector(s) on minimap
+    const totalPts = this.minimapPoints.length;
+    snapshot.sectorYellowFlags.forEach((yellow, secIdx) => {
+      if (!yellow) return;
+      const startT = this.sectors[secIdx];
+      const endT = secIdx < 2 ? this.sectors[secIdx + 1] : 1.0;
+      const i0 = Math.floor(startT * totalPts);
+      const i1 = Math.min(totalPts - 1, Math.floor(endT * totalPts));
+      ctx.beginPath();
+      ctx.moveTo(this.minimapPoints[i0].x, this.minimapPoints[i0].y);
+      for (let k = i0 + 1; k <= i1; k++) {
+        ctx.lineTo(this.minimapPoints[k].x, this.minimapPoints[k].y);
+      }
+      ctx.lineWidth = 4.5;
+      ctx.strokeStyle = '#facc15';
+      ctx.stroke();
+    });
 
     // Start/Finish marker
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(this.minimapPoints[0].x - 2.5, this.minimapPoints[0].y - 2.5, 5, 5);
 
-    // Player dot
     const { minX, minZ, scale, offsetX, offsetY } = this.minimapTransform;
-    const px = offsetX + (carX - minX) * scale;
-    const py = offsetY + (carZ - minZ) * scale;
 
+    // Draw AI dots in Quick Race (except during solo Qualifying)
+    if (snapshot.mode === 'QUICK_RACE' && snapshot.phase !== 'QUALIFYING') {
+      for (const r of snapshot.racers) {
+        if (r.isPlayer) continue;
+        const px = offsetX + (r.physics.state.x - minX) * scale;
+        const py = offsetY + (r.physics.state.z - minZ) * scale;
+        ctx.beginPath();
+        ctx.arc(px, py, 2.8, 0, Math.PI * 2);
+        ctx.fillStyle = r.team.colors.primary;
+        ctx.fill();
+      }
+    }
+
+    // Draw player dot on top
+    const pCar = snapshot.player.physics.state;
+    const ppx = offsetX + (pCar.x - minX) * scale;
+    const ppy = offsetY + (pCar.z - minZ) * scale;
     ctx.beginPath();
-    ctx.arc(px, py, 5, 0, Math.PI * 2);
-    ctx.fillStyle = '#ff8000';
+    ctx.arc(ppx, ppy, 5, 0, Math.PI * 2);
+    ctx.fillStyle = snapshot.player.team.colors.primary;
     ctx.fill();
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.6;
     ctx.strokeStyle = '#ffffff';
     ctx.stroke();
   }

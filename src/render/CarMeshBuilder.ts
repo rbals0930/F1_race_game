@@ -6,6 +6,8 @@ export interface CarVisuals {
   frontRightPivot: THREE.Group;
   wheels: THREE.Mesh[];
   setLivery: (primaryHex: string, secondaryHex: string) => void;
+  setDrsOpen: (open: boolean) => void;
+  setDamage: (level: number) => void;
   updatePose: (
     x: number,
     y: number,
@@ -17,90 +19,142 @@ export interface CarVisuals {
   ) => void;
 }
 
+interface SharedCarGeometries {
+  chassis: THREE.BoxGeometry;
+  nose: THREE.BoxGeometry;
+  frontWing: THREE.BoxGeometry;
+  frontEndplate: THREE.BoxGeometry;
+  sidepod: THREE.BoxGeometry;
+  floor: THREE.BoxGeometry;
+  engineCover: THREE.BoxGeometry;
+  tcamStem: THREE.BoxGeometry;
+  tcamBar: THREE.BoxGeometry;
+  helmet: THREE.SphereGeometry;
+  halo: THREE.BoxGeometry;
+  rearWingTop: THREE.BoxGeometry;
+  rearEndplate: THREE.BoxGeometry;
+  frontTire: THREE.CylinderGeometry;
+  frontRim: THREE.CylinderGeometry;
+  rearTire: THREE.CylinderGeometry;
+  rearRim: THREE.CylinderGeometry;
+}
+
+let cachedGeos: SharedCarGeometries | null = null;
+
+function getSharedCarGeometries(): SharedCarGeometries {
+  if (cachedGeos) return cachedGeos;
+
+  const frontTire = new THREE.CylinderGeometry(0.34, 0.34, 0.34, 12);
+  frontTire.rotateZ(Math.PI / 2);
+  const frontRim = new THREE.CylinderGeometry(0.34 * 0.55, 0.34 * 0.55, 0.36, 8);
+  frontRim.rotateZ(Math.PI / 2);
+
+  const rearTire = new THREE.CylinderGeometry(0.36, 0.36, 0.42, 12);
+  rearTire.rotateZ(Math.PI / 2);
+  const rearRim = new THREE.CylinderGeometry(0.36 * 0.55, 0.36 * 0.55, 0.44, 8);
+  rearRim.rotateZ(Math.PI / 2);
+
+  cachedGeos = {
+    chassis: new THREE.BoxGeometry(0.95, 0.44, 3.3),
+    nose: new THREE.BoxGeometry(0.54, 0.28, 1.45),
+    frontWing: new THREE.BoxGeometry(2.05, 0.09, 0.56),
+    frontEndplate: new THREE.BoxGeometry(0.08, 0.32, 0.62),
+    sidepod: new THREE.BoxGeometry(0.45, 0.36, 1.85),
+    floor: new THREE.BoxGeometry(1.78, 0.06, 3.2),
+    engineCover: new THREE.BoxGeometry(0.55, 0.42, 1.55),
+    tcamStem: new THREE.BoxGeometry(0.14, 0.26, 0.24),
+    tcamBar: new THREE.BoxGeometry(0.52, 0.08, 0.16),
+    helmet: new THREE.SphereGeometry(0.2, 8, 8),
+    halo: new THREE.BoxGeometry(0.56, 0.07, 0.72),
+    rearWingTop: new THREE.BoxGeometry(1.5, 0.14, 0.48),
+    rearEndplate: new THREE.BoxGeometry(0.07, 0.68, 0.56),
+    frontTire,
+    frontRim,
+    rearTire,
+    rearRim,
+  };
+  return cachedGeos;
+}
+
+const sharedCarbonMat = new THREE.MeshLambertMaterial({ color: 0x161920 });
+const sharedTireMat = new THREE.MeshLambertMaterial({ color: 0x121316 });
+const sharedRimMat = new THREE.MeshLambertMaterial({ color: 0x94a3b8 });
+const sharedHelmetMat = new THREE.MeshLambertMaterial({ color: 0xfacc15 });
+
 export function buildCarVisuals(primaryHex: string, secondaryHex: string): CarVisuals {
+  const geos = getSharedCarGeometries();
   const root = new THREE.Group();
   root.rotation.order = 'YXZ';
 
   const primaryMat = new THREE.MeshLambertMaterial({ color: primaryHex });
   const secondaryMat = new THREE.MeshLambertMaterial({ color: secondaryHex });
-  const carbonMat = new THREE.MeshLambertMaterial({ color: 0x161920 });
-  const tireMat = new THREE.MeshLambertMaterial({ color: 0x121316 });
-  const rimMat = new THREE.MeshLambertMaterial({ color: 0x94a3b8 });
-  const helmetMat = new THREE.MeshLambertMaterial({ color: 0xfacc15 });
+  const frontWingMat = new THREE.MeshLambertMaterial({ color: secondaryHex });
 
   // Main monocoque body (aligned with +Z forward)
-  const chassis = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.44, 3.3), primaryMat);
+  const chassis = new THREE.Mesh(geos.chassis, primaryMat);
   chassis.position.set(0, 0.42, 0.05);
   root.add(chassis);
 
   // Tapered nose cone (+Z)
-  const nose = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.28, 1.45), primaryMat);
+  const nose = new THREE.Mesh(geos.nose, primaryMat);
   nose.position.set(0, 0.34, 2.15);
   nose.rotation.x = 0.09;
   root.add(nose);
 
-  // Front wing + endplates
-  const frontWing = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.09, 0.56), secondaryMat);
-  frontWing.position.set(0, 0.16, 2.75);
-  root.add(frontWing);
-
-  const endplateGeo = new THREE.BoxGeometry(0.08, 0.32, 0.62);
-  const fEndL = new THREE.Mesh(endplateGeo, primaryMat);
-  fEndL.position.set(1.02, 0.26, 2.75);
-  const fEndR = new THREE.Mesh(endplateGeo, primaryMat);
-  fEndR.position.set(-1.02, 0.26, 2.75);
-  root.add(fEndL, fEndR);
+  // Front wing assembly (tilts visibly on impact damage)
+  const frontWingGroup = new THREE.Group();
+  frontWingGroup.position.set(0, 0.16, 2.75);
+  const frontWing = new THREE.Mesh(geos.frontWing, frontWingMat);
+  const fEndL = new THREE.Mesh(geos.frontEndplate, primaryMat);
+  fEndL.position.set(1.02, 0.1, 0);
+  const fEndR = new THREE.Mesh(geos.frontEndplate, primaryMat);
+  fEndR.position.set(-1.02, 0.1, 0);
+  frontWingGroup.add(frontWing, fEndL, fEndR);
+  root.add(frontWingGroup);
 
   // Sidepods
-  const sidepodGeo = new THREE.BoxGeometry(0.45, 0.36, 1.85);
-  const podL = new THREE.Mesh(sidepodGeo, primaryMat);
+  const podL = new THREE.Mesh(geos.sidepod, primaryMat);
   podL.position.set(0.68, 0.38, -0.15);
-  const podR = new THREE.Mesh(sidepodGeo, primaryMat);
+  const podR = new THREE.Mesh(geos.sidepod, primaryMat);
   podR.position.set(-0.68, 0.38, -0.15);
   root.add(podL, podR);
 
   // Floor plank
-  const floor = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.06, 3.2), carbonMat);
+  const floor = new THREE.Mesh(geos.floor, sharedCarbonMat);
   floor.position.set(0, 0.16, -0.15);
   root.add(floor);
 
   // Engine cover & shark fin
-  const engineCover = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.42, 1.55), secondaryMat);
+  const engineCover = new THREE.Mesh(geos.engineCover, secondaryMat);
   engineCover.position.set(0, 0.72, -0.85);
   root.add(engineCover);
 
   // Airbox / T-cam pod
-  const tcamStem = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.26, 0.24), carbonMat);
+  const tcamStem = new THREE.Mesh(geos.tcamStem, sharedCarbonMat);
   tcamStem.position.set(0, 1.08, -0.25);
-  const tcamBar = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.08, 0.16), primaryMat);
+  const tcamBar = new THREE.Mesh(geos.tcamBar, primaryMat);
   tcamBar.position.set(0, 1.22, -0.25);
   root.add(tcamStem, tcamBar);
 
   // Driver helmet & Halo
-  const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.2, 8, 8), helmetMat);
+  const helmet = new THREE.Mesh(geos.helmet, sharedHelmetMat);
   helmet.position.set(0, 0.76, 0.15);
-  const halo = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.07, 0.72), carbonMat);
+  const halo = new THREE.Mesh(geos.halo, sharedCarbonMat);
   halo.position.set(0, 0.87, 0.32);
   root.add(helmet, halo);
 
-  // Rear wing
-  const rearWingTop = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.14, 0.48), secondaryMat);
-  rearWingTop.position.set(0, 0.98, -2.15);
-  const rEndGeo = new THREE.BoxGeometry(0.07, 0.68, 0.56);
-  const rEndL = new THREE.Mesh(rEndGeo, primaryMat);
+  // Rear wing + DRS flap
+  const rearWingFlap = new THREE.Mesh(geos.rearWingTop, secondaryMat);
+  rearWingFlap.position.set(0, 0.98, -2.15);
+  const rEndL = new THREE.Mesh(geos.rearEndplate, primaryMat);
   rEndL.position.set(0.75, 0.72, -2.15);
-  const rEndR = new THREE.Mesh(rEndGeo, primaryMat);
+  const rEndR = new THREE.Mesh(geos.rearEndplate, primaryMat);
   rEndR.position.set(-0.75, 0.72, -2.15);
-  root.add(rearWingTop, rEndL, rEndR);
+  root.add(rearWingFlap, rEndL, rEndR);
 
-  // Wheels (Cylinder rotated around Z so axis is X)
-  const makeWheel = (radius: number, width: number): THREE.Mesh => {
-    const wheelGeo = new THREE.CylinderGeometry(radius, radius, width, 14);
-    wheelGeo.rotateZ(Math.PI / 2);
-    const wheel = new THREE.Mesh(wheelGeo, tireMat);
-    const rimGeo = new THREE.CylinderGeometry(radius * 0.55, radius * 0.55, width + 0.02, 10);
-    rimGeo.rotateZ(Math.PI / 2);
-    const rim = new THREE.Mesh(rimGeo, rimMat);
+  const makeWheel = (isFront: boolean): THREE.Mesh => {
+    const wheel = new THREE.Mesh(isFront ? geos.frontTire : geos.rearTire, sharedTireMat);
+    const rim = new THREE.Mesh(isFront ? geos.frontRim : geos.rearRim, sharedRimMat);
     wheel.add(rim);
     return wheel;
   };
@@ -109,24 +163,27 @@ export function buildCarVisuals(primaryHex: string, secondaryHex: string): CarVi
 
   const frontLeftPivot = new THREE.Group();
   frontLeftPivot.position.set(0.95, 0.34, 1.65);
-  const flWheel = makeWheel(0.34, 0.34);
+  const flWheel = makeWheel(true);
   frontLeftPivot.add(flWheel);
   root.add(frontLeftPivot);
   wheels.push(flWheel);
 
   const frontRightPivot = new THREE.Group();
   frontRightPivot.position.set(-0.95, 0.34, 1.65);
-  const frWheel = makeWheel(0.34, 0.34);
+  const frWheel = makeWheel(true);
   frontRightPivot.add(frWheel);
   root.add(frontRightPivot);
   wheels.push(frWheel);
 
-  const rlWheel = makeWheel(0.36, 0.42);
+  const rlWheel = makeWheel(false);
   rlWheel.position.set(0.98, 0.36, -1.55);
-  const rrWheel = makeWheel(0.36, 0.42);
+  const rrWheel = makeWheel(false);
   rrWheel.position.set(-0.98, 0.36, -1.55);
   root.add(rlWheel, rrWheel);
   wheels.push(rlWheel, rrWheel);
+
+  let currentSecondary = new THREE.Color(secondaryHex);
+  const damageTint = new THREE.Color(0x334155);
 
   return {
     root,
@@ -136,13 +193,24 @@ export function buildCarVisuals(primaryHex: string, secondaryHex: string): CarVi
     setLivery: (nextPrimaryHex, nextSecondaryHex) => {
       primaryMat.color.set(nextPrimaryHex);
       secondaryMat.color.set(nextSecondaryHex);
+      currentSecondary = new THREE.Color(nextSecondaryHex);
+      frontWingMat.color.copy(currentSecondary);
+    },
+    setDrsOpen: (open) => {
+      rearWingFlap.rotation.x = open ? -0.45 : 0;
+      rearWingFlap.position.y = open ? 1.03 : 0.98;
+    },
+    setDamage: (level) => {
+      const clamped = Math.max(0, Math.min(0.4, level));
+      frontWingGroup.rotation.z = clamped * 0.28;
+      frontWingGroup.position.y = 0.16 - clamped * 0.06;
+      frontWingMat.color.copy(currentSecondary).lerp(damageTint, clamped * 1.4);
     },
     updatePose: (x, y, z, yaw, pitch, steerAngle, wheelSpinAngle) => {
       root.position.set(x, y, z);
       root.rotation.y = yaw;
       root.rotation.x = -pitch;
 
-      // Positive steer = turn right = negative yaw around Y
       frontLeftPivot.rotation.y = -steerAngle;
       frontRightPivot.rotation.y = -steerAngle;
 

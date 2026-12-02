@@ -1,3 +1,4 @@
+import type { AiDifficulty } from '../ai/AiDriver';
 import type { TeamDef, TeamDriverDef } from '../track/types';
 
 export type ScreenMode = 'lobby' | 'solo' | 'garage' | 'race';
@@ -5,11 +6,13 @@ export type ScreenMode = 'lobby' | 'solo' | 'garage' | 'race';
 export interface LobbyCallbacks {
   onSelectionChanged: (team: TeamDef, driver: TeamDriverDef) => void;
   onStartTimeTrial: () => void;
+  onStartQuickRace: (difficulty: AiDifficulty, raceLaps: number) => void;
   onOpenSettings: () => void;
   isSettingsOpen: () => boolean;
 }
 
 const STORAGE_KEY = 'imola_selected_garage_v1';
+const QUICK_PREFS_KEY = 'imola_quick_race_prefs_v1';
 
 const STAT_ROWS: { key: keyof TeamDef['carStats']; label: string }[] = [
   { key: 'topSpeed', label: '최고속도' },
@@ -34,6 +37,7 @@ export class LobbyController {
   private readonly garageSwatchPrimaryEl = document.getElementById('garage-swatch-primary')!;
   private readonly garageSwatchSecondaryEl = document.getElementById('garage-swatch-secondary')!;
   private readonly garageTeamNameEl = document.getElementById('garage-team-name')!;
+  private readonly garageTraitPillsEl = document.getElementById('garage-trait-pills')!;
   private readonly garageDriverChipsEl = document.getElementById('garage-driver-chips')!;
   private readonly garageStatBarsEl = document.getElementById('garage-stat-bars')!;
 
@@ -42,15 +46,55 @@ export class LobbyController {
   private screenMode: ScreenMode = 'lobby';
   private selectedTeamIndex = 0;
   private selectedDriverIndex = 0;
+  private quickDifficulty: AiDifficulty = 'normal';
+  private quickRaceLaps = 21;
   private toastTimer: number | null = null;
 
   constructor(teams: TeamDef[], callbacks: LobbyCallbacks) {
     this.teams = teams;
     this.callbacks = callbacks;
     this.restoreSelection();
+    this.restoreQuickPrefs();
     this.bindButtons();
     this.renderAll();
+    this.renderQuickPrefs();
     this.setScreenMode('lobby');
+  }
+
+  private restoreQuickPrefs(): void {
+    try {
+      const raw = localStorage.getItem(QUICK_PREFS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as { difficulty?: AiDifficulty; laps?: number };
+      if (parsed.difficulty === 'easy' || parsed.difficulty === 'normal' || parsed.difficulty === 'hard') {
+        this.quickDifficulty = parsed.difficulty;
+      }
+      if (parsed.laps === 21 || parsed.laps === 5) {
+        this.quickRaceLaps = parsed.laps;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  private persistQuickPrefs(): void {
+    try {
+      localStorage.setItem(
+        QUICK_PREFS_KEY,
+        JSON.stringify({ difficulty: this.quickDifficulty, laps: this.quickRaceLaps })
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  private renderQuickPrefs(): void {
+    document.querySelectorAll<HTMLButtonElement>('#quick-diff-pills .opt-pill').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.diff === this.quickDifficulty);
+    });
+    document.querySelectorAll<HTMLButtonElement>('#quick-laps-pills .opt-pill').forEach((btn) => {
+      btn.classList.toggle('active', Number(btn.dataset.laps) === this.quickRaceLaps);
+    });
   }
 
   private restoreSelection(): void {
@@ -127,7 +171,28 @@ export class LobbyController {
       this.callbacks.onStartTimeTrial();
     });
     document.getElementById('btn-solo-quick')!.addEventListener('click', () => {
-      this.showToast('AI 퀵 레이스 (22대 · 원샷 퀄리파잉 · 21랩)는 Phase 2에서 구현 예정입니다.');
+      this.setScreenMode('race');
+      this.callbacks.onStartQuickRace(this.quickDifficulty, this.quickRaceLaps);
+    });
+    document.querySelectorAll<HTMLButtonElement>('#quick-diff-pills .opt-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const diff = btn.dataset.diff as AiDifficulty | undefined;
+        if (diff === 'easy' || diff === 'normal' || diff === 'hard') {
+          this.quickDifficulty = diff;
+          this.persistQuickPrefs();
+          this.renderQuickPrefs();
+        }
+      });
+    });
+    document.querySelectorAll<HTMLButtonElement>('#quick-laps-pills .opt-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const laps = Number(btn.dataset.laps);
+        if (laps === 21 || laps === 5) {
+          this.quickRaceLaps = laps;
+          this.persistQuickPrefs();
+          this.renderQuickPrefs();
+        }
+      });
     });
     document.getElementById('btn-solo-full')!.addEventListener('click', () => {
       this.showToast('AI 풀 레이스 (Q1~Q3 · 피트스톱 · 63랩)는 Phase 3에서 구현 예정입니다.');
@@ -222,6 +287,29 @@ export class LobbyController {
     this.garageSwatchSecondaryEl.style.backgroundColor = team.colors.secondary;
     this.garageTeamNameEl.textContent = team.name;
 
+    // Strength / Weakness / Balanced trait pills
+    const sortedStats = [...STAT_ROWS].sort(
+      (a, b) => team.carStats[b.key] - team.carStats[a.key]
+    );
+    const best = sortedStats[0];
+    const worst = sortedStats[sortedStats.length - 1];
+    const total = STAT_ROWS.reduce((sum, r) => sum + team.carStats[r.key], 0);
+    this.garageTraitPillsEl.innerHTML = '';
+
+    const balancedPill = document.createElement('span');
+    balancedPill.className = 'trait-pill neutral';
+    balancedPill.textContent = `BALANCED ${total}`;
+
+    const strengthPill = document.createElement('span');
+    strengthPill.className = 'trait-pill strength';
+    strengthPill.textContent = `강점: ${best.label} ${team.carStats[best.key]}`;
+
+    const weaknessPill = document.createElement('span');
+    weaknessPill.className = 'trait-pill weakness';
+    weaknessPill.textContent = `약점: ${worst.label} ${team.carStats[worst.key]}`;
+
+    this.garageTraitPillsEl.append(balancedPill, strengthPill, weaknessPill);
+
     // Driver chips
     this.garageDriverChipsEl.innerHTML = '';
     team.drivers.forEach((driver, dIdx) => {
@@ -248,11 +336,11 @@ export class LobbyController {
       this.garageDriverChipsEl.appendChild(chip);
     });
 
-    // 5 Car Performance Stat Bars (scale 75..100 for clear visual contrast)
+    // 5 Car Performance Stat Bars (scale 78..100 for crisp balanced contrast)
     this.garageStatBarsEl.innerHTML = '';
     for (const rowDef of STAT_ROWS) {
       const val = team.carStats[rowDef.key];
-      const pct = Math.max(10, Math.min(100, ((val - 72) / 28) * 100));
+      const pct = Math.max(12, Math.min(100, ((val - 78) / 22) * 100));
 
       const row = document.createElement('div');
       row.className = 'stat-row';

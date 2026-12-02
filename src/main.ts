@@ -1,12 +1,13 @@
 import './style.css';
 import * as THREE from 'three';
+import type { AiDifficulty } from './ai/AiDriver';
 import { AudioEngine } from './audio/AudioEngine';
 import { GameLoop } from './core/GameLoop';
 import { InputManager } from './input/InputManager';
 import { loadKeyBindings } from './input/KeyBindings';
-import { CarPhysics } from './physics/CarPhysics';
+import { RaceSessionManager } from './race/RaceSessionManager';
 import { CameraController } from './render/CameraController';
-import { buildCarVisuals } from './render/CarMeshBuilder';
+import { buildCarVisuals, type CarVisuals } from './render/CarMeshBuilder';
 import { buildImolaEnvironment } from './render/EnvironmentBuilder';
 import { buildTrackVisuals } from './render/TrackMeshBuilder';
 import { TrackSpline } from './track/TrackSpline';
@@ -29,10 +30,10 @@ async function bootstrap(): Promise<void> {
 
   // 1. Pure simulation core (1600 samples for high-fidelity real Imola chicanes)
   const trackSpline = new TrackSpline(trackDef, 1600);
-  const carPhysics = new CarPhysics(trackSpline);
+  const raceManager = new RaceSessionManager(trackSpline, teamsData.teams);
   const initialBindings = loadKeyBindings();
   const inputManager = new InputManager(initialBindings);
-  inputManager.setInputPaused(true); // Paused while in Main Lobby
+  inputManager.setInputPaused(true);
 
   // 2. Three.js renderer & clean low-poly scene
   const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
@@ -56,13 +57,18 @@ async function bootstrap(): Promise<void> {
 
   const trackVisuals = buildTrackVisuals(trackSpline);
   scene.add(trackVisuals.group);
+  trackVisuals.setGantryLights(0);
 
+  // Pool of 22 low-poly F1 car meshes (reused across Time Trial & 22-car Quick Race)
   const defaultTeam = teamsData.teams[0];
-  const carVisuals = buildCarVisuals(
-    defaultTeam.colors.primary,
-    defaultTeam.colors.secondary
-  );
-  scene.add(carVisuals.root);
+  const carPool: CarVisuals[] = [];
+  for (let i = 0; i < 22; i++) {
+    const cv = buildCarVisuals(defaultTeam.colors.primary, defaultTeam.colors.secondary);
+    cv.root.visible = i === 0;
+    scene.add(cv.root);
+    carPool.push(cv);
+  }
+  const carVisualMap = new Map<string, CarVisuals>();
 
   const camera = new THREE.PerspectiveCamera(
     62,
@@ -80,6 +86,10 @@ async function bootstrap(): Promise<void> {
   let audioUnlocked = false;
   let lastDevice: 'keyboard' | 'gamepad' = 'keyboard';
   let lobbyController!: LobbyController;
+  let lastQuickConfig: { difficulty: AiDifficulty; laps: number } = {
+    difficulty: 'normal',
+    laps: 21,
+  };
 
   const unlockAudioOnce = (): void => {
     if (!audioUnlocked) {
@@ -97,28 +107,71 @@ async function bootstrap(): Promise<void> {
     hud.setLineButtonActive(brakingLineVisible);
   };
 
-  const applySelectedEntry = (team: TeamDef, driver: TeamDriverDef): void => {
-    carVisuals.setLivery(team.colors.primary, team.colors.secondary);
-    carPhysics.setCarStats(team.carStats);
+  const syncCarPoolToRacers = (): void => {
+    carVisualMap.clear();
+    const racers = raceManager.racers;
+    const hideAi =
+      raceManager.mode === 'TIME_TRIAL' || raceManager.phase === 'QUALIFYING';
+
+    for (let i = 0; i < carPool.length; i++) {
+      const cv = carPool[i];
+      if (i < racers.length) {
+        const r = racers[i];
+        cv.setLivery(r.team.colors.primary, r.team.colors.secondary);
+        cv.setDrsOpen(false);
+        cv.setDamage(0);
+        cv.root.visible = r.isPlayer || !hideAi;
+        carVisualMap.set(r.id, cv);
+      } else {
+        cv.root.visible = false;
+      }
+    }
+  };
+
+  const applyLobbySelection = (team: TeamDef, driver: TeamDriverDef): void => {
+    raceManager.setupTimeTrial(team, driver);
+    syncCarPoolToRacers();
     hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
   };
 
   const enterTimeTrialRace = (): void => {
     const team = lobbyController.getSelectedTeam();
     const driver = lobbyController.getSelectedDriver();
-    applySelectedEntry(team, driver);
-
-    carPhysics.resetToGrid();
+    raceManager.setupTimeTrial(team, driver);
+    syncCarPoolToRacers();
+    trackVisuals.setGantryLights(0);
+    hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
     hud.setVisible(true);
     unlockAudioOnce();
     audioEngine.setActive(true);
+    inputManager.resetState();
+    inputManager.setInputPaused(false);
+  };
+
+  const enterQuickRace = (difficulty: AiDifficulty, raceLaps: number): void => {
+    lastQuickConfig = { difficulty, laps: raceLaps };
+    const team = lobbyController.getSelectedTeam();
+    const driver = lobbyController.getSelectedDriver();
+    raceManager.setupQuickRace(team, driver, difficulty, raceLaps);
+    syncCarPoolToRacers();
+    trackVisuals.setGantryLights(0);
+    hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
+    hud.setVisible(true);
+    unlockAudioOnce();
+    audioEngine.setActive(true);
+    inputManager.resetState();
     inputManager.setInputPaused(false);
   };
 
   const returnToLobby = (): void => {
+    inputManager.resetState();
     inputManager.setInputPaused(true);
     audioEngine.setActive(false);
-    carPhysics.resetToGrid();
+    trackVisuals.setGantryLights(0);
+    const team = lobbyController.getSelectedTeam();
+    const driver = lobbyController.getSelectedDriver();
+    raceManager.setupTimeTrial(team, driver);
+    syncCarPoolToRacers();
     hud.setVisible(false);
     lobbyController.setScreenMode('lobby');
   };
@@ -134,7 +187,8 @@ async function bootstrap(): Promise<void> {
     },
     onToggleGearMode: () => {
       unlockAudioOnce();
-      carPhysics.state.autoGear = !carPhysics.state.autoGear;
+      const st = raceManager.player.physics.state;
+      st.autoGear = !st.autoGear;
     },
     onToggleMute: () => {
       unlockAudioOnce();
@@ -143,15 +197,34 @@ async function bootstrap(): Promise<void> {
     },
     onReset: () => {
       unlockAudioOnce();
-      carPhysics.resetToNearestTrackPoint();
+      raceManager.player.physics.resetToNearestTrackPoint();
     },
     onReturnToLobby: returnToLobby,
+    onSkipQualifying: () => {
+      unlockAudioOnce();
+      raceManager.skipQualifying();
+      inputManager.setInputPaused(true);
+      audioEngine.setActive(false);
+    },
+    onStartMainRace: () => {
+      unlockAudioOnce();
+      raceManager.startMainRace();
+      syncCarPoolToRacers();
+      audioEngine.setActive(true);
+      inputManager.resetState();
+      inputManager.setInputPaused(false);
+    },
+    onReplayQuickRace: () => {
+      enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
+    },
     onBindingsChanged: (nextBindings) => {
       inputManager.setBindings(nextBindings);
     },
     onSettingsOpenChanged: (open) => {
       if (lobbyController.getScreenMode() === 'race') {
-        inputManager.setInputPaused(open);
+        const blockingModal =
+          raceManager.phase === 'QUALI_RESULTS' || raceManager.phase === 'RACE_RESULTS';
+        inputManager.setInputPaused(open || blockingModal);
       }
     },
     isSettingsShortcutAllowed: () => lobbyController.getScreenMode() === 'race',
@@ -160,15 +233,15 @@ async function bootstrap(): Promise<void> {
 
   lobbyController = new LobbyController(teamsData.teams, {
     onSelectionChanged: (team, driver) => {
-      applySelectedEntry(team, driver);
+      applyLobbySelection(team, driver);
     },
     onStartTimeTrial: enterTimeTrialRace,
+    onStartQuickRace: enterQuickRace,
     onOpenSettings: () => hud.openSettings(),
     isSettingsOpen: () => hud.isSettingsOpen(),
   });
 
-  // Apply persisted team/driver selection on startup
-  applySelectedEntry(
+  applyLobbySelection(
     lobbyController.getSelectedTeam(),
     lobbyController.getSelectedDriver()
   );
@@ -193,7 +266,13 @@ async function bootstrap(): Promise<void> {
         return;
       }
 
-      const input = inputManager.poll(dt, carPhysics.state.speedMps);
+      if (raceManager.phase === 'QUALI_RESULTS' || raceManager.phase === 'RACE_RESULTS') {
+        inputManager.setInputPaused(true);
+        audioEngine.setActive(false);
+        return;
+      }
+
+      const input = inputManager.poll(dt, raceManager.player.physics.state.speedMps);
       lastDevice = input.activeDevice;
 
       if (input.anyInputTriggered) {
@@ -206,46 +285,73 @@ async function bootstrap(): Promise<void> {
         toggleBrakingLine();
       }
 
-      carPhysics.step(dt, input);
+      raceManager.step(dt, input);
     },
     () => {
-      const s = carPhysics.state;
-      carVisuals.updatePose(
-        s.x,
-        s.y,
-        s.z,
-        s.yaw,
-        s.pitch,
-        s.steerAngle,
-        s.wheelSpinAngle
-      );
+      const snapshot = raceManager.consumeSnapshot();
+
+      // Update 3D car poses & visual states (DRS flap + front-wing damage)
+      for (const r of snapshot.racers) {
+        const cv = carVisualMap.get(r.id);
+        if (!cv || !cv.root.visible) continue;
+        const st = r.physics.state;
+        cv.updatePose(
+          st.x,
+          st.y,
+          st.z,
+          st.yaw,
+          st.pitch,
+          st.steerAngle,
+          st.wheelSpinAngle
+        );
+        cv.setDrsOpen(st.drsActive);
+        cv.setDamage(st.frontWingDamage);
+      }
+
+      // Sync gantry 5 red lights during Grid Countdown
+      trackVisuals.setGantryLights(snapshot.lightsCount);
+
+      // Process discrete race SFX events
+      for (const ev of snapshot.sfxEvents) {
+        if (ev.type === 'light_beep') {
+          audioEngine.playLightBeep(ev.isGo);
+        } else if (ev.type === 'drs_chime') {
+          audioEngine.playDrsChime(ev.open);
+        } else if (ev.type === 'collision') {
+          audioEngine.playCollisionThud(ev.intensity);
+        }
+      }
 
       const mode = lobbyController.getScreenMode();
+      const playerState = snapshot.player.physics.state;
+
       if (mode === 'race') {
-        cameraController.update(camera, s, 1 / 60);
+        cameraController.update(camera, playerState, 1 / 60);
 
         if (brakingLineVisible && frameRenderCounter % 4 === 0) {
-          trackVisuals.updateBrakingLineColors(s.speedMps);
+          trackVisuals.updateBrakingLineColors(playerState.speedMps);
         }
         frameRenderCounter++;
 
-        audioEngine.update(s);
-        hud.update(s, cameraController.mode, lastDevice);
+        audioEngine.update(playerState);
+        hud.update(snapshot, cameraController.mode, lastDevice);
       } else {
-        // Orbit showroom camera smoothly around parked car on Imola Start/Finish grid
         const radius = mode === 'garage' ? 6.6 : 7.4;
         const height = mode === 'garage' ? 2.1 : 2.55;
-        const camX = s.x + Math.cos(menuOrbitAngle) * radius;
-        const camZ = s.z + Math.sin(menuOrbitAngle) * radius;
-        camera.position.set(camX, s.y + height, camZ);
+        const camX = playerState.x + Math.cos(menuOrbitAngle) * radius;
+        const camZ = playerState.z + Math.sin(menuOrbitAngle) * radius;
+        camera.position.set(camX, playerState.y + height, camZ);
 
-        // In Lobby/Solo, nudge look target slightly toward left panel so car frames cleanly on the right
         if (mode === 'lobby' || mode === 'solo') {
           const rightDirX = Math.sin(menuOrbitAngle);
           const rightDirZ = -Math.cos(menuOrbitAngle);
-          camera.lookAt(s.x - rightDirX * 1.45, s.y + 0.65, s.z - rightDirZ * 1.45);
+          camera.lookAt(
+            playerState.x - rightDirX * 1.45,
+            playerState.y + 0.65,
+            playerState.z - rightDirZ * 1.45
+          );
         } else {
-          camera.lookAt(s.x, s.y + 0.6, s.z);
+          camera.lookAt(playerState.x, playerState.y + 0.6, playerState.z);
         }
         if (Math.abs(camera.fov - 52) > 0.1) {
           camera.fov = 52;

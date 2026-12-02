@@ -174,23 +174,23 @@ public/
 
 ## 6. AI 및 11팀 로스터 설계 (AI & Teams)
 
-### 6.1 F1 패러디·오마주 11팀 × 22명 전체 로스터 & 5대 스탯 표
+### 6.1 F1 패러디·오마주 11팀 × 22명 전체 로스터 & 5대 스탯 표 (밸런스 스펙)
 
-상표권/초상권 이슈를 피하면서도 F1 팬에게 익숙한 몰입감을 주기 위해 **실제 F1 팀·드라이버를 오마주한 11팀(22명)**을 구성합니다. 각 팀은 시그니처 리버리 컬러와 **5가지 차량 스탯(`최고속`, `가속`, `코너링`, `제동`, `타이어`, 100점 기준 80~96 범위)**에 따른 뚜렷한 장·단점을 가집니다.
+상표권/초상권 이슈를 피하면서도 공정한 랩타임·멀티플레이 경쟁이 가능하도록 **실제 F1 팀·드라이버를 오마주한 11팀(22명)** 모두 **5대 스탯 총합 `450점` (평균 `90.0점`) 동일 예산** 안에서 서로 다른 주행 성향과 장·단점을 갖도록 설계합니다.
 
-| # | 팀명 (패러디) | 리버리 (주 / 보조) | 드라이버 1 & 2 (약어) | 최고속 | 가속 | 코너링 | 제동 | 타이어 | 핵심 장·단점 특성 |
+| # | 팀명 (패러디) | 리버리 (주 / 보조) | 드라이버 1 & 2 (약어) | 최고속 | 가속 | 코너링 | 제동 | 타이어 | 핵심 장·단점 특성 (총합 450) |
 | :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| 1 | **Papaya Apex GP** | `#FF8000` / `#1E1E24` | Landon North (`NRT`), Oscar Piazzi (`PZI`) | 93 | 95 | 95 | 93 | **96** | 올라운더 & 타이어 관리 최강 (극단적 최고속도 보단 밸런스형) |
-| 2 | **Crimson Toro Racing** | `#121F45` / `#E10600` | Maxx Vanstrom (`VAN`), Luka Lindqvist (`LIN`) | 92 | 94 | **96** | 95 | 91 | 고속 코너링·다운포스 최강 (직선 최고속은 살짝 보수적) |
-| 3 | **Scuderia Cavallo** | `#DC0000` / `#FFF200` | Carlo Leclaire (`LCL`), Lewis Hamilford (`HMF`) | **96** | **96** | 92 | 94 | 86 | 직선 최고속·가속 최강 로켓형 (타이어 마모 다소 빠름) |
-| 4 | **Silver Arrow Werke** | `#C0C6CC` / `#00D2BE` | George Ruston (`RST`), Kimi Antonini (`ANT`) | 93 | 90 | 92 | **95** | 92 | 제동력·고속 안정성 우수 (저속 코너 탈출 가속 소폭 열세) |
-| 5 | **Emerald Crest Racing** | `#006F62` / `#CEDC00` | Fernando Alfonzo (`ALF`), Lance Strolman (`STM`) | 85 | 89 | 91 | 89 | 88 | 저·중속 코너링 및 트랙션 강점 (드래그가 커 직선 최고속 열세) |
-| 6 | **Grove Heritage GP** | `#005AFF` / `#38B6FF` | Alex Alburn (`ALN`), Carlos Sainzo (`SNZ`) | 95 | 90 | 83 | 84 | 86 | 로우 드래그 직선 로켓형 (고속 코너링·제동력 약세) |
-| 7 | **Veloce Bulls Junior** | `#F4F6F9` / `#1D4ED8` | Yuki Tsuda (`TSD`), Isack Hadjari (`HDJ`) | 87 | 88 | 87 | 89 | 82 | 민첩한 1랩 퀄리파잉·제동 강점 (롱런 타이어 관리 취약) |
-| 8 | **Tricolore Alpinist** | `#0090FF` / `#FF69B4` | Pierre Gaslyne (`GSL`), Franco Colapini (`CLP`) | 84 | 84 | 88 | 87 | 87 | 시케인·중속 코너 민첩성 양호 (파워트레인 가속·최고속 열세) |
-| 9 | **Iron Forge Motorsport** | `#2B2D30` / `#E6002B` | Esteban Ocone (`OCN`), Oliver Bearcroft (`BRC`) | 90 | 89 | 82 | 84 | 80 | 직선 가속·슬립스트림 추월 특화 (타이어 마모 빠름, 고속 코너 불안정) |
-| 10 | **Rheinring Works** | `#8D99AE` / `#EF233C` | Nico Hulkner (`HLK`), Gabriel Bortoli (`BRT`) | 83 | 82 | 84 | 85 | 91 | 타이어 관리·내구성 특화 풀 레이스 전략형 (순수 1랩 스피드 부족) |
-| 11 | **Metro Star Motorsport** | `#111317` / `#D4AF37` | Colton Harton (`HRT`), Valtteri Bottan (`BTN`) | 88 | 86 | 80 | 82 | 84 | 신규 참전 언더독·묵직한 직선 파워 (전반적 코너링 밸런스 미성숙) |
+| 1 | **Papaya Apex GP** | `#FF8000` / `#1E1E24` | Landon North (`NRT`), Oscar Piazzi (`PZI`) | 89 | 91 | 91 | 87 | 92 | 올라운더 & 타이어 관리 우수 (제동력 소폭 보수적) |
+| 2 | **Crimson Toro Racing** | `#121F45` / `#E10600` | Maxx Vanstrom (`VAN`), Luka Lindqvist (`LIN`) | 85 | 90 | **97** | 89 | 89 | 하이 다운포스 코너링 최강 (직선 최고속 약세) |
+| 3 | **Scuderia Cavallo** | `#DC0000` / `#FFF200` | Carlo Leclaire (`LCL`), Lewis Hamilford (`HMF`) | 96 | **95** | 85 | 86 | 88 | 직선 최고속·가속 최강 로켓형 (코너링·제동 약세) |
+| 4 | **Silver Arrow Werke** | `#C0C6CC` / `#00D2BE` | George Ruston (`RST`), Kimi Antonini (`ANT`) | 88 | 86 | 90 | **96** | 90 | 레이트 브레이킹 최강 (저속 탈출 가속 소폭 약세) |
+| 5 | **Emerald Crest Racing** | `#006F62` / `#CEDC00` | Fernando Alfonzo (`ALF`), Lance Strolman (`STM`) | 84 | 92 | 94 | 89 | 91 | 저·중속 코너 트랙션 & 탈출 가속 강점 (직선 최고속 최약) |
+| 6 | **Grove Heritage GP** | `#005AFF` / `#38B6FF` | Alex Alburn (`ALN`), Carlos Sainzo (`SNZ`) | **98** | 91 | 83 | 88 | 90 | 극단적 로우 드래그 직선 최강 (코너링 최약) |
+| 7 | **Veloce Bulls Junior** | `#F4F6F9` / `#1D4ED8` | Yuki Tsuda (`TSD`), Isack Hadjari (`HDJ`) | 88 | 94 | 91 | 90 | 87 | 민첩한 가속·시케인 어택 강점 (타이어 마모 다소 빠름) |
+| 8 | **Tricolore Alpinist** | `#0090FF` / `#FF69B4` | Pierre Gaslyne (`GSL`), Franco Colapini (`CLP`) | 86 | 85 | 95 | 93 | 91 | 테크니컬 코너 & 제동 안정형 (직선·가속 약세) |
+| 9 | **Iron Forge Motorsport** | `#2B2D30` / `#E6002B` | Esteban Ocone (`OCN`), Oliver Bearcroft (`BRC`) | 94 | 94 | 84 | 91 | 87 | 스트레이트 어택 & 하드 브레이킹형 (코너링 약세) |
+| 10 | **Rheinring Works** | `#8D99AE` / `#EF233C` | Nico Hulkner (`HLK`), Gabriel Bortoli (`BRT`) | 87 | 88 | 91 | 90 | **94** | 타이어 관리·내구성 최강 전략형 (직선 스피드 다소 부족) |
+| 11 | **Metro Star Motorsport** | `#111317` / `#D4AF37` | Colton Harton (`HRT`), Valtteri Bottan (`BTN`) | 95 | 92 | 84 | 89 | 90 | 아메리칸 파워 직선·가속형 (코너링 밸런스 약세) |
 
 ### 6.2 드라이버 개인차 및 데이터 스키마 (`public/teams/teams.json`)
 
@@ -205,11 +205,11 @@ public/
   "name": "Papaya Apex GP",
   "colors": { "primary": "#FF8000", "secondary": "#1E1E24" },
   "carStats": {
-    "topSpeed": 93,
-    "acceleration": 95,
-    "cornering": 95,
-    "braking": 93,
-    "tireManagement": 96
+    "topSpeed": 89,
+    "acceleration": 91,
+    "cornering": 91,
+    "braking": 87,
+    "tireManagement": 92
   },
   "drivers": [
     { "name": "Landon North", "code": "NRT", "number": 4, "skillDelta": 0.6, "aggression": 0.72, "consistency": 0.90 },

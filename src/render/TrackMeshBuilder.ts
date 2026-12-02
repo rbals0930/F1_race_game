@@ -7,6 +7,7 @@ export interface TrackVisuals {
   brakingLineMesh: THREE.Mesh;
   updateBrakingLineColors: (carSpeedMps: number) => void;
   setBrakingLineVisible: (visible: boolean) => void;
+  setGantryLights: (litCount: number) => void;
 }
 
 function buildStripGeometry(
@@ -360,7 +361,7 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
   group.add(buildWall(-1), buildWall(1));
 
   // 7. Start/Finish Line + Gantry + Grandstands
-  addStartFinishStructures(group, samples[0]);
+  const gantryBulbs = addStartFinishStructures(group, samples[0]);
 
   // 8. Dynamic Braking Line Strip
   const n = samples.length;
@@ -421,10 +422,16 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
     setBrakingLineVisible: (visible: boolean) => {
       brakingLineMesh.visible = visible;
     },
+    setGantryLights: (litCount: number) => {
+      for (let i = 0; i < gantryBulbs.length; i++) {
+        const mat = gantryBulbs[i].material as THREE.MeshBasicMaterial;
+        mat.color.setHex(i < litCount ? 0xef4444 : 0x1e293b);
+      }
+    },
   };
 }
 
-function addStartFinishStructures(group: THREE.Group, start: TrackSample): void {
+function addStartFinishStructures(group: THREE.Group, start: TrackSample): THREE.Mesh[] {
   const sfGroup = new THREE.Group();
   const yaw = Math.atan2(start.tangent.x, start.tangent.z);
   sfGroup.position.set(start.position.x, start.position.y, start.position.z);
@@ -470,12 +477,14 @@ function addStartFinishStructures(group: THREE.Group, start: TrackSample): void 
   const podGeo = new THREE.BoxGeometry(0.45, 0.75, 0.35);
   const podMat = new THREE.MeshLambertMaterial({ color: 0x090d14 });
   const lightGeo = new THREE.CircleGeometry(0.14, 10);
-  const lightMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+  const bulbs: THREE.Mesh[] = [];
   for (let i = -2; i <= 2; i++) {
     const pod = new THREE.Mesh(podGeo, podMat);
     pod.position.set(i * 1.05, 5.95, 0.45);
-    const bulb = new THREE.Mesh(lightGeo, lightMat);
+    const bulbMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+    const bulb = new THREE.Mesh(lightGeo, bulbMat);
     bulb.position.set(i * 1.05, 5.95, 0.64);
+    bulbs.push(bulb);
     sfGroup.add(pod, bulb);
   }
 
@@ -491,4 +500,5 @@ function addStartFinishStructures(group: THREE.Group, start: TrackSample): void 
   }
 
   group.add(sfGroup);
+  return bulbs;
 }
