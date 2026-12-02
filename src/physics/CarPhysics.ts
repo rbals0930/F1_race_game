@@ -29,6 +29,13 @@ export interface CarState {
   z: number;
   yaw: number; // radians, forward = (sin(yaw), 0, cos(yaw))
   pitch: number;
+  prevX: number;
+  prevY: number;
+  prevZ: number;
+  prevYaw: number;
+  prevPitch: number;
+  prevSteerAngle: number;
+  prevWheelSpinAngle: number;
   vx: number;
   vz: number;
   speedMps: number;
@@ -64,6 +71,10 @@ export interface CarState {
   lastLapTime: number | null;
   bestLapTime: number | null;
   sectorTimes: [number | null, number | null, number | null];
+  bestSectorTimes: [number | null, number | null, number | null];
+  lastCompletedSectors: [number | null, number | null, number | null];
+  lapSummaryHoldTimer: number;
+  currentLapInvalid: boolean;
   currentSectorStart: number;
   lastSectorIdx: number;
   trackProgressT: number;
@@ -82,14 +93,26 @@ export interface ExternalRaceFactors {
   enableTireWear?: boolean;
   enableDamage?: boolean;
   trackLimitsEnabled?: boolean;
+  invalidateOnOffTrack?: boolean;
   raceElapsedSec?: number;
 }
 
 export interface StepEvent {
-  type: 'track_limit_warning' | 'track_limit_penalty' | 'lap_complete';
+  type:
+    | 'track_limit_warning'
+    | 'track_limit_penalty'
+    | 'sector_complete'
+    | 'lap_complete'
+    | 'lap_invalidated';
   warnings?: number;
   penaltySeconds?: number;
   lapTime?: number;
+  lapValid?: boolean;
+  invalidateReason?: 'off_track' | 'reset';
+  completedLap?: number;
+  sectorTimes?: [number | null, number | null, number | null];
+  sectorIndex?: 0 | 1 | 2;
+  sectorTime?: number;
 }
 
 const SURFACE_PHYSICS: Record<
@@ -151,6 +174,13 @@ export class CarPhysics {
       z: 0,
       yaw: 0,
       pitch: 0,
+      prevX: 0,
+      prevY: 0,
+      prevZ: 0,
+      prevYaw: 0,
+      prevPitch: 0,
+      prevSteerAngle: 0,
+      prevWheelSpinAngle: 0,
       vx: 0,
       vz: 0,
       speedMps: 0,
@@ -182,6 +212,10 @@ export class CarPhysics {
       lastLapTime: null,
       bestLapTime: null,
       sectorTimes: [null, null, null],
+      bestSectorTimes: [null, null, null],
+      lastCompletedSectors: [null, null, null],
+      lapSummaryHoldTimer: 0,
+      currentLapInvalid: false,
       currentSectorStart: 0,
       lastSectorIdx: 0,
       trackProgressT: 0,
@@ -215,6 +249,13 @@ export class CarPhysics {
     this.state.z = sample.position.z + sample.right.z * lateralOffset;
     this.state.yaw = yaw;
     this.state.pitch = 0;
+    this.state.prevX = this.state.x;
+    this.state.prevY = this.state.y;
+    this.state.prevZ = this.state.z;
+    this.state.prevYaw = yaw;
+    this.state.prevPitch = 0;
+    this.state.prevSteerAngle = 0;
+    this.state.prevWheelSpinAngle = this.state.wheelSpinAngle;
     this.state.vx = sample.tangent.x * initialSpeedMps;
     this.state.vz = sample.tangent.z * initialSpeedMps;
     this.state.speedMps = initialSpeedMps;
@@ -242,6 +283,10 @@ export class CarPhysics {
     this.state.lastLapTime = null;
     this.state.bestLapTime = null;
     this.state.sectorTimes = [null, null, null];
+    this.state.bestSectorTimes = [null, null, null];
+    this.state.lastCompletedSectors = [null, null, null];
+    this.state.lapSummaryHoldTimer = 0;
+    this.state.currentLapInvalid = false;
     this.state.currentSectorStart = 0;
     this.state.lastSectorIdx = 0;
     this.state.trackProgressT = sample.t;
@@ -259,6 +304,13 @@ export class CarPhysics {
     this.state.y = sample.position.y;
     this.state.z = sample.position.z;
     this.state.yaw = Math.atan2(sample.tangent.x, sample.tangent.z);
+    this.state.prevX = this.state.x;
+    this.state.prevY = this.state.y;
+    this.state.prevZ = this.state.z;
+    this.state.prevYaw = this.state.yaw;
+    this.state.prevPitch = this.state.pitch;
+    this.state.prevSteerAngle = this.state.steerAngle;
+    this.state.prevWheelSpinAngle = this.state.wheelSpinAngle;
     this.state.vx = 0;
     this.state.vz = 0;
     this.state.speedMps = 0;
@@ -290,7 +342,16 @@ export class CarPhysics {
 
   public step(dt: number, input: ControlInput, ext?: ExternalRaceFactors): StepEvent | null {
     const s = this.state;
+    // 렌더링 보간(alpha)을 위해 물리 스텝 직전의 포즈를 스냅샷으로 저장한다.
+    s.prevX = s.x;
+    s.prevY = s.y;
+    s.prevZ = s.z;
+    s.prevYaw = s.yaw;
+    s.prevPitch = s.pitch;
+    s.prevSteerAngle = s.steerAngle;
+    s.prevWheelSpinAngle = s.wheelSpinAngle;
     s.wallImpactIntensity = 0;
+    s.lapSummaryHoldTimer = Math.max(0, s.lapSummaryHoldTimer - dt);
     this.revLimiterPhase = (this.revLimiterPhase + dt * 65) % (Math.PI * 2);
     this.trackLimitCooldown = Math.max(0, this.trackLimitCooldown - dt);
     this.barrierDamageCooldown = Math.max(0, this.barrierDamageCooldown - dt);
@@ -300,6 +361,10 @@ export class CarPhysics {
     }
     if (input.resetPressed) {
       this.resetToNearestTrackPoint();
+      if (ext?.invalidateOnOffTrack && !s.currentLapInvalid) {
+        s.currentLapInvalid = true;
+        return { type: 'lap_invalidated', invalidateReason: 'reset' };
+      }
       return null;
     }
 
@@ -610,8 +675,21 @@ export class CarPhysics {
     s.kerbIntensity =
       postFootprint.anyWheelOnKerb && s.speedMps > 6 ? Math.min(1, s.speedMps / 45) : 0;
 
-    // Track Limits detection
+    // Track Limits detection & Time Trial 랩 무효화 판정
     let event: StepEvent | null = null;
+    if (
+      ext?.invalidateOnOffTrack &&
+      !s.inTrackLimits &&
+      !s.currentLapInvalid &&
+      s.cumulativeDistance > 15
+    ) {
+      s.currentLapInvalid = true;
+      event = {
+        type: 'lap_invalidated',
+        invalidateReason: 'off_track',
+      };
+    }
+
     if (
       ext?.trackLimitsEnabled &&
       !s.inTrackLimits &&
@@ -675,11 +753,27 @@ export class CarPhysics {
       } else {
         // Completed a full timed lap
         s.sectorTimes[2] = s.currentLapTime - s.currentSectorStart;
+        const completedLap = s.lap;
+        const completedSectors: [number | null, number | null, number | null] = [
+          s.sectorTimes[0],
+          s.sectorTimes[1],
+          s.sectorTimes[2],
+        ];
+        s.lastCompletedSectors = [completedSectors[0], completedSectors[1], completedSectors[2]];
+        s.lapSummaryHoldTimer = 4.5;
+        const lapValid = !s.currentLapInvalid;
         s.lastLapTime = s.currentLapTime;
-        if (s.bestLapTime === null || s.currentLapTime < s.bestLapTime) {
+        if (lapValid && (s.bestLapTime === null || s.currentLapTime < s.bestLapTime)) {
           s.bestLapTime = s.currentLapTime;
         }
-        lapEvent = { type: 'lap_complete', lapTime: s.currentLapTime };
+        lapEvent = {
+          type: 'lap_complete',
+          lapTime: s.currentLapTime,
+          lapValid,
+          completedLap,
+          sectorTimes: completedSectors,
+        };
+        s.currentLapInvalid = false;
         s.lap = newLapIdx + 1;
         s.currentLapTime = 0;
         s.currentSectorStart = 0;
@@ -696,9 +790,17 @@ export class CarPhysics {
       const sector3Start = this.track.definition.sectors[2];
       const curSector = newT < sector2Start ? 0 : newT < sector3Start ? 1 : 2;
       if (curSector > s.lastSectorIdx) {
-        s.sectorTimes[s.lastSectorIdx] = s.currentLapTime - s.currentSectorStart;
+        const completedIdx = s.lastSectorIdx as 0 | 1 | 2;
+        const secTime = s.currentLapTime - s.currentSectorStart;
+        s.sectorTimes[completedIdx] = secTime;
+        s.lapSummaryHoldTimer = 0;
         s.currentSectorStart = s.currentLapTime;
         s.lastSectorIdx = curSector;
+        lapEvent = {
+          type: 'sector_complete',
+          sectorIndex: completedIdx,
+          sectorTime: secTime,
+        };
       }
     }
 

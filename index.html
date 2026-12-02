@@ -182,7 +182,10 @@
               <span class="value" id="hud-lap">1</span>
             </div>
             <div class="time-main">
-              <span class="label">CURRENT</span>
+              <div class="time-main-head">
+                <span class="label">CURRENT</span>
+                <span class="lap-invalid-badge hidden" id="hud-lap-invalid">INVALID</span>
+              </div>
               <span class="value mono" id="hud-current-lap">0:00.000</span>
             </div>
           </div>
@@ -303,6 +306,8 @@
 
         <!-- Start / Controls Hint Banner -->
         <div class="controls-hint" id="controls-hint"></div>
+        <!-- 타임 트라이얼 랩 무효화/완주 경고 토스트 -->
+        <div class="tt-alert hidden" id="hud-tt-alert"></div>
       </div>
 
       <!-- Qualifying Grid / Final Race Classification Modal -->
@@ -346,6 +351,34 @@
               <h2>일시정지 (PAUSED)</h2>
             </div>
             <button type="button" class="modal-close" id="btn-pause-close">✕</button>
+          </div>
+          <!-- 연습세션(Time Trial) 랩타임 기록 패널 -->
+          <div class="pause-laps-panel hidden" id="pause-practice-laps">
+            <div class="pause-laps-summary">
+              <span class="pause-laps-title">연습 랩타임 기록</span>
+              <div class="pause-laps-meta">
+                <span class="mono" id="pause-laps-count">0 LAPS</span>
+                <span class="mono accent-purple" id="pause-laps-best">BEST --:--.---</span>
+              </div>
+            </div>
+            <div class="pause-laps-empty" id="pause-laps-empty">
+              아직 완료된 랩 기록이 없습니다. 1랩 완주 후 기록이 표시됩니다.
+            </div>
+            <div class="pause-laps-table-wrap hidden" id="pause-laps-table-wrap">
+              <table class="pause-laps-table">
+                <thead>
+                  <tr>
+                    <th>LAP</th>
+                    <th>S1</th>
+                    <th>S2</th>
+                    <th>S3</th>
+                    <th>TIME</th>
+                    <th>DELTA</th>
+                  </tr>
+                </thead>
+                <tbody id="pause-laps-tbody"></tbody>
+              </table>
+            </div>
           </div>
           <div class="pause-menu-list">
             <button type="button" class="pause-btn primary" id="btn-pause-resume">

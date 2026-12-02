@@ -9,7 +9,7 @@ import { GamepadMenuNavigator } from './input/GamepadMenuNavigator';
 import { InputManager } from './input/InputManager';
 import { loadKeyBindings } from './input/KeyBindings';
 import { RaceSessionManager } from './race/RaceSessionManager';
-import { CameraController } from './render/CameraController';
+import { CameraController, type CameraTargetPose } from './render/CameraController';
 import { buildCarVisuals, type CarVisuals } from './render/CarMeshBuilder';
 import { buildImolaEnvironment } from './render/EnvironmentBuilder';
 import { buildTrackVisuals } from './render/TrackMeshBuilder';
@@ -17,6 +17,13 @@ import { TrackSpline } from './track/TrackSpline';
 import type { TeamDef, TeamDriverDef, TeamsData, TrackDefinition } from './track/types';
 import { HudController } from './ui/HudController';
 import { LobbyController } from './ui/LobbyController';
+
+function lerpAngle(a: number, b: number, t: number): number {
+  let diff = b - a;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
+}
 
 async function bootstrap(): Promise<void> {
   const [trackRes, teamsRes] = await Promise.all([
@@ -219,7 +226,7 @@ async function bootstrap(): Promise<void> {
       },
       onReset: () => {
         unlockAudioOnce();
-        raceManager.player.physics.resetToNearestTrackPoint();
+        raceManager.resetPlayerToTrack();
       },
       onRestartSession: () => {
         unlockAudioOnce();
@@ -463,23 +470,29 @@ async function bootstrap(): Promise<void> {
       }
       haptics.updateContinuous(dt, pState);
     },
-    () => {
+    (alpha, renderDt) => {
       const snapshot = raceManager.consumeSnapshot();
+      const mode = lobbyController.getScreenMode();
+      const pausedOrStatic =
+        mode !== 'race' ||
+        hud.isAnyMenuOpen() ||
+        raceManager.phase === 'QUALI_RESULTS' ||
+        raceManager.phase === 'RACE_RESULTS';
+      const t = pausedOrStatic ? 1 : Math.max(0, Math.min(1, alpha));
 
-      // 3D 차량 자세 및 상태(DRS 플랩, 프론트 윙 파손) 업데이트
+      // 물리(60Hz)와 디스플레이 주사율(120Hz 등) 간 지터 제거를 위해 직전↔현재 포즈를 보간해 그린다.
       for (const r of snapshot.racers) {
         const cv = carVisualMap.get(r.id);
         if (!cv || !cv.root.visible) continue;
         const st = r.physics.state;
-        cv.updatePose(
-          st.x,
-          st.y,
-          st.z,
-          st.yaw,
-          st.pitch,
-          st.steerAngle,
-          st.wheelSpinAngle
-        );
+        const ix = st.prevX + (st.x - st.prevX) * t;
+        const iy = st.prevY + (st.y - st.prevY) * t;
+        const iz = st.prevZ + (st.z - st.prevZ) * t;
+        const iyaw = lerpAngle(st.prevYaw, st.yaw, t);
+        const ipitch = st.prevPitch + (st.pitch - st.prevPitch) * t;
+        const isteer = st.prevSteerAngle + (st.steerAngle - st.prevSteerAngle) * t;
+        const iwheel = lerpAngle(st.prevWheelSpinAngle, st.wheelSpinAngle, t);
+        cv.updatePose(ix, iy, iz, iyaw, ipitch, isteer, iwheel);
         cv.setDrsOpen(st.drsActive);
         cv.setDamage(st.frontWingDamage);
       }
@@ -499,7 +512,6 @@ async function bootstrap(): Promise<void> {
         }
       }
 
-      const mode = lobbyController.getScreenMode();
       const playerState = snapshot.player.physics.state;
 
       // 설정 모달의 게임패드 탭이 열려 있으면 실시간 조향·트리거 모니터를 갱신한다.
@@ -508,7 +520,16 @@ async function bootstrap(): Promise<void> {
       }
 
       if (mode === 'race') {
-        cameraController.update(camera, playerState, 1 / 60);
+        const interpPlayer: CameraTargetPose = {
+          x: playerState.prevX + (playerState.x - playerState.prevX) * t,
+          y: playerState.prevY + (playerState.y - playerState.prevY) * t,
+          z: playerState.prevZ + (playerState.z - playerState.prevZ) * t,
+          yaw: lerpAngle(playerState.prevYaw, playerState.yaw, t),
+          pitch: playerState.prevPitch + (playerState.pitch - playerState.prevPitch) * t,
+          speedMps: playerState.speedMps,
+          steerAngle: playerState.prevSteerAngle + (playerState.steerAngle - playerState.prevSteerAngle) * t,
+        };
+        cameraController.update(camera, interpPlayer, renderDt);
 
         if (brakingLineVisible && frameRenderCounter % 4 === 0) {
           trackVisuals.updateBrakingLineColors(playerState.speedMps);

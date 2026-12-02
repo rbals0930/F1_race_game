@@ -72,6 +72,15 @@ export type RaceSfxEvent =
   | { type: 'drs_chime'; open: boolean }
   | { type: 'collision'; intensity: number };
 
+export type SectorStatus = 'none' | 'yellow' | 'green' | 'purple';
+
+export interface PracticeLapRecord {
+  lap: number;
+  lapTime: number;
+  sectors: [number | null, number | null, number | null];
+  valid: boolean;
+}
+
 export interface SessionSnapshot {
   mode: GameMode;
   phase: SessionPhase;
@@ -84,6 +93,9 @@ export interface SessionSnapshot {
   alert: RaceControlAlert | null;
   racers: RaceRacer[];
   player: RaceRacer;
+  practiceLaps: PracticeLapRecord[];
+  playerSectorTimes: [number | null, number | null, number | null];
+  playerSectorStatuses: [SectorStatus, SectorStatus, SectorStatus];
   sfxEvents: RaceSfxEvent[];
 }
 
@@ -113,6 +125,18 @@ export class RaceSessionManager {
   private sectorYellowHoldTimers: [number, number, number] = [0, 0, 0];
   private alert: RaceControlAlert | null = null;
   private sfxEvents: RaceSfxEvent[] = [];
+  private practiceLaps: PracticeLapRecord[] = [];
+  private sessionBestSectors: [number | null, number | null, number | null] = [null, null, null];
+  private playerCurrentSectorStatuses: [SectorStatus, SectorStatus, SectorStatus] = [
+    'none',
+    'none',
+    'none',
+  ];
+  private playerLastLapSectorStatuses: [SectorStatus, SectorStatus, SectorStatus] = [
+    'none',
+    'none',
+    'none',
+  ];
   private prevPlayerDrsOpen = false;
   private collisionSoundCooldown = 0;
 
@@ -137,6 +161,62 @@ export class RaceSessionManager {
     this.activeHazardT = [];
   }
 
+  /** 섹터 전체/개인 베스트 및 HUD 표시 색상 상태를 초기화한다. */
+  private resetSectorTracking(): void {
+    this.sessionBestSectors = [null, null, null];
+    this.playerCurrentSectorStatuses = ['none', 'none', 'none'];
+    this.playerLastLapSectorStatuses = ['none', 'none', 'none'];
+  }
+
+  /** 섹터 완료 시 전체(퍼플)·개인(그린)·일반(옐로우) 색상을 판정해 기록한다. */
+  private recordSector(
+    racer: RaceRacer,
+    sectorIdx: 0 | 1 | 2,
+    secTime: number,
+    lapValid = true
+  ): void {
+    if (secTime <= 0.5 || !Number.isFinite(secTime)) return;
+
+    const invalid = !lapValid || racer.physics.state.currentLapInvalid;
+    const prevOverall = this.sessionBestSectors[sectorIdx];
+    const prevPersonal = racer.physics.state.bestSectorTimes[sectorIdx];
+
+    let status: SectorStatus;
+    if (invalid) {
+      status = 'yellow';
+    } else if (prevOverall === null || secTime < prevOverall - 1e-4) {
+      status = 'purple';
+      this.sessionBestSectors[sectorIdx] = secTime;
+    } else if (prevPersonal === null || secTime < prevPersonal - 1e-4) {
+      status = 'green';
+    } else {
+      status = 'yellow';
+    }
+
+    if (!invalid && (prevPersonal === null || secTime < prevPersonal)) {
+      racer.physics.state.bestSectorTimes[sectorIdx] = secTime;
+    }
+
+    if (racer.isPlayer) {
+      this.playerCurrentSectorStatuses[sectorIdx] = status;
+      if (sectorIdx === 2) {
+        this.playerLastLapSectorStatuses = [
+          ...this.playerCurrentSectorStatuses,
+        ] as [SectorStatus, SectorStatus, SectorStatus];
+        this.playerCurrentSectorStatuses = ['none', 'none', 'none'];
+      }
+    }
+  }
+
+  /** HUD RESET 버튼 클릭 시 플레이어 차량을 트랙에 복귀시키고 타임 트라이얼 중이면 현재 랩을 무효 처리한다. */
+  public resetPlayerToTrack(): void {
+    this.player.physics.resetToNearestTrackPoint();
+    if (this.mode === 'TIME_TRIAL' && !this.player.physics.state.currentLapInvalid) {
+      this.player.physics.state.currentLapInvalid = true;
+      this.pushAlert('LAP INVALIDATED · 트랙 복귀 사용으로 현재 랩 무효', 'penalty', 3.4);
+    }
+  }
+
   public setupTimeTrial(playerTeam: TeamDef, playerDriver: TeamDriverDef): void {
     this.mode = 'TIME_TRIAL';
     this.phase = 'RACING';
@@ -147,6 +227,8 @@ export class RaceSessionManager {
     this.resetYellowFlagState();
     this.alert = null;
     this.sfxEvents = [];
+    this.practiceLaps = [];
+    this.resetSectorTracking();
     this.prevPlayerDrsOpen = false;
 
     const physics = new CarPhysics(this.track);
@@ -186,6 +268,8 @@ export class RaceSessionManager {
     this.yellowPolicy = { ...QUICK_RACE_YELLOW_POLICY };
     this.resetYellowFlagState();
     this.sfxEvents = [];
+    this.practiceLaps = [];
+    this.resetSectorTracking();
     this.prevPlayerDrsOpen = false;
 
     // Build 22-car grid: Player + 21 remaining drivers across all 11 teams
@@ -321,6 +405,7 @@ export class RaceSessionManager {
     this.jumpStartTriggered = false;
     this.raceElapsedSec = 0;
     this.resetYellowFlagState();
+    this.resetSectorTracking();
     this.prevPlayerDrsOpen = false;
     this.pushAlert('그리드 정렬 완료 · 신호등을 주시하세요!', 'info', 3.0);
   }
@@ -341,9 +426,47 @@ export class RaceSessionManager {
     }
 
     if (this.mode === 'TIME_TRIAL') {
-      const ev = this.player.physics.step(dt, playerInput);
-      if (ev?.type === 'lap_complete' && ev.lapTime !== undefined) {
-        this.pushAlert(`LAP COMPLETE: ${ev.lapTime.toFixed(3)}s`, 'info', 2.8);
+      const ev = this.player.physics.step(dt, playerInput, {
+        invalidateOnOffTrack: true,
+      });
+      if (ev?.type === 'lap_invalidated') {
+        const msg =
+          ev.invalidateReason === 'reset'
+            ? 'LAP INVALIDATED · 트랙 복귀 사용으로 현재 랩 무효'
+            : 'LAP INVALIDATED · 트랙 이탈로 현재 랩 기록 무효';
+        this.pushAlert(msg, 'penalty', 3.4);
+      } else if (
+        ev?.type === 'sector_complete' &&
+        ev.sectorIndex !== undefined &&
+        ev.sectorTime !== undefined
+      ) {
+        this.recordSector(
+          this.player,
+          ev.sectorIndex,
+          ev.sectorTime,
+          !this.player.physics.state.currentLapInvalid
+        );
+      } else if (ev?.type === 'lap_complete' && ev.lapTime !== undefined) {
+        const isValid = ev.lapValid !== false;
+        const s3 = ev.sectorTimes?.[2];
+        if (s3 !== null && s3 !== undefined) {
+          this.recordSector(this.player, 2, s3, isValid);
+        }
+        this.practiceLaps.push({
+          lap: ev.completedLap ?? this.practiceLaps.length + 1,
+          lapTime: ev.lapTime,
+          sectors: ev.sectorTimes
+            ? ([...ev.sectorTimes] as [number | null, number | null, number | null])
+            : [null, null, null],
+          valid: isValid,
+        });
+        this.pushAlert(
+          isValid
+            ? `LAP COMPLETE: ${ev.lapTime.toFixed(3)}s`
+            : `INVALID LAP: ${ev.lapTime.toFixed(3)}s (기록 제외)`,
+          isValid ? 'info' : 'warn',
+          2.8
+        );
       }
       return;
     }
@@ -362,7 +485,17 @@ export class RaceSessionManager {
           'penalty',
           3.0
         );
+      } else if (
+        ev?.type === 'sector_complete' &&
+        ev.sectorIndex !== undefined &&
+        ev.sectorTime !== undefined
+      ) {
+        this.recordSector(this.player, ev.sectorIndex, ev.sectorTime);
       } else if (ev?.type === 'lap_complete' && ev.lapTime !== undefined) {
+        const s3 = ev.sectorTimes?.[2];
+        if (s3 !== null && s3 !== undefined) {
+          this.recordSector(this.player, 2, s3);
+        }
         this.player.qualiTimeSec = ev.lapTime + this.player.physics.state.penaltySeconds;
         this.finalizeQualifyingGrid();
       }
@@ -488,6 +621,19 @@ export class RaceSessionManager {
         trackLimitsEnabled: r.isPlayer,
         raceElapsedSec: this.raceElapsedSec,
       });
+
+      if (
+        ev?.type === 'sector_complete' &&
+        ev.sectorIndex !== undefined &&
+        ev.sectorTime !== undefined
+      ) {
+        this.recordSector(r, ev.sectorIndex, ev.sectorTime);
+      } else if (ev?.type === 'lap_complete') {
+        const s3 = ev.sectorTimes?.[2];
+        if (s3 !== null && s3 !== undefined) {
+          this.recordSector(r, 2, s3);
+        }
+      }
 
       if (r.isPlayer) {
         if (drsNow !== this.prevPlayerDrsOpen) {
@@ -861,6 +1007,8 @@ export class RaceSessionManager {
   public consumeSnapshot(): SessionSnapshot {
     const events = this.sfxEvents;
     this.sfxEvents = [];
+    const ps = this.player.physics.state;
+    const holdLastLap = ps.lapSummaryHoldTimer > 0 && ps.sectorTimes[0] === null;
     return {
       mode: this.mode,
       phase: this.phase,
@@ -873,6 +1021,13 @@ export class RaceSessionManager {
       alert: this.alert ? { ...this.alert } : null,
       racers: this.racers,
       player: this.player,
+      practiceLaps: this.practiceLaps,
+      playerSectorTimes: holdLastLap
+        ? ([...ps.lastCompletedSectors] as [number | null, number | null, number | null])
+        : ([...ps.sectorTimes] as [number | null, number | null, number | null]),
+      playerSectorStatuses: holdLastLap
+        ? ([...this.playerLastLapSectorStatuses] as [SectorStatus, SectorStatus, SectorStatus])
+        : ([...this.playerCurrentSectorStatuses] as [SectorStatus, SectorStatus, SectorStatus]),
       sfxEvents: events,
     };
   }

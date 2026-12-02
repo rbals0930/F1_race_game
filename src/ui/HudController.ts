@@ -21,7 +21,13 @@ import {
   type KeyAction,
   type KeyBindings,
 } from '../input/KeyBindings';
-import type { RaceRacer, SessionPhase, SessionSnapshot } from '../race/RaceSessionManager';
+import type {
+  PracticeLapRecord,
+  RaceRacer,
+  SectorStatus,
+  SessionPhase,
+  SessionSnapshot,
+} from '../race/RaceSessionManager';
 import type { CameraMode } from '../render/CameraController';
 import { TrackSpline } from '../track/TrackSpline';
 import type { SurfaceType } from '../track/types';
@@ -67,6 +73,7 @@ export class HudController {
   private readonly hudRoot = document.getElementById('hud')!;
   private readonly lapEl = document.getElementById('hud-lap')!;
   private readonly currentLapEl = document.getElementById('hud-current-lap')!;
+  private readonly hudLapInvalidEl = document.getElementById('hud-lap-invalid')!;
   private readonly bestLapEl = document.getElementById('hud-best-lap')!;
   private readonly lastLapEl = document.getElementById('hud-last-lap')!;
   private readonly s1El = document.getElementById('hud-s1')!;
@@ -124,10 +131,18 @@ export class HudController {
   private readonly btnMenu = document.getElementById('btn-menu')!;
   private readonly btnLobby = document.getElementById('btn-lobby')!;
   private readonly hintBanner = document.getElementById('controls-hint')!;
+  private readonly hudTtAlertEl = document.getElementById('hud-tt-alert')!;
 
   // 일시정지 (ESC / Start) 메뉴 모달 요소
   private readonly pauseModal = document.getElementById('pause-modal')!;
+  private readonly pauseCardEl = this.pauseModal.querySelector('.pause-card') as HTMLElement;
   private readonly pauseSubtitleEl = document.getElementById('pause-subtitle')!;
+  private readonly pausePracticeLapsEl = document.getElementById('pause-practice-laps')!;
+  private readonly pauseLapsCountEl = document.getElementById('pause-laps-count')!;
+  private readonly pauseLapsBestEl = document.getElementById('pause-laps-best')!;
+  private readonly pauseLapsEmptyEl = document.getElementById('pause-laps-empty')!;
+  private readonly pauseLapsTableWrapEl = document.getElementById('pause-laps-table-wrap')!;
+  private readonly pauseLapsTbodyEl = document.getElementById('pause-laps-tbody')!;
   private readonly btnPauseClose = document.getElementById('btn-pause-close')!;
   private readonly btnPauseResume = document.getElementById('btn-pause-resume')!;
   private readonly btnPauseRestart = document.getElementById('btn-pause-restart')!;
@@ -202,6 +217,8 @@ export class HudController {
   private keybindButtons = new Map<KeyAction, HTMLButtonElement>();
   private gpBindButtons = new Map<GamepadButtonAction, HTMLButtonElement>();
   private lastDisplayedDevice: 'keyboard' | 'gamepad' = 'keyboard';
+  private latestIsTimeTrial = true;
+  private latestPracticeLaps: PracticeLapRecord[] = [];
   private readonly callbacks: HudCallbacks;
   private towerTick = 0;
   private lastSummaryPhase: SessionPhase | null = null;
@@ -615,10 +632,107 @@ export class HudController {
       this.capturingTriggerRole = null;
       this.capturingTriggerBaseline = null;
       this.settingsModal.classList.add('hidden');
+      this.renderPausePracticeLaps();
     }
     this.pauseModal.classList.toggle('hidden', !open);
     this.btnMenu.classList.toggle('active', open || this.settingsOpen);
     this.callbacks.onPauseStateChanged(this.isAnyMenuOpen());
+  }
+
+  /** 연습세션(Time Trial) 중 ESC 일시정지 모달에 누적 랩타임 기록표를 렌더링한다. */
+  private renderPausePracticeLaps(): void {
+    if (!this.latestIsTimeTrial) {
+      this.pausePracticeLapsEl.classList.add('hidden');
+      this.pauseCardEl.classList.remove('with-laps');
+      return;
+    }
+
+    this.pausePracticeLapsEl.classList.remove('hidden');
+    this.pauseCardEl.classList.add('with-laps');
+
+    const laps = this.latestPracticeLaps;
+    this.pauseLapsCountEl.textContent = `${laps.length} LAPS`;
+
+    if (laps.length === 0) {
+      this.pauseLapsBestEl.textContent = 'BEST --:--.---';
+      this.pauseLapsEmptyEl.classList.remove('hidden');
+      this.pauseLapsTableWrapEl.classList.add('hidden');
+      this.pauseLapsTbodyEl.innerHTML = '';
+      return;
+    }
+
+    let bestTime = Infinity;
+    let bestS1 = Infinity;
+    let bestS2 = Infinity;
+    let bestS3 = Infinity;
+    for (const rec of laps) {
+      if (!rec.valid) continue;
+      if (rec.lapTime < bestTime) bestTime = rec.lapTime;
+      if (rec.sectors[0] !== null && rec.sectors[0] < bestS1) bestS1 = rec.sectors[0];
+      if (rec.sectors[1] !== null && rec.sectors[1] < bestS2) bestS2 = rec.sectors[1];
+      if (rec.sectors[2] !== null && rec.sectors[2] < bestS3) bestS3 = rec.sectors[2];
+    }
+
+    const hasValidBest = Number.isFinite(bestTime);
+    this.pauseLapsBestEl.textContent = hasValidBest
+      ? `BEST ${formatTime(bestTime)}`
+      : 'BEST --:--.---';
+    this.pauseLapsEmptyEl.classList.add('hidden');
+    this.pauseLapsTableWrapEl.classList.remove('hidden');
+    this.pauseLapsTbodyEl.innerHTML = '';
+
+    for (const rec of laps) {
+      const tr = document.createElement('tr');
+      const isBest = rec.valid && hasValidBest && Math.abs(rec.lapTime - bestTime) < 1e-6;
+      if (!rec.valid) {
+        tr.className = 'invalid-lap-row';
+      } else if (isBest) {
+        tr.className = 'best-lap-row';
+      }
+
+      const tdLap = document.createElement('td');
+      tdLap.className = 'mono';
+      tdLap.textContent = `L${rec.lap}`;
+
+      const tdS1 = document.createElement('td');
+      tdS1.className = 'mono';
+      tdS1.textContent = formatSector(rec.sectors[0]);
+      if (rec.valid && rec.sectors[0] !== null && Math.abs(rec.sectors[0] - bestS1) < 1e-6) {
+        tdS1.classList.add('best-sector');
+      }
+
+      const tdS2 = document.createElement('td');
+      tdS2.className = 'mono';
+      tdS2.textContent = formatSector(rec.sectors[1]);
+      if (rec.valid && rec.sectors[1] !== null && Math.abs(rec.sectors[1] - bestS2) < 1e-6) {
+        tdS2.classList.add('best-sector');
+      }
+
+      const tdS3 = document.createElement('td');
+      tdS3.className = 'mono';
+      tdS3.textContent = formatSector(rec.sectors[2]);
+      if (rec.valid && rec.sectors[2] !== null && Math.abs(rec.sectors[2] - bestS3) < 1e-6) {
+        tdS3.classList.add('best-sector');
+      }
+
+      const tdTime = document.createElement('td');
+      tdTime.className = rec.valid ? 'mono' : 'mono lap-time-invalid';
+      tdTime.textContent = formatTime(rec.lapTime);
+
+      const tdDelta = document.createElement('td');
+      tdDelta.className = isBest ? 'mono' : 'mono delta-pos';
+      tdDelta.textContent = !rec.valid
+        ? 'INVALID'
+        : isBest
+          ? 'BEST'
+          : `+${(rec.lapTime - bestTime).toFixed(3)}s`;
+
+      tr.append(tdLap, tdS1, tdS2, tdS3, tdTime, tdDelta);
+      this.pauseLapsTbodyEl.appendChild(tr);
+    }
+
+    // 방금 완료한 최신 랩이 바로 보이도록 스크롤을 하단으로 이동
+    this.pauseLapsTableWrapEl.scrollTop = this.pauseLapsTableWrapEl.scrollHeight;
   }
 
   private openSettingsFromPause(): void {
@@ -941,6 +1055,8 @@ export class HudController {
   ): void {
     const car = snapshot.player.physics.state;
     const isQuick = snapshot.mode === 'QUICK_RACE';
+    this.latestIsTimeTrial = !isQuick;
+    this.latestPracticeLaps = snapshot.practiceLaps;
 
     // 일시정지 메뉴 내 현재 세션 표시 및 재시작 버튼 문구 동기화
     if (!isQuick) {
@@ -959,12 +1075,30 @@ export class HudController {
         ? `${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`
         : String(car.lap);
     this.currentLapEl.textContent = formatTime(car.currentLapTime);
+    const showInvalid = !isQuick && car.currentLapInvalid;
+    this.hudLapInvalidEl.classList.toggle('hidden', !showInvalid);
+    this.currentLapEl.classList.toggle('invalid-lap-time', showInvalid);
     this.bestLapEl.textContent = car.bestLapTime !== null ? formatTime(car.bestLapTime) : '--:--.---';
     this.lastLapEl.textContent = car.lastLapTime !== null ? formatTime(car.lastLapTime) : '--:--.---';
 
-    this.updateSectorPill(this.s1El, 1, car.sectorTimes[0]);
-    this.updateSectorPill(this.s2El, 2, car.sectorTimes[1]);
-    this.updateSectorPill(this.s3El, 3, car.sectorTimes[2]);
+    this.updateSectorPill(
+      this.s1El,
+      1,
+      snapshot.playerSectorTimes[0],
+      snapshot.playerSectorStatuses[0]
+    );
+    this.updateSectorPill(
+      this.s2El,
+      2,
+      snapshot.playerSectorTimes[1],
+      snapshot.playerSectorStatuses[1]
+    );
+    this.updateSectorPill(
+      this.s3El,
+      3,
+      snapshot.playerSectorTimes[2],
+      snapshot.playerSectorStatuses[2]
+    );
 
     const surf = SURFACE_LABEL[car.surface];
     this.surfaceEl.textContent = surf.text;
@@ -1000,8 +1134,14 @@ export class HudController {
       }
     }
 
-    // Quick Race specific panels
+    // Quick Race specific panels & Time Trial 알림
     this.hintBanner.classList.toggle('hidden', isQuick);
+    if (!isQuick && snapshot.alert) {
+      this.hudTtAlertEl.textContent = snapshot.alert.text;
+      this.hudTtAlertEl.className = `tt-alert ${snapshot.alert.tone}`;
+    } else {
+      this.hudTtAlertEl.className = 'tt-alert hidden';
+    }
     this.raceControlEl.classList.toggle(
       'hidden',
       !isQuick || snapshot.phase === 'QUALI_RESULTS' || snapshot.phase === 'RACE_RESULTS'
@@ -1240,9 +1380,15 @@ export class HudController {
     this.summaryModal.classList.remove('hidden');
   }
 
-  private updateSectorPill(el: HTMLElement, idx: number, time: number | null): void {
+  private updateSectorPill(
+    el: HTMLElement,
+    idx: number,
+    time: number | null,
+    status: SectorStatus
+  ): void {
     el.textContent = `S${idx} ${formatSector(time)}`;
-    el.classList.toggle('recorded', time !== null);
+    el.className =
+      time !== null && status !== 'none' ? `sector-pill sector-${status}` : 'sector-pill';
   }
 
   private drawMinimap(snapshot: SessionSnapshot): void {

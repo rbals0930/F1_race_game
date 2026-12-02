@@ -8,7 +8,7 @@ export class GameLoop {
 
   constructor(
     private readonly onStep: (dt: number) => void,
-    private readonly onRender: (alpha: number) => void
+    private readonly onRender: (alpha: number, renderDt: number) => void
   ) {}
 
   public start(): void {
@@ -38,7 +38,7 @@ export class GameLoop {
     }
 
     const alpha = this.accumulator / this.fixedDt;
-    this.onRender(alpha);
+    this.onRender(alpha, rawDt);
     this.rafId = requestAnimationFrame(this.tick);
   };
 }
