@@ -6,6 +6,37 @@ import type { TeamDef, TeamDriverDef } from '../track/types';
 
 export type GameMode = 'TIME_TRIAL' | 'QUICK_RACE';
 
+/** 모드별 옐로우 플래그 발동·해제 정책 설정 */
+export interface YellowFlagPolicy {
+  /** 트랙 이탈 저속 차량을 옐로우 위험으로 판정할지 여부(퀵 레이스 false, 향후 풀 레이스 true) */
+  includeOffTrackHazard: boolean;
+  startGraceSec: number;
+  slowSpeedThresholdMps: number;
+  slowPersistSec: number;
+  spinHeadingDeg: number;
+  offTrackSpeedThresholdMps: number;
+  offTrackPersistSec: number;
+  sectorClearHoldSec: number;
+  hazardApproachDistM: number;
+}
+
+export const QUICK_RACE_YELLOW_POLICY: YellowFlagPolicy = {
+  includeOffTrackHazard: false,
+  startGraceSec: 6.0,
+  slowSpeedThresholdMps: 4.5,
+  slowPersistSec: 1.0,
+  spinHeadingDeg: 75,
+  offTrackSpeedThresholdMps: 18,
+  offTrackPersistSec: 1.0,
+  sectorClearHoldSec: 2.0,
+  hazardApproachDistM: 180,
+};
+
+export const FULL_RACE_YELLOW_POLICY: YellowFlagPolicy = {
+  ...QUICK_RACE_YELLOW_POLICY,
+  includeOffTrackHazard: true,
+};
+
 export type SessionPhase =
   | 'IDLE'
   | 'QUALIFYING'
@@ -74,6 +105,12 @@ export class RaceSessionManager {
   public jumpStartTriggered = false;
   public raceElapsedSec = 0;
   public sectorYellowFlags: [boolean, boolean, boolean] = [false, false, false];
+  private yellowPolicy: YellowFlagPolicy = { ...QUICK_RACE_YELLOW_POLICY };
+  private slowHazardTimers = new Map<string, number>();
+  private offTrackHazardTimers = new Map<string, number>();
+  private racerIsHazard = new Map<string, boolean>();
+  private activeHazardT: Array<{ id: string; t: number }> = [];
+  private sectorYellowHoldTimers: [number, number, number] = [0, 0, 0];
   private alert: RaceControlAlert | null = null;
   private sfxEvents: RaceSfxEvent[] = [];
   private prevPlayerDrsOpen = false;
@@ -85,13 +122,29 @@ export class RaceSessionManager {
     this.setupTimeTrial(teams[0], teams[0].drivers[0]);
   }
 
+  /** 현재 세션에 적용되는 옐로우 플래그 정책을 설정한다(향후 풀 레이스 전환 대비). */
+  public setYellowFlagPolicy(policy: Partial<YellowFlagPolicy>): void {
+    this.yellowPolicy = { ...this.yellowPolicy, ...policy };
+  }
+
+  /** 옐로우 플래그 상태 및 위험 차량 누적 타이머를 초기화한다. */
+  private resetYellowFlagState(): void {
+    this.sectorYellowFlags = [false, false, false];
+    this.sectorYellowHoldTimers = [0, 0, 0];
+    this.slowHazardTimers.clear();
+    this.offTrackHazardTimers.clear();
+    this.racerIsHazard.clear();
+    this.activeHazardT = [];
+  }
+
   public setupTimeTrial(playerTeam: TeamDef, playerDriver: TeamDriverDef): void {
     this.mode = 'TIME_TRIAL';
     this.phase = 'RACING';
     this.lightsCount = 0;
     this.jumpStartTriggered = false;
     this.raceElapsedSec = 0;
-    this.sectorYellowFlags = [false, false, false];
+    this.yellowPolicy = { ...QUICK_RACE_YELLOW_POLICY };
+    this.resetYellowFlagState();
     this.alert = null;
     this.sfxEvents = [];
     this.prevPlayerDrsOpen = false;
@@ -130,7 +183,8 @@ export class RaceSessionManager {
     this.lightsCount = 0;
     this.jumpStartTriggered = false;
     this.raceElapsedSec = 0;
-    this.sectorYellowFlags = [false, false, false];
+    this.yellowPolicy = { ...QUICK_RACE_YELLOW_POLICY };
+    this.resetYellowFlagState();
     this.sfxEvents = [];
     this.prevPlayerDrsOpen = false;
 
@@ -191,7 +245,7 @@ export class RaceSessionManager {
   private startOneShotQualifying(): void {
     this.phase = 'QUALIFYING';
     this.lightsCount = 0;
-    this.sectorYellowFlags = [false, false, false];
+    this.resetYellowFlagState();
     // 원샷 퀄리파잉은 마지막 구간 직선 진입 전 정지 상태(0 km/h)에서 출발
     const startS = this.track.totalLength * 0.94;
     const initCum = -(this.track.totalLength * 0.06);
@@ -266,7 +320,7 @@ export class RaceSessionManager {
     this.lightsHoldDuration = 0.65 + Math.random() * 1.05;
     this.jumpStartTriggered = false;
     this.raceElapsedSec = 0;
-    this.sectorYellowFlags = [false, false, false];
+    this.resetYellowFlagState();
     this.prevPlayerDrsOpen = false;
     this.pushAlert('그리드 정렬 완료 · 신호등을 주시하세요!', 'info', 3.0);
   }
@@ -372,10 +426,10 @@ export class RaceSessionManager {
     // RACING phase (22 cars active)
     this.raceElapsedSec += dt;
 
-    // 1. Update Yellow Flags per sector (after 6s grid launch clearance)
-    this.updateSectorYellowFlags();
+    // 1. 스타트 유예 이후 섹터별 옐로우 플래그 및 위험 차량 갱신
+    this.updateSectorYellowFlags(dt);
 
-    // 2. Build neighbor snapshot + update Slipstream & Auto DRS
+    // 2. 주변 차량 스냅샷 생성 + 슬립스트림/DRS 갱신
     const neighbors: AiNeighborInfo[] = this.racers.map((r) => ({
       x: r.physics.state.x,
       z: r.physics.state.z,
@@ -383,20 +437,43 @@ export class RaceSessionManager {
       lateralOffset: r.physics.state.lateralOffset,
       speedMps: r.physics.state.speedMps,
       cumulativeDistance: r.physics.state.cumulativeDistance,
+      trackProgressT: r.physics.state.trackProgressT,
+      isHazard: this.racerIsHazard.get(r.id) ?? false,
     }));
 
     this.updateSlipstreamAndDrs();
 
-    // 3. Step all 22 cars
+    // 3. 22대 차량 물리 및 AI 입력 스텝 실행
     for (let i = 0; i < this.racers.length; i++) {
       const r = this.racers[i];
       const st = r.physics.state;
       const sectorIdx = this.getSectorIndex(st.trackProgressT);
       const yellowInSector = this.sectorYellowFlags[sectorIdx];
 
-      const input = r.isPlayer
-        ? playerInput
-        : r.ai!.computeInput(dt, st, neighbors, this.difficulty, yellowInSector);
+      let input: ControlInput;
+      if (r.isPlayer) {
+        input = playerInput;
+      } else {
+        // 옐로우 플래그 시 먼 구간 마비를 막기 위해 전방 위험 차량 접근 거리 이내일 때만 감속 적용
+        let hazardAheadSlowdown = false;
+        for (let hIdx = 0; hIdx < this.activeHazardT.length; hIdx++) {
+          const h = this.activeHazardT[hIdx];
+          if (h.id === r.id) continue;
+          const dsAhead = ((h.t - st.trackProgressT + 1) % 1) * this.track.totalLength;
+          if (dsAhead > 5 && dsAhead <= this.yellowPolicy.hazardApproachDistM) {
+            hazardAheadSlowdown = true;
+            break;
+          }
+        }
+        input = r.ai!.computeInput(
+          dt,
+          st,
+          neighbors,
+          this.difficulty,
+          yellowInSector,
+          hazardAheadSlowdown
+        );
+      }
 
       // Cancel DRS immediately on braking
       const drsNow = st.drsActive && input.brake < 0.08;
@@ -453,21 +530,72 @@ export class RaceSessionManager {
     return 2;
   }
 
-  private updateSectorYellowFlags(): void {
-    if (this.raceElapsedSec < 6.0) {
-      this.sectorYellowFlags = [false, false, false];
+  private updateSectorYellowFlags(dt: number): void {
+    if (this.raceElapsedSec < this.yellowPolicy.startGraceSec) {
+      this.resetYellowFlagState();
       return;
     }
-    const flags: [boolean, boolean, boolean] = [false, false, false];
+
+    const activeInSector: [boolean, boolean, boolean] = [false, false, false];
+    this.activeHazardT = [];
+    const cosSpinLimit = Math.cos((this.yellowPolicy.spinHeadingDeg * Math.PI) / 180);
+
     for (const r of this.racers) {
       const s = r.physics.state;
-      if (s.finished) continue;
-      if (s.speedMps < 8.5 || !s.inTrackLimits) {
+      if (s.finished) {
+        this.racerIsHazard.set(r.id, false);
+        continue;
+      }
+
+      // 1) 역주행 또는 스핀 상태 판정 (트랙 진행 방향 대비 각도 차 > spinHeadingDeg)
+      const sample = this.track.samples[s.splineIndex];
+      const alignDot = Math.sin(s.yaw) * sample.tangent.x + Math.cos(s.yaw) * sample.tangent.z;
+      const isSpunOrReverse = s.forwardSpeed < -1.0 || alignDot < cosSpinLimit;
+
+      // 2) 극저속·정지 상태 지속 타이머 판정 (단순 코너 서행과 실제 사고/정지 구분)
+      let slowT = this.slowHazardTimers.get(r.id) ?? 0;
+      if (s.speedMps < this.yellowPolicy.slowSpeedThresholdMps) {
+        slowT += dt;
+      } else {
+        slowT = Math.max(0, slowT - dt * 2.5);
+      }
+      this.slowHazardTimers.set(r.id, slowT);
+      const isStoppedHazard = slowT >= this.yellowPolicy.slowPersistSec;
+
+      // 3) 오프트랙 위험 판정 (퀵 레이스에서는 미적용, 향후 풀 레이스 정책에서만 활성)
+      let offT = this.offTrackHazardTimers.get(r.id) ?? 0;
+      const onRunoff = !s.inTrackLimits && (s.surface === 'grass' || s.surface === 'gravel');
+      if (onRunoff) {
+        offT += dt;
+      } else {
+        offT = 0;
+      }
+      this.offTrackHazardTimers.set(r.id, offT);
+      const isOffTrackHazard =
+        this.yellowPolicy.includeOffTrackHazard &&
+        onRunoff &&
+        (s.speedMps < this.yellowPolicy.offTrackSpeedThresholdMps ||
+          offT >= this.yellowPolicy.offTrackPersistSec);
+
+      const isHazard = isSpunOrReverse || isStoppedHazard || isOffTrackHazard;
+      this.racerIsHazard.set(r.id, isHazard);
+
+      if (isHazard) {
         const sec = this.getSectorIndex(s.trackProgressT);
-        flags[sec] = true;
+        activeInSector[sec] = true;
+        this.activeHazardT.push({ id: r.id, t: s.trackProgressT });
       }
     }
-    this.sectorYellowFlags = flags;
+
+    // 위험 해소 후에도 sectorClearHoldSec 동안 유지해 HUD 깜빡임을 방지
+    for (let sec = 0; sec < 3; sec++) {
+      if (activeInSector[sec]) {
+        this.sectorYellowHoldTimers[sec] = this.yellowPolicy.sectorClearHoldSec;
+      } else {
+        this.sectorYellowHoldTimers[sec] = Math.max(0, this.sectorYellowHoldTimers[sec] - dt);
+      }
+      this.sectorYellowFlags[sec] = this.sectorYellowHoldTimers[sec] > 0;
+    }
   }
 
   private updateSlipstreamAndDrs(): void {
@@ -509,8 +637,10 @@ export class RaceSessionManager {
           st.drsArmed = nearestCarAheadDist < 78;
         }
 
+        const yellowInDrsSector = this.sectorYellowFlags[this.getSectorIndex(newT)];
         const inDrsZone = newT >= drsZone.startAt || newT <= drsZone.endAt;
-        if (inDrsZone && st.drsArmed) {
+        // 옐로우 플래그가 켜진 섹터에서는 안전상 DRS 개방을 일시 차단
+        if (inDrsZone && st.drsArmed && !yellowInDrsSector) {
           st.drsActive = true;
         } else {
           st.drsActive = false;

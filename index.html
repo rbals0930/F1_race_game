@@ -296,7 +296,7 @@
             <button type="button" class="hud-btn" id="btn-gear-mode">AUTO [M]</button>
             <button type="button" class="hud-btn" id="btn-mute">AUDIO ON</button>
             <button type="button" class="hud-btn" id="btn-reset">RESET [R]</button>
-            <button type="button" class="hud-btn" id="btn-keys">KEYS [ESC]</button>
+            <button type="button" class="hud-btn" id="btn-menu">MENU [ESC]</button>
             <button type="button" class="hud-btn" id="btn-lobby">LOBBY</button>
           </div>
         </div>
@@ -331,6 +331,41 @@
           <div class="modal-footer">
             <button type="button" class="hud-btn" id="btn-summary-lobby">로비로</button>
             <button type="button" class="hud-btn active" id="btn-summary-primary">본 레이스 출발 →</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 일시정지 (ESC) 메뉴 모달 -->
+      <div class="modal-backdrop hidden" id="pause-modal">
+        <div class="modal-card pause-card">
+          <div class="modal-header">
+            <div>
+              <span class="label" id="pause-subtitle">IMOLA CIRCUIT · PAUSED</span>
+              <h2>일시정지 (PAUSED)</h2>
+            </div>
+            <button type="button" class="modal-close" id="btn-pause-close">✕</button>
+          </div>
+          <div class="pause-menu-list">
+            <button type="button" class="pause-btn primary" id="btn-pause-resume">
+              <span>게임 계속하기</span>
+              <span class="pause-btn-hint">ESC</span>
+            </button>
+            <button type="button" class="pause-btn" id="btn-pause-restart">
+              <span id="pause-restart-label">재시작</span>
+              <span class="pause-btn-hint">RESTART</span>
+            </button>
+            <button type="button" class="pause-btn" id="btn-pause-settings">
+              <span>조작 키 설정</span>
+              <span class="pause-btn-hint">CONTROLS</span>
+            </button>
+            <button type="button" class="pause-btn" id="btn-pause-audio">
+              <span id="pause-audio-label">사운드: ON</span>
+              <span class="pause-btn-hint">AUDIO</span>
+            </button>
+            <button type="button" class="pause-btn danger" id="btn-pause-lobby">
+              <span>로비로 나가기</span>
+              <span class="pause-btn-hint">LOBBY</span>
+            </button>
           </div>
         </div>
       </div>

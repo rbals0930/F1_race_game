@@ -18,6 +18,8 @@ export interface AiNeighborInfo {
   lateralOffset: number;
   speedMps: number;
   cumulativeDistance: number;
+  trackProgressT?: number;
+  isHazard?: boolean;
 }
 
 const teamProfileCache = new WeakMap<TrackSpline, Map<string, Float64Array>>();
@@ -73,6 +75,13 @@ export class AiDriver {
   private readonly driverPaceMod: number;
   private readonly aggression: number;
 
+  // 장애물 회피 유지 및 초근접 교착 탈출용 상태
+  private committedAvoidLane: number | null = null;
+  private avoidHoldTimer = 0;
+  private stuckTimer = 0;
+  private reverseTimer = 0;
+  private reverseSteerDir = -0.75;
+
   constructor(
     track: TrackSpline,
     team: TeamDef,
@@ -92,84 +101,285 @@ export class AiDriver {
     self: CarState,
     neighbors: AiNeighborInfo[],
     difficulty: AiDifficulty,
-    yellowFlagInSector: boolean
+    yellowFlagInSector: boolean,
+    hazardAheadSlowdown = false
   ): ControlInput {
     const n = this.track.samples.length;
     const totalLen = this.track.totalLength;
     const baseSample = this.track.samples[self.splineIndex];
 
-    // 1. Traffic & Overtaking scan
-    let desiredLane = this.preferredLane * 0.35;
+    // 아스팔트 안전 주행 폭 및 비상 회피용 갓길 폭 계산
+    const safeLeft = -(baseSample.widthLeft - 1.25);
+    const safeRight = baseSample.widthRight - 1.25;
+    const emergLeft = -(baseSample.widthLeft + 0.35);
+    const emergRight = baseSample.widthRight + 0.35;
+    const baseLane = Math.max(safeLeft, Math.min(safeRight, this.preferredLane * 0.35));
+
+    // 1. 전방/측면 주변 차량 스캔 (장애물 회피 vs 경쟁 추월 구분)
+    let hasBlockerAhead = false;
+    let hasSideBySide = false;
+    let minBlockerDist = Infinity;
+    let minFrontalGap = Infinity;
+    let minRearGap = Infinity;
     let trafficSpeedCap = Infinity;
-    let closestAheadGap = Infinity;
+
+    const relevantNeighbors: Array<{
+      dsAhead: number;
+      lat: number;
+      speed: number;
+      isHazard: boolean;
+      isObstacle: boolean;
+    }> = [];
 
     for (let i = 0; i < neighbors.length; i++) {
       const other = neighbors[i];
       if (other.x === self.x && other.z === self.z) continue;
 
-      // Wrap-safe distance ahead along track
-      let dsAhead = (other.splineIndex - self.splineIndex) * (totalLen / n);
-      if (dsAhead < -totalLen * 0.5) dsAhead += totalLen;
-      if (dsAhead > totalLen * 0.5) dsAhead -= totalLen;
-
-      const dLat = other.lateralOffset - this.currentLane;
-
-      // 차체 외곽(폭 2.32m, 길이 5.36m)을 고려한 측면 회피 거리
-      if (Math.abs(dsAhead) < 6.0 && Math.abs(dLat) < 2.8) {
-        desiredLane = other.lateralOffset >= 0 ? -3.0 : 3.0;
+      let dsAhead: number;
+      if (other.trackProgressT !== undefined) {
+        let dtProgress = other.trackProgressT - self.trackProgressT;
+        if (dtProgress < -0.5) dtProgress += 1.0;
+        if (dtProgress > 0.5) dtProgress -= 1.0;
+        dsAhead = dtProgress * totalLen;
+      } else {
+        dsAhead = (other.splineIndex - self.splineIndex) * (totalLen / n);
+        if (dsAhead < -totalLen * 0.5) dsAhead += totalLen;
+        if (dsAhead > totalLen * 0.5) dsAhead -= totalLen;
       }
 
-      if (dsAhead > 1.5 && dsAhead < 40) {
-        if (Math.abs(dLat) < 2.8) {
-          if (dsAhead < closestAheadGap) {
-            closestAheadGap = dsAhead;
-            if (dsAhead < 8.5) {
-              trafficSpeedCap = Math.min(trafficSpeedCap, Math.max(8, other.speedMps * 0.72));
-            } else if (dsAhead < 18) {
-              trafficSpeedCap = Math.min(trafficSpeedCap, Math.max(12, other.speedMps * 0.93));
-            }
-          }
+      if (dsAhead < -7.5 || dsAhead > 68) continue;
 
-          // Attempt clean overtake on straights / gentle bends when not under yellow flag
-          if (
-            !yellowFlagInSector &&
-            dsAhead > 7 &&
-            dsAhead < 36 &&
-            Math.abs(baseSample.curvature) < 0.0075
-          ) {
-            desiredLane = other.lateralOffset >= 0 ? -3.5 : 3.5;
+      const isHazard = Boolean(other.isHazard);
+      const speedGap = self.speedMps - other.speedMps;
+      // 정지/극저속 위험 차량 또는 현저히 느린 전방 장애물 판별
+      const isObstacle = isHazard || other.speedMps < 14 || speedGap >= 8;
+
+      if (dsAhead < -0.5 && dsAhead > -4.5 && Math.abs(other.lateralOffset - self.lateralOffset) < 2.5) {
+        minRearGap = Math.min(minRearGap, -dsAhead);
+      }
+
+      if (Math.abs(dsAhead) < 6.5 && Math.abs(other.lateralOffset - self.lateralOffset) < 2.95) {
+        hasSideBySide = true;
+      }
+
+      if (dsAhead > 1.2 && dsAhead < 65) {
+        const samePathNow = Math.abs(other.lateralOffset - self.lateralOffset) < 2.75;
+        // 옐로우 플래그 중에도 정지·저속 장애물 회피는 항상 허용하고, 정상 경쟁 추월만 자제
+        const allowLaneAvoid =
+          isObstacle ||
+          (!yellowFlagInSector && dsAhead < 38 && Math.abs(baseSample.curvature) < 0.008);
+
+        if (samePathNow && allowLaneAvoid && (isObstacle || dsAhead < 38)) {
+          hasBlockerAhead = true;
+          if (dsAhead < minBlockerDist) {
+            minBlockerDist = dsAhead;
           }
+        }
+        if (samePathNow && dsAhead < minFrontalGap) {
+          minFrontalGap = dsAhead;
+        }
+      }
+
+      relevantNeighbors.push({
+        dsAhead,
+        lat: other.lateralOffset,
+        speed: other.speedMps,
+        isHazard,
+        isObstacle,
+      });
+    }
+
+    // 2. 후보 레인 점수화(Gap-Scoring)를 통해 가장 넓은 열린 통로 탐색
+    const candidates: Array<{ lat: number; penalty: number }> = [{ lat: emergLeft, penalty: 14.0 }];
+    const steps = 14;
+    for (let sIdx = 0; sIdx <= steps; sIdx++) {
+      const lat = safeLeft + ((safeRight - safeLeft) * sIdx) / steps;
+      candidates.push({ lat, penalty: 0 });
+    }
+    candidates.push({ lat: emergRight, penalty: 14.0 });
+
+    let bestLane = baseLane;
+    let bestCost = Infinity;
+    const useAvoidHold = this.avoidHoldTimer > 0 && this.committedAvoidLane !== null;
+
+    for (let c = 0; c < candidates.length; c++) {
+      const cand = candidates[c];
+      let cost = cand.penalty;
+
+      for (let j = 0; j < relevantNeighbors.length; j++) {
+        const nb = relevantNeighbors[j];
+        const distLat = Math.abs(cand.lat - nb.lat);
+
+        if (Math.abs(nb.dsAhead) < 6.5) {
+          // 측면 병주 충돌 방지 (차량 폭 2.32m + 여유)
+          if (distLat < 2.85) {
+            cost += (2.85 - distLat) * 42;
+          } else if (distLat < 3.45) {
+            cost += (3.45 - distLat) * 3.5;
+          }
+        } else if (nb.dsAhead >= 1.2 && nb.dsAhead < 65) {
+          // 전방 장애물 또는 추종 대상 차량 회피 비용
+          const considerForward =
+            nb.isObstacle || nb.dsAhead < 22 || (!yellowFlagInSector && nb.dsAhead < 38);
+          if (!considerForward) continue;
+
+          const distFactor = Math.max(0.2, 1 - nb.dsAhead / 65);
+          const urgWeight = (nb.isHazard || nb.speed < 10 ? 2.4 : 1.0) * (0.6 + distFactor * 1.6);
+
+          if (distLat < 2.85) {
+            cost += (2.85 - distLat) * 28 * urgWeight;
+          } else if (distLat < 3.45) {
+            cost += (3.45 - distLat) * 2.5 * urgWeight;
+          }
+        }
+      }
+
+      // 급격한 횡이동 억제, 선호 레인 복귀, 직전 회피 방향 유지(진동 방지)
+      cost += Math.abs(cand.lat - self.lateralOffset) * 0.25;
+      cost += Math.abs(cand.lat - baseLane) * 0.14;
+      if (useAvoidHold && this.committedAvoidLane !== null) {
+        cost += Math.abs(cand.lat - this.committedAvoidLane) * 0.45;
+      }
+
+      if (cost < bestCost) {
+        bestCost = cost;
+        bestLane = cand.lat;
+      }
+    }
+
+    // 회피 활성 여부에 따른 목표 레인 및 레인 전환 속도 결정
+    let desiredLane = baseLane;
+    let laneRate = 2.8 + this.aggression * 1.2;
+
+    if (hasBlockerAhead || hasSideBySide) {
+      desiredLane = bestLane;
+      this.committedAvoidLane = bestLane;
+      this.avoidHoldTimer = Math.max(this.avoidHoldTimer, 0.75);
+      laneRate = 6.5 + this.aggression * 1.5;
+    } else {
+      this.avoidHoldTimer = Math.max(0, this.avoidHoldTimer - dt);
+      if (this.avoidHoldTimer > 0 && this.committedAvoidLane !== null) {
+        desiredLane = this.committedAvoidLane;
+        laneRate = 4.2 + this.aggression * 1.2;
+      } else {
+        this.committedAvoidLane = null;
+        // 회피 중이 아닐 때만 급커브 구간에서 서서히 중앙 레이싱 라인으로 복귀
+        if (Math.abs(self.lateralOffset) > 5.0) {
+          desiredLane = baseLane * 0.4;
+        } else if (Math.abs(baseSample.curvature) >= 0.009) {
+          desiredLane = baseLane * 0.35;
         }
       }
     }
 
-    // Pull back toward racing centerline in heavy chicanes or if drifting near track limits
-    if (Math.abs(self.lateralOffset) > 4.6) {
-      desiredLane = 0;
-    } else if (Math.abs(baseSample.curvature) >= 0.009) {
-      desiredLane *= 0.25;
-    }
-
-    desiredLane = Math.max(-4.1, Math.min(4.1, desiredLane));
-    const laneRate = 2.6 + this.aggression * 1.4;
+    desiredLane = Math.max(emergLeft, Math.min(emergRight, desiredLane));
     this.currentLane += (desiredLane - this.currentLane) * Math.min(1, dt * laneRate);
 
-    // 2. Steering toward lookahead point on spline (18m..45m ahead to avoid corner cutting)
-    const lookSamples = Math.round(6 + Math.min(9, self.speedMps * 0.1));
-    const targetSample = this.track.samples[(self.splineIndex + lookSamples) % n];
-    const tgtX = targetSample.position.x + targetSample.right.x * this.currentLane;
-    const tgtZ = targetSample.position.z + targetSample.right.z * this.currentLane;
+    // 3. 초근접 정지 교착 감지 및 짧은 후진 우회 탈출
+    if (this.reverseTimer > 0) {
+      this.reverseTimer = Math.max(0, this.reverseTimer - dt);
+      // 후방 차량과 지나치게 가까워지면 조기 종료 후 전진 재출발
+      if (minRearGap < 3.4) {
+        this.reverseTimer = 0;
+      } else {
+        return {
+          steer: this.reverseSteerDir,
+          throttle: 0,
+          brake: 0.85,
+          shiftUpPressed: false,
+          shiftDownPressed: false,
+          cameraTogglePressed: false,
+          lineTogglePressed: false,
+          gearModeTogglePressed: false,
+          resetPressed: false,
+          activeDevice: 'keyboard',
+          anyInputTriggered: false,
+        };
+      }
+    }
+
+    const deadlockedFront = minFrontalGap < 7.2 && self.speedMps < 2.2;
+    if (deadlockedFront) {
+      this.stuckTimer += dt;
+      if (this.stuckTimer >= 0.45) {
+        this.stuckTimer = 0;
+        this.reverseTimer = 0.65;
+        this.committedAvoidLane = bestLane;
+        this.avoidHoldTimer = 1.6;
+        // 후진 시 steer 부호 반전에 맞춰 열린 레인 방향으로 앞머리가 향하도록 조향각 설정
+        this.reverseSteerDir = bestLane >= self.lateralOffset ? -0.75 : 0.75;
+        return {
+          steer: this.reverseSteerDir,
+          throttle: 0,
+          brake: 0.85,
+          shiftUpPressed: false,
+          shiftDownPressed: false,
+          cameraTogglePressed: false,
+          lineTogglePressed: false,
+          gearModeTogglePressed: false,
+          resetPressed: false,
+          activeDevice: 'keyboard',
+          anyInputTriggered: false,
+        };
+      }
+    } else {
+      this.stuckTimer = Math.max(0, this.stuckTimer - dt * 2.5);
+    }
+
+    // 4. 열린 레인으로 빠져나가는 중에는 연쇄 감속을 해제하고, 여전히 막힌 경우에만 감속
+    let emergencyCloseSlow = false;
+    for (let j = 0; j < relevantNeighbors.length; j++) {
+      const nb = relevantNeighbors[j];
+      if (nb.dsAhead <= 1.2 || nb.dsAhead >= 22) continue;
+
+      const stillBlockingPath =
+        Math.abs(nb.lat - self.lateralOffset) < 2.55 &&
+        (nb.dsAhead < 10.5 || Math.abs(nb.lat - desiredLane) < 2.45);
+      if (!stillBlockingPath) continue;
+
+      if (nb.dsAhead < 7.5) {
+        trafficSpeedCap = Math.min(trafficSpeedCap, Math.max(4, nb.speed * 0.85));
+        if (nb.speed < 12) emergencyCloseSlow = true;
+      } else if (nb.dsAhead < 17) {
+        trafficSpeedCap = Math.min(trafficSpeedCap, Math.max(10, nb.speed * 0.94));
+      }
+    }
+
+    // 5. 동적 룩어헤드 (저속·근접 회피 시 시선을 좁혀 코앞 장애물을 즉각 회피)
+    let lookDistM = 12 + Math.min(34, self.speedMps * 0.42);
+    if (hasBlockerAhead && minBlockerDist < 22) {
+      lookDistM = Math.max(7.5, Math.min(lookDistM, minBlockerDist * 0.72 + 4.5));
+    } else if (self.speedMps < 14) {
+      lookDistM = Math.max(8.5, Math.min(lookDistM, 12.0));
+    }
+
+    const lookT = ((self.trackProgressT + lookDistM / totalLen) % 1 + 1) % 1;
+    const exactIdx = lookT * n;
+    const idx0 = Math.floor(exactIdx) % n;
+    const idx1 = (idx0 + 1) % n;
+    const frac = exactIdx - Math.floor(exactIdx);
+    const s0 = this.track.samples[idx0];
+    const s1 = this.track.samples[idx1];
+
+    const px = s0.position.x + (s1.position.x - s0.position.x) * frac;
+    const pz = s0.position.z + (s1.position.z - s0.position.z) * frac;
+    const rx = s0.right.x + (s1.right.x - s0.right.x) * frac;
+    const rz = s0.right.z + (s1.right.z - s0.right.z) * frac;
+
+    const tgtX = px + rx * this.currentLane;
+    const tgtZ = pz + rz * this.currentLane;
 
     const desiredYaw = Math.atan2(tgtX - self.x, tgtZ - self.z);
     let yawErr = desiredYaw - self.yaw;
     while (yawErr > Math.PI) yawErr -= Math.PI * 2;
     while (yawErr < -Math.PI) yawErr += Math.PI * 2;
 
-    const steer = Math.max(-1, Math.min(1, -yawErr * 2.75));
+    const steerGain = hasBlockerAhead && minBlockerDist < 16 ? 3.2 : 2.75;
+    const steer = Math.max(-1, Math.min(1, -yawErr * steerGain));
 
-    // 3. Target speed & Throttle/Brake control
+    // 6. 난이도별 목표 속도 및 부드러운 가감속 제어 (울컥거림 방지)
     const diffPace = AI_DIFFICULTY_PACE[difficulty] * this.driverPaceMod;
-    const yellowMult = yellowFlagInSector ? 0.85 : 1.0;
+    const yellowMult = hazardAheadSlowdown ? 0.88 : 1.0;
     const speedLookIdx = (self.splineIndex + 6) % n;
     let vTarget = this.speedProfile[speedLookIdx] * diffPace * yellowMult;
 
@@ -180,10 +390,14 @@ export class AiDriver {
     const speedDiff = vTarget - self.forwardSpeed;
     let throttle = 0;
     let brake = 0;
-    if (speedDiff > -0.4) {
-      throttle = Math.min(1, 0.55 + speedDiff * 0.18);
-    } else if (speedDiff < -1.4) {
-      brake = Math.min(1, (-speedDiff - 1.4) / 8.5);
+    if (speedDiff >= 2.0) {
+      throttle = 1.0;
+    } else if (speedDiff > -0.6) {
+      throttle = Math.max(0.18, Math.min(1.0, 0.42 + speedDiff * 0.29));
+    } else if (emergencyCloseSlow && speedDiff < -1.0) {
+      brake = Math.min(1.0, (-speedDiff - 0.8) / 7.0);
+    } else if (speedDiff < -2.2) {
+      brake = Math.min(1.0, (-speedDiff - 2.0) / 8.5);
     }
 
     return {

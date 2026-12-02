@@ -140,6 +140,7 @@ async function bootstrap(): Promise<void> {
     raceManager.setupTimeTrial(team, driver);
     syncCarPoolToRacers();
     trackVisuals.setGantryLights(0);
+    hud.closeAllMenus();
     hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
     hud.setVisible(true);
     unlockAudioOnce();
@@ -155,6 +156,7 @@ async function bootstrap(): Promise<void> {
     raceManager.setupQuickRace(team, driver, difficulty, raceLaps);
     syncCarPoolToRacers();
     trackVisuals.setGantryLights(0);
+    hud.closeAllMenus();
     hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
     hud.setVisible(true);
     unlockAudioOnce();
@@ -164,6 +166,7 @@ async function bootstrap(): Promise<void> {
   };
 
   const returnToLobby = (): void => {
+    hud.closeAllMenus();
     inputManager.resetState();
     inputManager.setInputPaused(true);
     audioEngine.setActive(false);
@@ -199,6 +202,23 @@ async function bootstrap(): Promise<void> {
       unlockAudioOnce();
       raceManager.player.physics.resetToNearestTrackPoint();
     },
+    onRestartSession: () => {
+      unlockAudioOnce();
+      if (raceManager.mode === 'TIME_TRIAL') {
+        enterTimeTrialRace();
+      } else if (raceManager.phase === 'QUALIFYING') {
+        enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
+      } else {
+        // 퀵 레이스 본 레이스 진행 중일 때는 그리드 출발부터 즉시 재시작
+        raceManager.startMainRace();
+        syncCarPoolToRacers();
+        trackVisuals.setGantryLights(0);
+        hud.closeAllMenus();
+        audioEngine.setActive(true);
+        inputManager.resetState();
+        inputManager.setInputPaused(false);
+      }
+    },
     onReturnToLobby: returnToLobby,
     onSkipQualifying: () => {
       unlockAudioOnce();
@@ -210,6 +230,7 @@ async function bootstrap(): Promise<void> {
       unlockAudioOnce();
       raceManager.startMainRace();
       syncCarPoolToRacers();
+      hud.closeAllMenus();
       audioEngine.setActive(true);
       inputManager.resetState();
       inputManager.setInputPaused(false);
@@ -220,14 +241,20 @@ async function bootstrap(): Promise<void> {
     onBindingsChanged: (nextBindings) => {
       inputManager.setBindings(nextBindings);
     },
-    onSettingsOpenChanged: (open) => {
+    onPauseStateChanged: (paused) => {
       if (lobbyController.getScreenMode() === 'race') {
         const blockingModal =
           raceManager.phase === 'QUALI_RESULTS' || raceManager.phase === 'RACE_RESULTS';
-        inputManager.setInputPaused(open || blockingModal);
+        const shouldPause = paused || blockingModal;
+        inputManager.resetState();
+        inputManager.setInputPaused(shouldPause);
+        audioEngine.setActive(!shouldPause);
       }
     },
-    isSettingsShortcutAllowed: () => lobbyController.getScreenMode() === 'race',
+    isSettingsShortcutAllowed: () =>
+      lobbyController.getScreenMode() === 'race' &&
+      raceManager.phase !== 'QUALI_RESULTS' &&
+      raceManager.phase !== 'RACE_RESULTS',
   });
   hud.setVisible(false);
 
@@ -269,6 +296,11 @@ async function bootstrap(): Promise<void> {
       if (raceManager.phase === 'QUALI_RESULTS' || raceManager.phase === 'RACE_RESULTS') {
         inputManager.setInputPaused(true);
         audioEngine.setActive(false);
+        return;
+      }
+
+      // ESC 일시정지 메뉴 또는 조작 설정이 열려 있는 동안 물리 시뮬레이션을 완전히 정지
+      if (hud.isAnyMenuOpen()) {
         return;
       }
 
@@ -333,7 +365,9 @@ async function bootstrap(): Promise<void> {
         }
         frameRenderCounter++;
 
-        audioEngine.update(playerState);
+        if (!hud.isAnyMenuOpen()) {
+          audioEngine.update(playerState);
+        }
         hud.update(snapshot, cameraController.mode, lastDevice);
       } else {
         const radius = mode === 'garage' ? 6.6 : 7.4;

@@ -37,12 +37,13 @@ export interface HudCallbacks {
   onToggleGearMode: () => void;
   onToggleMute: () => void;
   onReset: () => void;
+  onRestartSession: () => void;
   onReturnToLobby: () => void;
   onSkipQualifying: () => void;
   onStartMainRace: () => void;
   onReplayQuickRace: () => void;
   onBindingsChanged: (bindings: KeyBindings) => void;
-  onSettingsOpenChanged: (open: boolean) => void;
+  onPauseStateChanged: (paused: boolean) => void;
   isSettingsShortcutAllowed: () => boolean;
 }
 
@@ -102,9 +103,21 @@ export class HudController {
   private readonly btnGearMode = document.getElementById('btn-gear-mode')!;
   private readonly btnMute = document.getElementById('btn-mute')!;
   private readonly btnReset = document.getElementById('btn-reset')!;
-  private readonly btnKeys = document.getElementById('btn-keys')!;
+  private readonly btnMenu = document.getElementById('btn-menu')!;
   private readonly btnLobby = document.getElementById('btn-lobby')!;
   private readonly hintBanner = document.getElementById('controls-hint')!;
+
+  // 일시정지 (ESC) 메뉴 모달 요소
+  private readonly pauseModal = document.getElementById('pause-modal')!;
+  private readonly pauseSubtitleEl = document.getElementById('pause-subtitle')!;
+  private readonly btnPauseClose = document.getElementById('btn-pause-close')!;
+  private readonly btnPauseResume = document.getElementById('btn-pause-resume')!;
+  private readonly btnPauseRestart = document.getElementById('btn-pause-restart')!;
+  private readonly pauseRestartLabelEl = document.getElementById('pause-restart-label')!;
+  private readonly btnPauseSettings = document.getElementById('btn-pause-settings')!;
+  private readonly btnPauseAudio = document.getElementById('btn-pause-audio')!;
+  private readonly pauseAudioLabelEl = document.getElementById('pause-audio-label')!;
+  private readonly btnPauseLobby = document.getElementById('btn-pause-lobby')!;
 
   private readonly settingsModal = document.getElementById('settings-modal')!;
   private readonly keybindListEl = document.getElementById('keybind-list')!;
@@ -119,7 +132,9 @@ export class HudController {
   private sectors: [number, number, number] = [0, 0.33, 0.67];
 
   private bindings: KeyBindings;
+  private pauseMenuOpen = false;
   private settingsOpen = false;
+  private settingsOpenedFromPause = false;
   private capturingAction: KeyAction | null = null;
   private keybindButtons = new Map<KeyAction, HTMLButtonElement>();
   private readonly callbacks: HudCallbacks;
@@ -169,13 +184,32 @@ export class HudController {
       }
     });
 
-    this.btnKeys.addEventListener('click', () => this.toggleSettingsModal());
-    this.btnSettingsClose.addEventListener('click', () => this.setSettingsOpen(false));
-    this.btnKeysDone.addEventListener('click', () => this.setSettingsOpen(false));
+    // 일시정지 (ESC) 메뉴 및 조작 설정 모달 이벤트 연결
+    this.btnMenu.addEventListener('click', () => this.togglePauseMenu());
+    this.btnPauseClose.addEventListener('click', () => this.setPauseMenuOpen(false));
+    this.btnPauseResume.addEventListener('click', () => this.setPauseMenuOpen(false));
+    this.btnPauseRestart.addEventListener('click', () => {
+      this.closeAllMenus();
+      callbacks.onRestartSession();
+    });
+    this.btnPauseSettings.addEventListener('click', () => this.openSettingsFromPause());
+    this.btnPauseAudio.addEventListener('click', callbacks.onToggleMute);
+    this.btnPauseLobby.addEventListener('click', () => {
+      this.closeAllMenus();
+      callbacks.onReturnToLobby();
+    });
+    this.pauseModal.addEventListener('click', (e) => {
+      if (e.target === this.pauseModal) {
+        this.setPauseMenuOpen(false);
+      }
+    });
+
+    this.btnSettingsClose.addEventListener('click', () => this.closeSettingsModal());
+    this.btnKeysDone.addEventListener('click', () => this.closeSettingsModal());
     this.btnKeysDefault.addEventListener('click', () => this.resetDefaultBindings());
     this.settingsModal.addEventListener('click', (e) => {
       if (e.target === this.settingsModal) {
-        this.setSettingsOpen(false);
+        this.closeSettingsModal();
       }
     });
     window.addEventListener('keydown', this.onGlobalKeyDown, { capture: true });
@@ -194,11 +228,15 @@ export class HudController {
       } else if (this.settingsOpen) {
         e.preventDefault();
         e.stopPropagation();
-        this.setSettingsOpen(false);
+        this.closeSettingsModal();
+      } else if (this.pauseMenuOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.setPauseMenuOpen(false);
       } else if (this.callbacks.isSettingsShortcutAllowed()) {
         e.preventDefault();
         e.stopPropagation();
-        this.setSettingsOpen(true);
+        this.setPauseMenuOpen(true);
       }
       return;
     }
@@ -214,13 +252,39 @@ export class HudController {
     return this.settingsOpen;
   }
 
+  public isPauseMenuOpen(): boolean {
+    return this.pauseMenuOpen;
+  }
+
+  public isAnyMenuOpen(): boolean {
+    return this.pauseMenuOpen || this.settingsOpen;
+  }
+
+  /** 로비 등 외부 화면에서 조작 설정 모달을 직접 연다. */
   public openSettings(): void {
+    this.settingsOpenedFromPause = false;
     this.setSettingsOpen(true);
+  }
+
+  /** 주행 중 일시정지 메뉴 및 조작 설정 모달을 모두 닫는다. */
+  public closeAllMenus(): void {
+    this.pauseMenuOpen = false;
+    this.settingsOpen = false;
+    this.settingsOpenedFromPause = false;
+    this.capturingAction = null;
+    this.pauseModal.classList.add('hidden');
+    this.settingsModal.classList.add('hidden');
+    this.btnMenu.classList.remove('active');
+    this.refreshKeybindButtons();
+    this.callbacks.onPauseStateChanged(false);
   }
 
   public setVisible(visible: boolean): void {
     this.hudRoot.classList.toggle('hidden', !visible);
     if (!visible) {
+      this.pauseMenuOpen = false;
+      this.pauseModal.classList.add('hidden');
+      this.btnMenu.classList.remove('active');
       this.hideSummaryModal();
     }
   }
@@ -237,17 +301,46 @@ export class HudController {
     this.teamPillEl.style.backgroundColor = `${primaryHex}44`;
   }
 
-  private toggleSettingsModal(): void {
-    this.setSettingsOpen(!this.settingsOpen);
+  private togglePauseMenu(): void {
+    if (!this.callbacks.isSettingsShortcutAllowed() && !this.pauseMenuOpen) return;
+    this.setPauseMenuOpen(!this.pauseMenuOpen);
+  }
+
+  private setPauseMenuOpen(open: boolean): void {
+    this.pauseMenuOpen = open;
+    if (open) {
+      this.settingsOpen = false;
+      this.settingsOpenedFromPause = false;
+      this.capturingAction = null;
+      this.settingsModal.classList.add('hidden');
+    }
+    this.pauseModal.classList.toggle('hidden', !open);
+    this.btnMenu.classList.toggle('active', open || this.settingsOpen);
+    this.callbacks.onPauseStateChanged(this.isAnyMenuOpen());
+  }
+
+  private openSettingsFromPause(): void {
+    this.pauseMenuOpen = false;
+    this.pauseModal.classList.add('hidden');
+    this.settingsOpenedFromPause = true;
+    this.setSettingsOpen(true);
+  }
+
+  private closeSettingsModal(): void {
+    this.setSettingsOpen(false);
+    if (this.settingsOpenedFromPause) {
+      this.settingsOpenedFromPause = false;
+      this.setPauseMenuOpen(true);
+    }
   }
 
   private setSettingsOpen(open: boolean): void {
     this.settingsOpen = open;
     this.capturingAction = null;
     this.settingsModal.classList.toggle('hidden', !open);
-    this.btnKeys.classList.toggle('active', open);
+    this.btnMenu.classList.toggle('active', this.isAnyMenuOpen());
     this.refreshKeybindButtons();
-    this.callbacks.onSettingsOpenChanged(open);
+    this.callbacks.onPauseStateChanged(this.isAnyMenuOpen());
   }
 
   private buildKeybindRows(): void {
@@ -324,7 +417,7 @@ export class HudController {
       `<strong>CONTROLS:</strong> ` +
       `${k('throttle')} 가속 · ${k('brake')} 브레이크 · ${k('steerLeft')}/${k('steerRight')} 조향 · ` +
       `${k('camera')} 시점 · ${k('brakingLine')} 라인 · ${k('gearMode')} 자동/수동(${k('shiftUp')}/${k('shiftDown')}) · ` +
-      `${k('reset')} 복귀 · ESC 키 설정 ` +
+      `${k('reset')} 복귀 · ESC 일시정지 메뉴 ` +
       `<span class="audio-hint">(아무 키나 클릭 시 엔진 사운드 활성화)</span>`;
   }
 
@@ -372,6 +465,7 @@ export class HudController {
   public setMuteButtonState(muted: boolean): void {
     this.btnMute.textContent = muted ? 'MUTED' : 'AUDIO ON';
     this.btnMute.classList.toggle('active', !muted);
+    this.pauseAudioLabelEl.textContent = muted ? '사운드: OFF' : '사운드: ON';
   }
 
   public update(
@@ -381,6 +475,18 @@ export class HudController {
   ): void {
     const car = snapshot.player.physics.state;
     const isQuick = snapshot.mode === 'QUICK_RACE';
+
+    // 일시정지 메뉴 내 현재 세션 표시 및 재시작 버튼 문구 동기화
+    if (!isQuick) {
+      this.pauseSubtitleEl.textContent = 'TIME TRIAL · IMOLA CIRCUIT';
+      this.pauseRestartLabelEl.textContent = '타임 트라이얼 재시작';
+    } else if (snapshot.phase === 'QUALIFYING') {
+      this.pauseSubtitleEl.textContent = 'QUICK RACE · ONE-SHOT QUALIFYING';
+      this.pauseRestartLabelEl.textContent = '퀄리파잉 재시작';
+    } else {
+      this.pauseSubtitleEl.textContent = `QUICK RACE · LAP ${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`;
+      this.pauseRestartLabelEl.textContent = '본 레이스 재시작';
+    }
 
     this.lapEl.textContent = isQuick && snapshot.phase === 'RACING'
       ? `${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`
