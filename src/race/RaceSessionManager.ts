@@ -151,9 +151,10 @@ export class RaceSessionManager {
   private playerInitialGridCum = 0;
   private jumpStartPenaltySec = 0;
   private jumpStartSevere = false;
-  private penaltySlowdownTimer = 0;
-  private penaltySlowdownCapMps = 36;
-  private collisionSlowdownCooldown = 0;
+  private racerSlowdownTimers = new Map<string, number>();
+  private racerSlowdownCaps = new Map<string, number>();
+  private racerCollisionCooldowns = new Map<string, number>();
+  private aiPenaltyAlertCooldown = 0;
   private yellowOvertakeCooldown = 0;
   private prevAiAheadOfPlayer = new Map<string, boolean>();
 
@@ -365,21 +366,24 @@ export class RaceSessionManager {
     this.jumpStartTriggered = false;
     this.jumpStartPenaltySec = 0;
     this.jumpStartSevere = false;
-    this.penaltySlowdownTimer = 0;
-    this.penaltySlowdownCapMps = 36;
-    this.collisionSlowdownCooldown = 0;
+    this.racerSlowdownTimers.clear();
+    this.racerSlowdownCaps.clear();
+    this.racerCollisionCooldowns.clear();
+    this.aiPenaltyAlertCooldown = 0;
     this.yellowOvertakeCooldown = 0;
     this.prevAiAheadOfPlayer.clear();
   }
 
-  /** 플레이어 차량에 일정 시간 최고 속도·출력 제한(슬로우다운) 페널티를 적용한다. */
-  private applyPlayerSlowdown(durationSec: number, speedCapMps: number): void {
-    if (this.penaltySlowdownTimer > 0) {
-      this.penaltySlowdownCapMps = Math.min(this.penaltySlowdownCapMps, speedCapMps);
-      this.penaltySlowdownTimer = Math.max(this.penaltySlowdownTimer, durationSec);
+  /** 지정한 차량(플레이어·AI 공통)에 일정 시간 최고 속도·출력 제한(슬로우다운) 페널티를 적용한다. */
+  private applyRacerSlowdown(racerId: string, durationSec: number, speedCapMps: number): void {
+    const prevRem = this.racerSlowdownTimers.get(racerId) ?? 0;
+    const prevCap = this.racerSlowdownCaps.get(racerId);
+    if (prevRem > 0 && prevCap !== undefined) {
+      this.racerSlowdownCaps.set(racerId, Math.min(prevCap, speedCapMps));
+      this.racerSlowdownTimers.set(racerId, Math.max(prevRem, durationSec));
     } else {
-      this.penaltySlowdownCapMps = speedCapMps;
-      this.penaltySlowdownTimer = durationSec;
+      this.racerSlowdownCaps.set(racerId, speedCapMps);
+      this.racerSlowdownTimers.set(racerId, durationSec);
     }
   }
 
@@ -624,10 +628,24 @@ export class RaceSessionManager {
 
   public step(dt: number, playerInput: ControlInput): void {
     this.collisionSoundCooldown = Math.max(0, this.collisionSoundCooldown - dt);
-    this.collisionSlowdownCooldown = Math.max(0, this.collisionSlowdownCooldown - dt);
+    this.aiPenaltyAlertCooldown = Math.max(0, this.aiPenaltyAlertCooldown - dt);
     this.yellowOvertakeCooldown = Math.max(0, this.yellowOvertakeCooldown - dt);
+    for (const [rid, cd] of this.racerCollisionCooldowns) {
+      if (cd <= dt) {
+        this.racerCollisionCooldowns.delete(rid);
+      } else {
+        this.racerCollisionCooldowns.set(rid, cd - dt);
+      }
+    }
     if (this.phase === 'QUALIFYING' || this.phase === 'RACING') {
-      this.penaltySlowdownTimer = Math.max(0, this.penaltySlowdownTimer - dt);
+      for (const [rid, rem] of this.racerSlowdownTimers) {
+        if (rem <= dt) {
+          this.racerSlowdownTimers.delete(rid);
+          this.racerSlowdownCaps.delete(rid);
+        } else {
+          this.racerSlowdownTimers.set(rid, rem - dt);
+        }
+      }
     }
     if (this.alert) {
       this.alert.ttl -= dt;
@@ -686,17 +704,18 @@ export class RaceSessionManager {
     }
 
     if (this.phase === 'QUALIFYING') {
+      const playerSlowRem = this.racerSlowdownTimers.get(this.player.id) ?? 0;
       const ev = this.player.physics.step(dt, playerInput, {
         trackLimitsEnabled: true,
         strictQualiTrackLimits: true,
         speedCapMps:
-          this.penaltySlowdownTimer > 0 ? this.penaltySlowdownCapMps : undefined,
+          playerSlowRem > 0 ? this.racerSlowdownCaps.get(this.player.id) : undefined,
         enableTireWear: false,
         enableDamage: false,
         drivingAssist: this.drivingAssist,
       });
       if (ev?.type === 'corner_cut_penalty') {
-        this.applyPlayerSlowdown(2.5, 36.1);
+        this.applyRacerSlowdown(this.player.id, 2.5, 36.1);
         this.pushAlert(
           `CORNER CUTTING! +${ev.addedPenaltySec ?? 5}.0s · 2.5초 출력 제한 (총 +${ev.penaltySeconds}s)`,
           'penalty',
@@ -803,7 +822,8 @@ export class RaceSessionManager {
         this.phase = 'RACING';
         this.sfxEvents.push({ type: 'light_beep', isGo: true });
         if (this.jumpStartTriggered) {
-          this.applyPlayerSlowdown(
+          this.applyRacerSlowdown(
+            this.player.id,
             this.jumpStartSevere ? 5.0 : 3.5,
             this.jumpStartSevere ? 27.8 : 32.0
           );
@@ -873,6 +893,7 @@ export class RaceSessionManager {
 
       // Cancel DRS immediately on braking
       const drsNow = st.drsActive && input.brake < 0.08;
+      const slowRem = this.racerSlowdownTimers.get(r.id) ?? 0;
 
       const ev = r.physics.step(dt, input, {
         slipstream: st.slipstream,
@@ -880,11 +901,8 @@ export class RaceSessionManager {
         drsArmed: st.drsArmed,
         enableTireWear: true,
         enableDamage: true,
-        trackLimitsEnabled: r.isPlayer,
-        speedCapMps:
-          r.isPlayer && this.penaltySlowdownTimer > 0
-            ? this.penaltySlowdownCapMps
-            : undefined,
+        trackLimitsEnabled: true,
+        speedCapMps: slowRem > 0 ? this.racerSlowdownCaps.get(r.id) : undefined,
         raceElapsedSec: this.raceElapsedSec,
         drivingAssist: r.isPlayer ? this.drivingAssist : 'off',
       });
@@ -928,12 +946,40 @@ export class RaceSessionManager {
             3.2
           );
         } else if (ev?.type === 'corner_cut_penalty') {
-          this.applyPlayerSlowdown(2.5, 36.1);
+          this.applyRacerSlowdown(r.id, 2.5, 36.1);
           this.pushAlert(
             `CORNER CUTTING! +${ev.addedPenaltySec ?? 5}.0s · 2.5초 출력 제한 (총 +${ev.penaltySeconds}s)`,
             'penalty',
             3.4
           );
+        }
+      } else {
+        // AI 차량도 동일하게 트랙 리밋 및 코너 컷팅 페널티·출력 제한을 받는다.
+        if (ev?.type === 'corner_cut_penalty') {
+          this.applyRacerSlowdown(r.id, 2.5, 36.1);
+          if (
+            this.aiPenaltyAlertCooldown <= 0 &&
+            (!this.alert || this.alert.tone !== 'penalty')
+          ) {
+            this.pushAlert(
+              `FIA · ${r.driver.code} 코너 컷팅 +${ev.addedPenaltySec ?? 5}.0s · 출력 제한`,
+              'warn',
+              2.4
+            );
+            this.aiPenaltyAlertCooldown = 3.5;
+          }
+        } else if (ev?.type === 'track_limit_penalty') {
+          if (
+            this.aiPenaltyAlertCooldown <= 0 &&
+            (!this.alert || this.alert.tone !== 'penalty')
+          ) {
+            this.pushAlert(
+              `FIA · ${r.driver.code} 트랙 리밋 +${ev.addedPenaltySec ?? 5}.0s (총 +${ev.penaltySeconds}s)`,
+              'warn',
+              2.2
+            );
+            this.aiPenaltyAlertCooldown = 3.5;
+          }
         }
       }
 
@@ -1213,8 +1259,12 @@ export class RaceSessionManager {
         sb.x += minNx * push;
         sb.z += minNz * push;
 
-        const rvx = sb.vx - sa.vx;
-        const rvz = sb.vz - sa.vz;
+        const preVax = sa.vx;
+        const preVaz = sa.vz;
+        const preVbx = sb.vx;
+        const preVbz = sb.vz;
+        const rvx = preVbx - preVax;
+        const rvz = preVbz - preVaz;
         const velAlongNormal = rvx * minNx + rvz * minNz;
         if (velAlongNormal < 0) {
           const impulse = -velAlongNormal * 0.45;
@@ -1256,35 +1306,72 @@ export class RaceSessionManager {
               this.collisionSoundCooldown = 0.25;
             }
 
-            // 퀵 레이스 중 플레이어의 무리한 추돌 시 시간 페널티 대신 일정 시간 출력 제한만 부과
+            // 퀵 레이스 중 충돌 직전 속도와 전방 방향을 기준으로 가해 차량(플레이어·AI 공통)에게만 일정 시간 출력 제한 적용
             if (
-              (this.racers[i].isPlayer || this.racers[j].isPlayer) &&
               this.mode === 'QUICK_RACE' &&
               this.phase === 'RACING' &&
-              this.collisionSlowdownCooldown <= 0 &&
               impactSpeed > 7.0
             ) {
-              const pRacer = this.racers[i].isPlayer ? this.racers[i] : this.racers[j];
-              const oRacer = this.racers[i].isPlayer ? this.racers[j] : this.racers[i];
-              const ps = pRacer.physics.state;
-              const os = oRacer.physics.state;
-              const pFwdX = Math.sin(ps.yaw);
-              const pFwdZ = Math.cos(ps.yaw);
-              const sepDist = Math.hypot(os.x - ps.x, os.z - ps.z) || 1;
-              const toOtherDot = ((os.x - ps.x) * pFwdX + (os.z - ps.z) * pFwdZ) / sepDist;
-              const playerCaused =
-                (toOtherDot > 0.3 && ps.speedMps > os.speedMps + 2.0) || impactSpeed > 11.5;
+              const ra = this.racers[i];
+              const rb = this.racers[j];
+              const sepDist = Math.hypot(dx, dz) || 1;
+              const dirABx = dx / sepDist;
+              const dirABz = dz / sepDist;
 
-              if (playerCaused) {
-                if (impactSpeed > 11.5) {
-                  this.applyPlayerSlowdown(3.0, 33.3);
-                  this.pushAlert('HEAVY COLLISION · 3.0초 출력 제한 적용', 'penalty', 3.4);
-                } else {
-                  this.applyPlayerSlowdown(2.0, 38.9);
-                  this.pushAlert('COLLISION PENALTY · 2.0초 출력 제한 적용', 'penalty', 3.0);
+              const noseDotA = fax * dirABx + faz * dirABz;
+              const noseDotB = -(fbx * dirABx + fbz * dirABz);
+              const approachA = preVax * dirABx + preVaz * dirABz;
+              const approachB = -(preVbx * dirABx + preVbz * dirABz);
+
+              const clearRearEndByA = noseDotA > 0.45 && noseDotB < -0.2;
+              const clearRearEndByB = noseDotB > 0.45 && noseDotA < -0.2;
+
+              let faultA = false;
+              let faultB = false;
+              if (clearRearEndByA) {
+                faultA = true;
+              } else if (clearRearEndByB) {
+                faultB = true;
+              } else {
+                const aggA = noseDotA > 0.3 && approachA > approachB + 2.5;
+                const aggB = noseDotB > 0.3 && approachB > approachA + 2.5;
+                if (aggA && !aggB) {
+                  faultA = true;
+                } else if (aggB && !aggA) {
+                  faultB = true;
+                } else if (noseDotA > 0.3 && noseDotB > 0.3 && impactSpeed > 10.5) {
+                  faultA = true;
+                  faultB = true;
                 }
-                this.collisionSlowdownCooldown = 3.5;
               }
+
+              const heavy = impactSpeed > 11.5;
+              const dur = heavy ? 3.0 : 2.0;
+              const cap = heavy ? 33.3 : 38.9;
+
+              const applyFault = (culprit: RaceRacer, victim: RaceRacer): void => {
+                if ((this.racerCollisionCooldowns.get(culprit.id) ?? 0) > 0) return;
+                this.applyRacerSlowdown(culprit.id, dur, cap);
+                this.racerCollisionCooldowns.set(culprit.id, 3.5);
+                if (culprit.isPlayer) {
+                  this.pushAlert(
+                    heavy
+                      ? 'HEAVY COLLISION · 3.0초 출력 제한 적용'
+                      : 'COLLISION PENALTY · 2.0초 출력 제한 적용',
+                    'penalty',
+                    heavy ? 3.4 : 3.0
+                  );
+                } else if (victim.isPlayer) {
+                  this.pushAlert(
+                    `FIA · ${culprit.driver.code} 추돌 유발 · ${dur.toFixed(1)}초 출력 제한`,
+                    'info',
+                    2.6
+                  );
+                }
+              };
+
+              if (faultA) applyFault(ra, rb);
+              if (faultB) applyFault(rb, ra);
             }
           }
         }
@@ -1409,7 +1496,7 @@ export class RaceSessionManager {
       lightsCount: this.lightsCount,
       jumpStartTriggered: this.jumpStartTriggered,
       jumpStartPenaltySec: this.jumpStartPenaltySec,
-      penaltySlowdownRemainingSec: this.penaltySlowdownTimer,
+      penaltySlowdownRemainingSec: this.racerSlowdownTimers.get(this.player.id) ?? 0,
       raceElapsedSec: this.raceElapsedSec,
       sectorYellowFlags: [...this.sectorYellowFlags] as [boolean, boolean, boolean],
       alert: this.alert ? { ...this.alert } : null,

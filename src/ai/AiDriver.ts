@@ -122,9 +122,10 @@ export class AiDriver {
     const emergRight = baseSample.widthRight + 0.35;
     const baseLane = Math.max(safeLeft, Math.min(safeRight, this.preferredLane * 0.35));
 
-    // 1. 전방/측면 주변 차량 스캔 (장애물 회피 vs 경쟁 추월 구분)
+    // 1. 전방/측면 주변 차량 스캔 (장애물 회피 vs 경쟁 추월 구분 + 정지 장애물 여부 판별)
     let hasBlockerAhead = false;
     let hasSideBySide = false;
+    let hasStoppedHazardBlocking = false;
     let minBlockerDist = Infinity;
     let minFrontalGap = Infinity;
     let minRearGap = Infinity;
@@ -171,6 +172,9 @@ export class AiDriver {
 
       if (dsAhead > 1.2 && dsAhead < 65) {
         const samePathNow = Math.abs(other.lateralOffset - self.lateralOffset) < 2.75;
+        if (samePathNow && dsAhead < 45 && (isHazard || other.speedMps < 10)) {
+          hasStoppedHazardBlocking = true;
+        }
         // 옐로우 플래그 중에도 정지·저속 장애물 회피는 항상 허용하고, 정상 경쟁 추월만 자제
         const allowLaneAvoid =
           isObstacle ||
@@ -196,14 +200,19 @@ export class AiDriver {
       });
     }
 
-    // 2. 후보 레인 점수화(Gap-Scoring)를 통해 가장 넓은 열린 통로 탐색
-    const candidates: Array<{ lat: number; penalty: number }> = [{ lat: emergLeft, penalty: 14.0 }];
+    // 2. 후보 레인 점수화(Gap-Scoring) - 일반 추월·경쟁은 화이트라인 내부만 사용하고, 비상 갓길은 정지 장애물 회피 시에만 허용
+    const candidates: Array<{ lat: number; penalty: number }> = [];
+    if (hasStoppedHazardBlocking) {
+      candidates.push({ lat: emergLeft, penalty: 90.0 });
+    }
     const steps = 14;
     for (let sIdx = 0; sIdx <= steps; sIdx++) {
       const lat = safeLeft + ((safeRight - safeLeft) * sIdx) / steps;
       candidates.push({ lat, penalty: 0 });
     }
-    candidates.push({ lat: emergRight, penalty: 14.0 });
+    if (hasStoppedHazardBlocking) {
+      candidates.push({ lat: emergRight, penalty: 90.0 });
+    }
 
     let bestLane = baseLane;
     let bestCost = Infinity;
@@ -279,7 +288,19 @@ export class AiDriver {
       }
     }
 
-    desiredLane = Math.max(emergLeft, Math.min(emergRight, desiredLane));
+    // 트랙 경계 근접/이탈 상태에서는 즉시 화이트라인 안쪽으로 복귀하도록 우선 유도
+    const nearOrOutsideLimit =
+      !self.inTrackLimits ||
+      self.lateralOffset < -(baseSample.widthLeft - 1.05) ||
+      self.lateralOffset > baseSample.widthRight - 1.05;
+    if (nearOrOutsideLimit && !hasStoppedHazardBlocking) {
+      desiredLane = Math.max(safeLeft * 0.72, Math.min(safeRight * 0.72, desiredLane));
+      laneRate = Math.max(laneRate, 7.5);
+    }
+
+    const minAllowedLane = hasStoppedHazardBlocking ? emergLeft : safeLeft;
+    const maxAllowedLane = hasStoppedHazardBlocking ? emergRight : safeRight;
+    desiredLane = Math.max(minAllowedLane, Math.min(maxAllowedLane, desiredLane));
     this.currentLane += (desiredLane - this.currentLane) * Math.min(1, dt * laneRate);
 
     // 3. 초근접 정지 교착 감지 및 짧은 후진 우회 탈출
@@ -335,16 +356,36 @@ export class AiDriver {
       this.stuckTimer = Math.max(0, this.stuckTimer - dt * 2.5);
     }
 
-    // 4. 열린 레인으로 빠져나가는 중에는 연쇄 감속을 해제하고, 여전히 막힌 경우에만 감속
+    // 4. 전방 48m 범위 물리 제동거리 기반 추돌 방지 및 옐로우 구간 추월 자제
     let emergencyCloseSlow = false;
     for (let j = 0; j < relevantNeighbors.length; j++) {
       const nb = relevantNeighbors[j];
-      if (nb.dsAhead <= 1.2 || nb.dsAhead >= 22) continue;
+      if (nb.dsAhead <= 1.2 || nb.dsAhead >= 48) continue;
+
+      // 옐로우 플래그 섹터에서는 정상 주행 중인 전방 차량 추월을 막기 위해 속도 동조
+      if (
+        yellowFlagInSector &&
+        !nb.isHazard &&
+        nb.speed > 12 &&
+        nb.dsAhead < 16 &&
+        Math.abs(nb.lat - self.lateralOffset) < 3.6
+      ) {
+        trafficSpeedCap = Math.min(trafficSpeedCap, nb.speed * 0.98);
+      }
 
       const stillBlockingPath =
-        Math.abs(nb.lat - self.lateralOffset) < 2.55 &&
-        (nb.dsAhead < 10.5 || Math.abs(nb.lat - desiredLane) < 2.45);
+        Math.abs(nb.lat - self.lateralOffset) < 2.65 &&
+        (nb.dsAhead < 14.0 || Math.abs(nb.lat - desiredLane) < 2.55);
       if (!stillBlockingPath) continue;
+
+      const safeGap = Math.max(0.5, nb.dsAhead - 6.8);
+      const vMatchMax = Math.sqrt(Math.max(0, nb.speed * nb.speed + 2 * 24.0 * safeGap));
+      if (self.speedMps > vMatchMax - 1.0) {
+        trafficSpeedCap = Math.min(trafficSpeedCap, vMatchMax);
+        if (self.speedMps > vMatchMax + 1.8 || nb.dsAhead < 8.5) {
+          emergencyCloseSlow = true;
+        }
+      }
 
       if (nb.dsAhead < 7.5) {
         trafficSpeedCap = Math.min(trafficSpeedCap, Math.max(4, nb.speed * 0.85));
@@ -375,8 +416,13 @@ export class AiDriver {
     const rx = s0.right.x + (s1.right.x - s0.right.x) * frac;
     const rz = s0.right.z + (s1.right.z - s0.right.z) * frac;
 
-    const tgtX = px + rx * this.currentLane;
-    const tgtZ = pz + rz * this.currentLane;
+    const lookSafeLeft = -(s0.widthLeft - 1.35);
+    const lookSafeRight = s0.widthRight - 1.35;
+    const clampedLookLane = hasStoppedHazardBlocking
+      ? this.currentLane
+      : Math.max(lookSafeLeft, Math.min(lookSafeRight, this.currentLane));
+    const tgtX = px + rx * clampedLookLane;
+    const tgtZ = pz + rz * clampedLookLane;
 
     const desiredYaw = Math.atan2(tgtX - self.x, tgtZ - self.z);
     let yawErr = desiredYaw - self.yaw;
@@ -392,7 +438,7 @@ export class AiDriver {
     const yawDamp = 0.08 * aiSpeedScale;
     const steer = Math.max(-1, Math.min(1, -yawErr * steerGain + self.yawRate * yawDamp));
 
-    // 6. 난이도별 목표 속도 및 부드러운 가감속 제어 (울컥거림 방지)
+    // 6. 난이도별 목표 속도 및 부드러운 가감속 제어 (트랙 리밋 복귀 감속 포함)
     const diffPace = AI_DIFFICULTY_PACE[difficulty] * this.driverPaceMod;
     const yellowMult = hazardAheadSlowdown ? 0.88 : 1.0;
     // 현재 위치와 전방 브레이킹 구간 중 가장 낮은 목표 속도를 사용해 코너 에이펙스 전 조기 가속(언더스티어 이탈)을 방지한다
@@ -400,6 +446,9 @@ export class AiDriver {
     const vMid = this.speedProfile[(self.splineIndex + 3) % n];
     const vFar = this.speedProfile[(self.splineIndex + 6) % n];
     let vTarget = Math.min(vCur, vMid, vFar) * diffPace * yellowMult;
+    if (!self.inTrackLimits && !hasStoppedHazardBlocking) {
+      vTarget *= 0.93;
+    }
 
     if (trafficSpeedCap < vTarget) {
       vTarget = trafficSpeedCap;
@@ -412,8 +461,8 @@ export class AiDriver {
       throttle = 1.0;
     } else if (speedDiff > -0.6) {
       throttle = Math.max(0.18, Math.min(1.0, 0.42 + speedDiff * 0.29));
-    } else if (emergencyCloseSlow && speedDiff < -1.0) {
-      brake = Math.min(1.0, (-speedDiff - 0.8) / 7.0);
+    } else if (emergencyCloseSlow && speedDiff < -0.6) {
+      brake = Math.min(1.0, (-speedDiff - 0.4) / 5.5);
     } else if (speedDiff < -2.2) {
       brake = Math.min(1.0, (-speedDiff - 2.0) / 8.5);
     }
