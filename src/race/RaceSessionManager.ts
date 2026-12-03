@@ -96,11 +96,15 @@ export interface SessionSnapshot {
   practiceLaps: PracticeLapRecord[];
   playerSectorTimes: [number | null, number | null, number | null];
   playerSectorStatuses: [SectorStatus, SectorStatus, SectorStatus];
+  playerLiveDeltaSec: number | null;
+  playerPredictedLapSec: number | null;
   sfxEvents: RaceSfxEvent[];
 }
 
+const DELTA_BINS = 200;
+
 export class RaceSessionManager {
-  private readonly track: TrackSpline;
+  private track: TrackSpline;
   private readonly teams: TeamDef[];
 
   public mode: GameMode = 'TIME_TRIAL';
@@ -139,11 +143,36 @@ export class RaceSessionManager {
   ];
   private prevPlayerDrsOpen = false;
   private collisionSoundCooldown = 0;
+  private racerArmedDrsZone = new Map<string, number>();
+
+  // 200구간 거리 인덱스 기반 실시간 델타·예상 랩타임 추적 테이블
+  private currentLapTrace = new Float32Array(DELTA_BINS).fill(-1);
+  private currentLapLastBin = -1;
+  private currentLapLastTime = 0;
+  private referenceLapTrace: Float32Array | null = null;
+  private referenceLapTime: number | null = null;
+  private smoothedLiveDeltaSec: number | null = null;
+  private livePredictedLapSec: number | null = null;
 
   constructor(track: TrackSpline, teams: TeamDef[]) {
     this.track = track;
     this.teams = teams;
+    this.raceLaps = track.definition.quickLaps;
     this.setupTimeTrial(teams[0], teams[0].drivers[0]);
+  }
+
+  /** 활성 서킷 스플라인을 교체하고 현재 팀/드라이버로 타임 트라이얼 세션을 재초기화한다. */
+  public setTrack(track: TrackSpline): void {
+    this.track = track;
+    this.raceLaps = track.definition.quickLaps;
+    const team = this.player?.team ?? this.teams[0];
+    const driver = this.player?.driver ?? team.drivers[0];
+    this.setupTimeTrial(team, driver);
+  }
+
+  /** 서킷 길이 및 트랙 정의 기반 기준 퀄리파잉 랩타임(초)을 반환한다. */
+  private getReferenceLapSec(): number {
+    return this.track.definition.referenceLapSec ?? (this.track.totalLength / 4904) * 81.1;
   }
 
   /** 현재 세션에 적용되는 옐로우 플래그 정책을 설정한다(향후 풀 레이스 전환 대비). */
@@ -166,6 +195,112 @@ export class RaceSessionManager {
     this.sessionBestSectors = [null, null, null];
     this.playerCurrentSectorStatuses = ['none', 'none', 'none'];
     this.playerLastLapSectorStatuses = ['none', 'none', 'none'];
+  }
+
+  /** 실시간 델타·예상 랩타임 추적 테이블을 초기화한다(clearReference=true 시 개인 베스트 기준표까지 초기화). */
+  private resetDeltaTracking(clearReference: boolean): void {
+    this.currentLapTrace.fill(-1);
+    this.currentLapLastBin = -1;
+    this.currentLapLastTime = 0;
+    this.smoothedLiveDeltaSec = null;
+    this.livePredictedLapSec = null;
+    if (clearReference) {
+      this.referenceLapTrace = null;
+      this.referenceLapTime = null;
+    }
+  }
+
+  /** 현재 랩 진행률(trackProgressT)에 따른 구간별 경과 시간을 순방향 선형 보간으로 기록한다. */
+  private recordCurrentLapTrace(
+    trackProgressT: number,
+    lapTime: number,
+    cumulativeDistance: number
+  ): void {
+    if (cumulativeDistance < 0 || lapTime < 0) return;
+    const binIdx = Math.max(0, Math.min(DELTA_BINS - 1, Math.floor(trackProgressT * DELTA_BINS)));
+
+    if (this.currentLapLastBin === -1) {
+      if (binIdx <= 12) {
+        const span = Math.max(1, binIdx);
+        for (let k = 0; k <= binIdx; k++) {
+          this.currentLapTrace[k] = binIdx === 0 ? lapTime : (lapTime * k) / span;
+        }
+        this.currentLapLastBin = binIdx;
+        this.currentLapLastTime = lapTime;
+      }
+      return;
+    }
+
+    if (binIdx > this.currentLapLastBin && binIdx - this.currentLapLastBin <= 20) {
+      const gap = binIdx - this.currentLapLastBin;
+      for (let k = this.currentLapLastBin + 1; k <= binIdx; k++) {
+        const ratio = (k - this.currentLapLastBin) / gap;
+        this.currentLapTrace[k] =
+          this.currentLapLastTime + (lapTime - this.currentLapLastTime) * ratio;
+      }
+      this.currentLapLastBin = binIdx;
+      this.currentLapLastTime = lapTime;
+    }
+  }
+
+  /** 랩 완주 시 유효한 신기록이면 현재 랩 거리 기록표를 개인 베스트 기준표로 승격하고 새 랩 기록을 시작한다. */
+  private commitLapToReference(completedLapTime: number, isValid: boolean): void {
+    if (
+      isValid &&
+      completedLapTime > 5 &&
+      this.currentLapLastBin >= Math.floor(DELTA_BINS * 0.75) &&
+      (this.referenceLapTime === null || completedLapTime < this.referenceLapTime)
+    ) {
+      const rem = DELTA_BINS - this.currentLapLastBin;
+      for (let k = this.currentLapLastBin + 1; k < DELTA_BINS; k++) {
+        const ratio = (k - this.currentLapLastBin) / Math.max(1, rem);
+        this.currentLapTrace[k] =
+          this.currentLapLastTime + (completedLapTime - this.currentLapLastTime) * ratio;
+      }
+      this.referenceLapTrace = new Float32Array(this.currentLapTrace);
+      this.referenceLapTime = completedLapTime;
+    }
+
+    this.resetDeltaTracking(false);
+    this.currentLapTrace[0] = 0;
+    this.currentLapLastBin = 0;
+    this.currentLapLastTime = 0;
+  }
+
+  /** 개인 베스트 기준표와의 선형 보간 비교로 실시간 델타 타임과 예상 랩타임을 계산한다. */
+  private updateLiveDelta(
+    dt: number,
+    trackProgressT: number,
+    lapTime: number,
+    cumulativeDistance: number
+  ): void {
+    if (
+      this.referenceLapTrace === null ||
+      this.referenceLapTime === null ||
+      cumulativeDistance < 0 ||
+      this.phase === 'GRID_LIGHTS'
+    ) {
+      this.smoothedLiveDeltaSec = null;
+      this.livePredictedLapSec = null;
+      return;
+    }
+
+    const f = Math.max(0, Math.min(DELTA_BINS - 1e-4, trackProgressT * DELTA_BINS));
+    const b0 = Math.floor(f);
+    const frac = f - b0;
+    const t0 = this.referenceLapTrace[b0];
+    const t1 = b0 + 1 < DELTA_BINS ? this.referenceLapTrace[b0 + 1] : this.referenceLapTime;
+    if (t0 < 0 || t1 < 0) return;
+
+    const refTimeAtT = t0 + (t1 - t0) * frac;
+    const rawDelta = lapTime - refTimeAtT;
+    if (this.smoothedLiveDeltaSec === null || trackProgressT < 0.012) {
+      this.smoothedLiveDeltaSec = rawDelta;
+    } else {
+      const alpha = Math.min(1, dt * 12);
+      this.smoothedLiveDeltaSec += (rawDelta - this.smoothedLiveDeltaSec) * alpha;
+    }
+    this.livePredictedLapSec = Math.max(1, this.referenceLapTime + this.smoothedLiveDeltaSec);
   }
 
   /** 섹터 완료 시 전체(퍼플)·개인(그린)·일반(옐로우) 색상을 판정해 기록한다. */
@@ -229,7 +364,9 @@ export class RaceSessionManager {
     this.sfxEvents = [];
     this.practiceLaps = [];
     this.resetSectorTracking();
+    this.resetDeltaTracking(true);
     this.prevPlayerDrsOpen = false;
+    this.racerArmedDrsZone.clear();
 
     const physics = new CarPhysics(this.track);
     physics.setCarStats(playerTeam.carStats);
@@ -270,7 +407,9 @@ export class RaceSessionManager {
     this.sfxEvents = [];
     this.practiceLaps = [];
     this.resetSectorTracking();
+    this.resetDeltaTracking(true);
     this.prevPlayerDrsOpen = false;
+    this.racerArmedDrsZone.clear();
 
     // Build 22-car grid: Player + 21 remaining drivers across all 11 teams
     const playerPhysics = new CarPhysics(this.track);
@@ -341,30 +480,33 @@ export class RaceSessionManager {
 
   public skipQualifying(): void {
     if (this.phase !== 'QUALIFYING') return;
-    const basePace = 81.2 / AI_DIFFICULTY_PACE[this.difficulty];
-    // Assign a fair midfield/back-midfield simulated qualifying lap when skipped
-    this.player.qualiTimeSec = basePace + 1.15;
+    const refLap = this.getReferenceLapSec();
+    const basePace = (refLap + 0.1) / AI_DIFFICULTY_PACE[this.difficulty];
+    // 스킵 시 트랙 기준 랩타임 대비 중위권 퀄리파잉 기록을 부여한다
+    this.player.qualiTimeSec = basePace + 1.15 * (refLap / 81.1);
     this.finalizeQualifyingGrid();
   }
 
   private finalizeQualifyingGrid(): void {
     const basePace = AI_DIFFICULTY_PACE[this.difficulty];
+    const refLap = this.getReferenceLapSec();
+    const timeScale = refLap / 81.1;
 
     for (const r of this.racers) {
       if (r.isPlayer) {
         if (r.qualiTimeSec === null) {
-          r.qualiTimeSec = 82.0 / basePace;
+          r.qualiTimeSec = (refLap + 0.9) / basePace;
         }
         continue;
       }
-      // Calibrated Imola qualifying time from team stats + driver skill + variance
+      // 서킷 기준 랩타임에 맞춰 팀 성능·드라이버 기량·난수 편차를 비례 적용
       const st = r.team.carStats;
       const weightedScore =
         st.cornering * 0.34 + st.acceleration * 0.3 + st.topSpeed * 0.22 + st.braking * 0.14;
       const teamDelta = (90 - weightedScore) * 0.18;
       const driverDelta = -r.driver.skillDelta * 0.28;
       const variance = (Math.random() - 0.5) * 0.45;
-      r.qualiTimeSec = (81.1 + teamDelta + driverDelta + variance) / basePace;
+      r.qualiTimeSec = (refLap + (teamDelta + driverDelta + variance) * timeScale) / basePace;
     }
 
     const sorted = [...this.racers].sort(
@@ -406,7 +548,9 @@ export class RaceSessionManager {
     this.raceElapsedSec = 0;
     this.resetYellowFlagState();
     this.resetSectorTracking();
+    this.resetDeltaTracking(true);
     this.prevPlayerDrsOpen = false;
+    this.racerArmedDrsZone.clear();
     this.pushAlert('그리드 정렬 완료 · 신호등을 주시하세요!', 'info', 3.0);
   }
 
@@ -460,6 +604,7 @@ export class RaceSessionManager {
             : [null, null, null],
           valid: isValid,
         });
+        this.commitLapToReference(ev.lapTime, isValid);
         this.pushAlert(
           isValid
             ? `LAP COMPLETE: ${ev.lapTime.toFixed(3)}s`
@@ -468,6 +613,9 @@ export class RaceSessionManager {
           2.8
         );
       }
+      const pSt = this.player.physics.state;
+      this.recordCurrentLapTrace(pSt.trackProgressT, pSt.currentLapTime, pSt.cumulativeDistance);
+      this.updateLiveDelta(dt, pSt.trackProgressT, pSt.currentLapTime, pSt.cumulativeDistance);
       return;
     }
 
@@ -633,9 +781,15 @@ export class RaceSessionManager {
         if (s3 !== null && s3 !== undefined) {
           this.recordSector(r, 2, s3);
         }
+        if (r.isPlayer && ev.lapTime !== undefined) {
+          this.commitLapToReference(ev.lapTime, true);
+        }
       }
 
       if (r.isPlayer) {
+        const pSt = r.physics.state;
+        this.recordCurrentLapTrace(pSt.trackProgressT, pSt.currentLapTime, pSt.cumulativeDistance);
+        this.updateLiveDelta(dt, pSt.trackProgressT, pSt.currentLapTime, pSt.cumulativeDistance);
         if (drsNow !== this.prevPlayerDrsOpen) {
           this.sfxEvents.push({ type: 'drs_chime', open: drsNow });
           this.prevPlayerDrsOpen = drsNow;
@@ -745,9 +899,25 @@ export class RaceSessionManager {
     }
   }
 
+  /** 이전 프레임과 현재 프레임 사이에 목표 진행도(targetT)를 정방향 통과했는지 판정한다(래핑 포함). */
+  private crossedTargetT(prevT: number, newT: number, targetT: number): boolean {
+    if (prevT <= newT) {
+      return prevT < targetT && newT >= targetT;
+    }
+    return targetT > prevT || targetT <= newT;
+  }
+
+  /** 현재 진행도(t)가 DRS 활성화 구간(startAt ~ endAt) 내부인지 판정한다(S/F 래핑 포함). */
+  private isInDrsRange(t: number, startAt: number, endAt: number): boolean {
+    if (startAt <= endAt) {
+      return t >= startAt && t <= endAt;
+    }
+    return t >= startAt || t <= endAt;
+  }
+
   private updateSlipstreamAndDrs(): void {
     const total = this.track.totalLength;
-    const drsZone = this.track.definition.drsZones[0];
+    const drsZones = this.track.definition.drsZones;
 
     for (let i = 0; i < this.racers.length; i++) {
       const r = this.racers[i];
@@ -774,28 +944,48 @@ export class RaceSessionManager {
 
       st.slipstream = bestTow;
 
-      // Auto DRS enabled from Lap 2 onward
-      if (st.lap >= 2 && drsZone) {
+      // 2랩부터 서킷의 모든 DRS 존(1개 이상)에 대해 독립적으로 감지·개방·해제 처리
+      if (st.lap >= 2 && drsZones.length > 0) {
         const prevT = r.prevTrackT;
         const newT = st.trackProgressT;
-        // Detection check at detectAt (0.90)
-        if (prevT < drsZone.detectAt && newT >= drsZone.detectAt) {
-          // Approx 1.0s gap at ~280 km/h (~78m)
-          st.drsArmed = nearestCarAheadDist < 78;
-        }
+        let armedZoneIdx = this.racerArmedDrsZone.get(r.id) ?? -1;
 
-        const yellowInDrsSector = this.sectorYellowFlags[this.getSectorIndex(newT)];
-        const inDrsZone = newT >= drsZone.startAt || newT <= drsZone.endAt;
-        // 옐로우 플래그가 켜진 섹터에서는 안전상 DRS 개방을 일시 차단
-        if (inDrsZone && st.drsArmed && !yellowInDrsSector) {
-          st.drsActive = true;
-        } else {
-          st.drsActive = false;
-          if (!inDrsZone && newT > drsZone.endAt && newT < drsZone.detectAt) {
-            st.drsArmed = false;
+        for (let zIdx = 0; zIdx < drsZones.length; zIdx++) {
+          const zone = drsZones[zIdx];
+          if (this.crossedTargetT(prevT, newT, zone.detectAt)) {
+            // 시속 ~280km/h 기준 1.0초 격차(약 78m) 이내일 때 해당 DRS 존 무장
+            armedZoneIdx = nearestCarAheadDist < 78 ? zIdx : -1;
           }
         }
+
+        if (armedZoneIdx >= 0 && armedZoneIdx < drsZones.length) {
+          const zone = drsZones[armedZoneIdx];
+          const yellowInDrsSector = this.sectorYellowFlags[this.getSectorIndex(newT)];
+          const inDrsZone = this.isInDrsRange(newT, zone.startAt, zone.endAt);
+
+          if (inDrsZone) {
+            st.drsArmed = true;
+            // 옐로우 플래그가 켜진 섹터에서는 안전상 DRS 개방을 일시 차단
+            st.drsActive = !yellowInDrsSector;
+          } else {
+            st.drsActive = false;
+            if (this.crossedTargetT(prevT, newT, zone.endAt)) {
+              armedZoneIdx = -1;
+              st.drsArmed = false;
+            } else {
+              // 감지선 통과 후 DRS 개방선 도달 전까지 무장 상태 유지
+              st.drsArmed = true;
+            }
+          }
+        } else {
+          armedZoneIdx = -1;
+          st.drsArmed = false;
+          st.drsActive = false;
+        }
+
+        this.racerArmedDrsZone.set(r.id, armedZoneIdx);
       } else {
+        this.racerArmedDrsZone.set(r.id, -1);
         st.drsArmed = false;
         st.drsActive = false;
       }
@@ -1028,6 +1218,8 @@ export class RaceSessionManager {
       playerSectorStatuses: holdLastLap
         ? ([...this.playerLastLapSectorStatuses] as [SectorStatus, SectorStatus, SectorStatus])
         : ([...this.playerCurrentSectorStatuses] as [SectorStatus, SectorStatus, SectorStatus]),
+      playerLiveDeltaSec: this.smoothedLiveDeltaSec,
+      playerPredictedLapSec: this.livePredictedLapSec,
       sfxEvents: events,
     };
   }

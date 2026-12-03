@@ -2,18 +2,36 @@ import type { ControlInput } from '../input/InputManager';
 import { TrackSpline } from '../track/TrackSpline';
 import type { SurfaceType, TeamDef, TrackProjection } from '../track/types';
 
-const WHEEL_HALF_TRACK = 1.05;
-const WHEEL_HALF_BASE = 1.60;
+// 3D 차량 메시(CarMeshBuilder.ts)의 실제 휠베이스 및 윤거/타이어 반폭과 일치시킨 물리 제원
+const FRONT_AXLE_Z = 1.65;
+const REAR_AXLE_Z = -1.55;
+const WHEELBASE = FRONT_AXLE_Z - REAR_AXLE_Z; // 3.20m
+const MAX_STEER_RAD = 0.24; // 일반 F1 서킷 기준 전 구간 공통 최대 조향각 (~13.8도)
+const CAR_MASS = 798; // kg (최소 규정 중량 기준)
+const CAR_IZ = 1050; // kg·m^2 (고속 요 스파이크 억제와 경쾌한 턴인의 균형 관성)
+
+/** 파체카(Pacejka) 방식 매직 포뮬러 정규화 타이어 횡력 곡선: 피크 이후 과슬립 시 그립이 감쇄해 자연 언더스티어를 유발한다. */
+function pacejkaForceNorm(alpha: number, B: number, C: number, E: number): number {
+  const bx = B * alpha;
+  return Math.sin(C * Math.atan(bx - E * (bx - Math.atan(bx))));
+}
 const CAR_HALF_WIDTH = 1.16;
 const CAR_HALF_LENGTH = 2.68;
 const CAR_CENTER_FWD_OFFSET = 0.25;
 const BARRIER_WALL_OFFSET = 30.3;
 
-const WHEEL_LOCAL_OFFSETS: ReadonlyArray<readonly [number, number]> = [
-  [-WHEEL_HALF_TRACK, WHEEL_HALF_BASE],
-  [WHEEL_HALF_TRACK, WHEEL_HALF_BASE],
-  [-WHEEL_HALF_TRACK, -WHEEL_HALF_BASE],
-  [WHEEL_HALF_TRACK, -WHEEL_HALF_BASE],
+interface WheelSpec {
+  readonly lx: number;
+  readonly lz: number;
+  readonly halfWidth: number;
+  readonly isFront: boolean;
+}
+
+const WHEEL_SPECS: readonly WheelSpec[] = [
+  { lx: -0.95, lz: FRONT_AXLE_Z, halfWidth: 0.17, isFront: true },
+  { lx: 0.95, lz: FRONT_AXLE_Z, halfWidth: 0.17, isFront: true },
+  { lx: -0.98, lz: REAR_AXLE_Z, halfWidth: 0.21, isFront: false },
+  { lx: 0.98, lz: REAR_AXLE_Z, halfWidth: 0.21, isFront: false },
 ];
 
 const SURFACE_PRIORITY: Record<SurfaceType, number> = {
@@ -41,6 +59,7 @@ export interface CarState {
   speedMps: number;
   forwardSpeed: number;
   lateralSpeed: number;
+  yawRate: number; // rad/s (+ = 좌회전, - = 우회전)
   steerAngle: number;
   rpm: number;
   gear: number; // -1 = R, 0 = N, 1..8
@@ -137,12 +156,16 @@ export class CarPhysics {
   private aeroDragMult = 1;
   private accelMult = 1;
   private corneringMult = 1;
+  private corneringAgility = 1;
   private brakingMult = 1;
   private tireMgmtMult = 1;
 
   private prevTrackS = 0;
   private trackLimitCooldown = 0;
   private barrierDamageCooldown = 0;
+  private currentSteerRad = 0;
+  private autoShiftCooldown = 0;
+  private downshiftBlipTimer = 0;
 
   constructor(track: TrackSpline) {
     this.track = track;
@@ -150,20 +173,22 @@ export class CarPhysics {
     this.resetToGrid();
   }
 
+  /** 팀별 차량 스탯(최고속·가속·코너링·제동·타이어 관리)의 주행 체감 차이를 물리 계수에 반영한다. */
   public setCarStats(stats: TeamDef['carStats']): void {
-    this.topSpeedMult = 1 + (stats.topSpeed - 90) * 0.011;
-    this.aeroDragMult = 1 - (stats.topSpeed - 90) * 0.022;
-    this.accelMult = 1 + (stats.acceleration - 90) * 0.018;
-    this.corneringMult = 1 + (stats.cornering - 90) * 0.016;
-    this.brakingMult = 1 + (stats.braking - 90) * 0.017;
-    this.tireMgmtMult = 1 - (stats.tireManagement - 90) * 0.016;
+    this.topSpeedMult = 1 + (stats.topSpeed - 90) * 0.015;
+    this.aeroDragMult = 1 - (stats.topSpeed - 90) * 0.032;
+    this.accelMult = 1 + (stats.acceleration - 90) * 0.026;
+    this.corneringMult = 1 + (stats.cornering - 90) * 0.025;
+    this.corneringAgility = 1 + (stats.cornering - 90) * 0.018;
+    this.brakingMult = 1 + (stats.braking - 90) * 0.028;
+    this.tireMgmtMult = 1 - (stats.tireManagement - 90) * 0.032;
   }
 
   private getGearTopSpeed(gear: number): number {
     if (gear <= 0) return 0;
     const base = GEAR_TOP_SPEEDS[gear];
     if (gear >= 6) return base * this.topSpeedMult;
-    if (gear >= 4) return base * (1 + (this.topSpeedMult - 1) * 0.5);
+    if (gear >= 4) return base * (1 + (this.topSpeedMult - 1) * 0.6);
     return base;
   }
 
@@ -186,6 +211,7 @@ export class CarPhysics {
       speedMps: 0,
       forwardSpeed: 0,
       lateralSpeed: 0,
+      yawRate: 0,
       steerAngle: 0,
       rpm: 4200,
       gear: 1,
@@ -261,7 +287,11 @@ export class CarPhysics {
     this.state.speedMps = initialSpeedMps;
     this.state.forwardSpeed = initialSpeedMps;
     this.state.lateralSpeed = 0;
+    this.state.yawRate = 0;
     this.state.steerAngle = 0;
+    this.currentSteerRad = 0;
+    this.autoShiftCooldown = 0;
+    this.downshiftBlipTimer = 0;
     this.state.gear = initialSpeedMps > 45 ? 5 : 1;
     this.state.rpm = this.computeRpm(this.state.gear, initialSpeedMps, 0);
     this.state.surface = 'asphalt';
@@ -316,6 +346,11 @@ export class CarPhysics {
     this.state.speedMps = 0;
     this.state.forwardSpeed = 0;
     this.state.lateralSpeed = 0;
+    this.state.yawRate = 0;
+    this.state.steerAngle = 0;
+    this.currentSteerRad = 0;
+    this.autoShiftCooldown = 0;
+    this.downshiftBlipTimer = 0;
     this.state.gear = 1;
     this.state.rpm = 4200;
     this.prevTrackS = sample.s;
@@ -326,14 +361,15 @@ export class CarPhysics {
     this.state.frontWingDamage = Math.min(0.4, this.state.frontWingDamage + added);
   }
 
+  /** 현재 단수 최고속에 비례한 엔진 RPM과 다운쉬프트 레브매칭 블립을 계산한다. */
   private computeRpm(gear: number, forwardSpeed: number, throttle: number): number {
     if (gear <= 0) {
       return Math.min(13500, 4200 + throttle * 7500);
     }
-    const low = gear === 1 ? 0 : this.getGearTopSpeed(gear - 1) * 0.68;
-    const high = this.getGearTopSpeed(gear);
-    const frac = Math.max(0, Math.min(1.04, (Math.abs(forwardSpeed) - low) / (high - low)));
-    let rpm = 4800 + frac * 8400 + throttle * 300;
+    const high = Math.max(1, this.getGearTopSpeed(gear));
+    const ratio = Math.max(0, Math.min(1.03, Math.abs(forwardSpeed) / high));
+    const blip = this.downshiftBlipTimer > 0 ? (this.downshiftBlipTimer / 0.11) * 950 : 0;
+    let rpm = Math.max(4300, ratio * 13150 + throttle * 250 + blip);
     if (rpm >= 13350 && throttle > 0.2) {
       rpm = 13300 + Math.sin(this.revLimiterPhase) * 200;
     }
@@ -355,6 +391,8 @@ export class CarPhysics {
     this.revLimiterPhase = (this.revLimiterPhase + dt * 65) % (Math.PI * 2);
     this.trackLimitCooldown = Math.max(0, this.trackLimitCooldown - dt);
     this.barrierDamageCooldown = Math.max(0, this.barrierDamageCooldown - dt);
+    this.autoShiftCooldown = Math.max(0, this.autoShiftCooldown - dt);
+    this.downshiftBlipTimer = Math.max(0, this.downshiftBlipTimer - dt);
 
     if (input.gearModeTogglePressed) {
       s.autoGear = !s.autoGear;
@@ -378,6 +416,7 @@ export class CarPhysics {
       s.speedMps = 0;
       s.forwardSpeed = 0;
       s.lateralSpeed = 0;
+      s.yawRate = 0;
       s.gear = 1;
       s.throttle = input.throttle;
       s.brake = input.brake;
@@ -418,6 +457,7 @@ export class CarPhysics {
       s.speedMps = 0;
       s.forwardSpeed = 0;
       s.lateralSpeed = 0;
+      s.yawRate = 0;
       s.gear = 1;
       s.throttle = 0;
       s.brake = 0;
@@ -438,58 +478,20 @@ export class CarPhysics {
       s.frontWingDamage = Math.max(0, s.frontWingDamage - dt * 0.006);
     }
 
-    // 1. Gearbox handling (Manual with downshift protection / Auto)
-    if (!s.autoGear) {
-      if (input.shiftUpPressed && s.gear < 8) {
-        s.gear = s.gear === 0 ? 1 : s.gear + 1;
-      }
-      if (input.shiftDownPressed && s.gear > -1) {
-        if (s.gear === 1 && prevForwardSpeed < 3) {
-          s.gear = -1;
-        } else if (s.gear >= 2) {
-          const maxSafeDownshiftSpeed = this.getGearTopSpeed(s.gear - 1) * 1.03;
-          if (prevForwardSpeed <= maxSafeDownshiftSpeed) {
-            s.gear -= 1;
-          }
-        }
-      }
-    } else {
-      if (input.brake > 0.25 && prevForwardSpeed <= 1.0 && input.throttle < 0.1) {
-        s.gear = -1;
-      } else if (s.gear === -1 && input.throttle > 0.15) {
-        s.gear = 1;
-      } else if (s.gear >= 1) {
-        const drsGearScale = s.drsActive ? 1.08 : 1.0;
-        while (s.gear < 8 && prevForwardSpeed > this.getGearTopSpeed(s.gear) * drsGearScale * 0.94) {
-          s.gear++;
-        }
-        while (s.gear > 1 && prevForwardSpeed < this.getGearTopSpeed(s.gear - 1) * 0.7) {
-          s.gear--;
-        }
-      }
-    }
-
-    // 2. Steering & Yaw update
-    const speedRatio = Math.min(1, Math.max(0, Math.abs(prevForwardSpeed) / 93));
-    const steerDir = Math.abs(prevForwardSpeed) > 0.2 ? Math.sign(prevForwardSpeed) : 1;
-    s.steerAngle = input.steer * 0.42;
+    // 1. 앞바퀴 조향각(δ): 속도별 하드 제한 없이 전 구간 풀 타각을 허용하고 즉각적이면서도 정직한 응답을 만든다.
+    const absSpeed = Math.abs(prevForwardSpeed);
+    const speedRatio = Math.min(1, Math.max(0, absSpeed / 93));
+    const targetSteerRad = input.steer * MAX_STEER_RAD;
+    const steerRackRate = Math.min(1, dt * 15.0);
+    this.currentSteerRad += (targetSteerRad - this.currentSteerRad) * steerRackRate;
+    const deltaRight = this.currentSteerRad; // +: 우조향, -: 좌조향
+    s.steerAngle = Math.max(-0.42, Math.min(0.42, deltaRight * 1.35));
 
     const effectiveCornerMult = this.corneringMult * tireGripFactor * damageCornerMult;
-    const speedTurnFactor = Math.min(1, Math.abs(prevForwardSpeed) / 9.5);
-    const highSpeedStability = 1.0 - 0.34 * speedRatio;
-    const maxYawRate = 2.05 * surfaceMod.grip * highSpeedStability * effectiveCornerMult;
-    const yawDelta = -input.steer * steerDir * maxYawRate * speedTurnFactor * dt;
-    s.yaw += yawDelta;
+    let vForward = prevForwardSpeed;
+    let vLateral = s.vx * prevRightX + s.vz * prevRightZ;
 
-    const nForwardX = Math.sin(s.yaw);
-    const nForwardZ = Math.cos(s.yaw);
-    const nRightX = -Math.cos(s.yaw);
-    const nRightZ = Math.sin(s.yaw);
-
-    let vForward = s.vx * nForwardX + s.vz * nForwardZ;
-    let vLateral = s.vx * nRightX + s.vz * nRightZ;
-
-    // 3. RPM & Gear-Ratio Longitudinal Physics
+    // 2. RPM & 기어비 종방향 가감속 물리
     const preStepRpm = this.computeRpm(s.gear, vForward, input.throttle);
     const rpmNorm = Math.max(0, Math.min(1, (preStepRpm - 4500) / 8800));
     const powerBand = 0.65 + 0.35 * Math.sin(rpmNorm * Math.PI * 0.85);
@@ -536,7 +538,7 @@ export class CarPhysics {
       }
     }
 
-    // Aerodynamic drag reduced by Slipstream (up to -28%) and DRS (-25%)
+    // 공기저항 (슬립스트림 최대 -28%, DRS -25% 감소)
     const aeroReduction = (1 - s.slipstream * 0.28) * (s.drsActive ? 0.75 : 1.0);
     const aeroDrag =
       0.00062 *
@@ -571,20 +573,124 @@ export class CarPhysics {
       vForward = 0;
     }
 
-    // 4. Lateral tire grip dampening
-    const lateralStiffness =
-      24.0 *
-      surfaceMod.grip *
-      (0.9 + 0.25 * speedRatio) *
-      effectiveCornerMult *
-      effectiveCornerMult;
-    vLateral *= Math.exp(-lateralStiffness * dt);
+    // 3. 에너지 보존 코리올리 항이 복구된 2-DOF 동역학 자전거 모델 (+16.7% 정적 안정 여유로 스핀 방지)
+    const postSpeedRatio = Math.min(1, Math.max(0, Math.abs(vForward) / 93));
+    const downforceLatG = 40.0 + 29.0 * Math.pow(postSpeedRatio, 1.25);
+    const aLatBase = downforceLatG * effectiveCornerMult;
+    const fyMaxF = CAR_MASS * (-REAR_AXLE_Z / WHEELBASE) * aLatBase * surfaceMod.frontGrip * 0.96;
+    const fyMaxR = CAR_MASS * (FRONT_AXLE_Z / WHEELBASE) * aLatBase * surfaceMod.rearGrip * 1.12;
+    const effectiveIz = CAR_IZ / this.corneringAgility;
+    const bFront = 8.0;
+    const bRear = 9.2;
 
-    s.vx = nForwardX * vForward + nRightX * vLateral;
-    s.vz = nForwardZ * vForward + nRightZ * vLateral;
+    const SUB_STEPS = 8;
+    const subDt = dt / SUB_STEPS;
+    let nForwardX = prevForwardX;
+    let nForwardZ = prevForwardZ;
+    let nRightX = prevRightX;
+    let nRightZ = prevRightZ;
+    let maxFrontSlipAbs = 0;
 
-    s.x += s.vx * dt;
-    s.z += s.vz * dt;
+    for (let stepIdx = 0; stepIdx < SUB_STEPS; stepIdx++) {
+      const rKin = -(vForward * Math.tan(deltaRight)) / WHEELBASE;
+
+      if (vForward < 2.0) {
+        // 정지 및 후진/극저속 구간은 기구학 아커만 회전으로 부드럽게 처리
+        s.yawRate += (rKin - s.yawRate) * Math.min(1, subDt * 18.0);
+        vLateral *= Math.exp(-16.0 * subDt);
+      } else {
+        const vSafe = Math.max(10.0, vForward);
+        const alphaF = Math.atan2(vLateral - FRONT_AXLE_Z * s.yawRate, vSafe) - deltaRight;
+        const alphaR = Math.atan2(vLateral + (-REAR_AXLE_Z) * s.yawRate, vSafe);
+        if (Math.abs(alphaF) > maxFrontSlipAbs) maxFrontSlipAbs = Math.abs(alphaF);
+
+        const fyF = -fyMaxF * pacejkaForceNorm(alphaF, bFront, 1.38, -0.15);
+        const fyR = -fyMaxR * pacejkaForceNorm(alphaR, bRear, 1.35, -0.15);
+
+        const cosDelta = Math.cos(deltaRight);
+        const sinDelta = Math.sin(deltaRight);
+        // 회전 좌표계 코리올리 항(-vLateral * yawRate)과 전륜 조향 스크럽 항을 포함해 에너지 폭주를 막는다.
+        const dvFwdCoriolis = -vLateral * s.yawRate - (fyF * sinDelta * 0.45) / CAR_MASS;
+        const dvLat = (fyF * cosDelta + fyR) / CAR_MASS + vForward * s.yawRate;
+        // 공력 요 댐핑(-s.yawRate * 1.4)으로 고속 순간 요 스파이크를 억제하고 정직한 선회감을 만든다.
+        const dYawRate =
+          (-FRONT_AXLE_Z * fyF * cosDelta + (-REAR_AXLE_Z) * fyR) / effectiveIz -
+          s.yawRate * 1.4;
+
+        const dynVFwd = Math.max(0, vForward + dvFwdCoriolis * subDt);
+        const dynVLat = vLateral + dvLat * subDt;
+        const dynYawRate = s.yawRate + dYawRate * subDt;
+
+        // 4~12 m/s 구간에서 기구학(아커만) -> 동역학(슬립각) 모델로 매끄럽게 전환
+        const dynBlend = Math.max(0, Math.min(1, (vForward - 4.0) / 8.0));
+        const kinVLat = vLateral * Math.exp(-18.0 * subDt);
+        const kinYawRate = s.yawRate + (rKin - s.yawRate) * Math.min(1, subDt * 18.0);
+
+        vForward = vForward + (dynVFwd - vForward) * dynBlend;
+        vLateral = kinVLat + (dynVLat - kinVLat) * dynBlend;
+        s.yawRate = kinYawRate + (dynYawRate - kinYawRate) * dynBlend;
+      }
+
+      s.yawRate = Math.max(-3.2, Math.min(3.2, s.yawRate * Math.exp(-0.35 * subDt)));
+      s.yaw += s.yawRate * subDt;
+
+      nForwardX = Math.sin(s.yaw);
+      nForwardZ = Math.cos(s.yaw);
+      nRightX = -Math.cos(s.yaw);
+      nRightZ = Math.sin(s.yaw);
+
+      s.vx = nForwardX * vForward + nRightX * vLateral;
+      s.vz = nForwardZ * vForward + nRightZ * vLateral;
+      s.x += s.vx * subDt;
+      s.z += s.vz * subDt;
+    }
+
+    // 4. F1 시퀀셜 기어박스 변속 (종방향 감속 반영 직후 판정해 브레이킹 시 즉각 다운쉬프트)
+    if (!s.autoGear) {
+      if (input.shiftUpPressed && s.gear < 8) {
+        s.gear = s.gear === 0 ? 1 : s.gear + 1;
+      }
+      if (input.shiftDownPressed && s.gear > -1) {
+        if (s.gear === 1 && vForward < 3) {
+          s.gear = -1;
+        } else if (s.gear >= 2) {
+          const maxSafeDownshiftSpeed = this.getGearTopSpeed(s.gear - 1) * 1.05;
+          if (vForward <= maxSafeDownshiftSpeed) {
+            s.gear -= 1;
+            this.downshiftBlipTimer = 0.11;
+          }
+        }
+      }
+    } else {
+      if (input.brake > 0.25 && vForward <= 1.0 && input.throttle < 0.1) {
+        s.gear = -1;
+      } else if (s.gear === -1 && input.throttle > 0.15) {
+        s.gear = 1;
+      } else if (s.gear >= 1) {
+        const drsGearScale = s.drsActive ? 1.08 : 1.0;
+        if (
+          s.gear < 8 &&
+          vForward > this.getGearTopSpeed(s.gear) * drsGearScale * 0.945 &&
+          this.autoShiftCooldown <= 0
+        ) {
+          s.gear++;
+          this.autoShiftCooldown = 0.08;
+        } else if (s.gear > 1) {
+          // 브레이킹 중에는 0.88 비율에서 적극적으로 순차 다운쉬프트해 RPM과 엔진 브레이크를 유지
+          const downRatio = input.brake > 0.12 ? 0.88 : 0.78;
+          if (vForward < this.getGearTopSpeed(s.gear - 1) * downRatio && this.autoShiftCooldown <= 0) {
+            s.gear--;
+            this.autoShiftCooldown = 0.085;
+            this.downshiftBlipTimer = 0.11;
+          }
+          // 급정거·충돌 시에는 속도에 맞춰 다단 강제 다운쉬프트
+          while (s.gear > 1 && vForward < this.getGearTopSpeed(s.gear - 1) * 0.62) {
+            s.gear--;
+            this.downshiftBlipTimer = 0.11;
+          }
+        }
+      }
+    }
 
     // 5. 스텝 이후 투영, 차체 외곽 가드레일, 타이어 마모 및 4바퀴 트랙 리미트 판정
     let postProj = this.track.projectPoint(s.x, s.z, s.splineIndex);
@@ -628,6 +734,7 @@ export class CarPhysics {
       }
       s.vx *= 0.95;
       s.vz *= 0.95;
+      s.yawRate *= 0.4;
       postProj = this.track.projectPoint(s.x, s.z, postProj.sampleIndex);
     }
 
@@ -668,10 +775,11 @@ export class CarPhysics {
       s.tireLife = Math.max(0.3, s.tireLife - wearRate * dt);
     }
 
-    // Audio telemetry signals
-    const slipAngleRad = Math.atan2(Math.abs(vLateral), Math.max(8, Math.abs(vForward)));
+    // 언더스티어 전륜 슬립과 차체 횡슬립을 모두 반영한 오디오·진동용 슬립 비율
+    const bodySlipRad = Math.atan2(Math.abs(vLateral), Math.max(8, Math.abs(vForward)));
+    const effectiveSlip = Math.max(bodySlipRad, maxFrontSlipAbs * 0.72);
     s.slipRatio =
-      s.speedMps > 8 ? Math.min(1, Math.max(0, (slipAngleRad - 0.035) / 0.12)) : 0;
+      s.speedMps > 8 ? Math.min(1, Math.max(0, (effectiveSlip - 0.065) / 0.15)) : 0;
     s.kerbIntensity =
       postFootprint.anyWheelOnKerb && s.speedMps > 6 ? Math.min(1, s.speedMps / 45) : 0;
 
@@ -808,7 +916,10 @@ export class CarPhysics {
     return lapEvent;
   }
 
-  /** 네 바퀴 접지면을 개별 평가해 노면 그립, 연석 진동, 4바퀴 트랙 리미트를 판정한다. */
+  /**
+   * 3D 메시와 일치하는 4바퀴 위치를 개별 평가해 전·후륜 그립, 노면 판정,
+   * FIA 흰선 기준 4바퀴 트랙 리미트(타이어 접지면 일부라도 흰선·아스팔트에 닿아 있으면 정상)를 계산한다.
+   */
   private evaluateFootprint(
     x: number,
     z: number,
@@ -819,27 +930,34 @@ export class CarPhysics {
     centerProj: TrackProjection
   ): {
     grip: number;
+    frontGrip: number;
+    rearGrip: number;
     dragMult: number;
     maxSpeedMult: number;
     dominantSurface: SurfaceType;
     anyWheelOnKerb: boolean;
     inTrackLimits: boolean;
   } {
-    let gripSum = 0;
+    let frontGripSum = 0;
+    let rearGripSum = 0;
     let dragSum = 0;
     let maxSpeedSum = 0;
     let worstSurface: SurfaceType = 'asphalt';
     let anyWheelOnKerb = false;
     let anyWheelInLimits = false;
 
-    for (let i = 0; i < WHEEL_LOCAL_OFFSETS.length; i++) {
-      const [lx, lz] = WHEEL_LOCAL_OFFSETS[i];
-      const wx = x + rightX * lx + fwdX * lz;
-      const wz = z + rightZ * lx + fwdZ * lz;
+    for (let i = 0; i < WHEEL_SPECS.length; i++) {
+      const w = WHEEL_SPECS[i];
+      const wx = x + rightX * w.lx + fwdX * w.lz;
+      const wz = z + rightZ * w.lx + fwdZ * w.lz;
       const wp = this.track.projectPoint(wx, wz, centerProj.sampleIndex);
       const ws = wp.surface;
       const phys = SURFACE_PHYSICS[ws];
-      gripSum += phys.grip;
+      if (w.isFront) {
+        frontGripSum += phys.grip;
+      } else {
+        rearGripSum += phys.grip;
+      }
       dragSum += phys.dragMult;
       maxSpeedSum += phys.maxSpeedMult;
 
@@ -848,14 +966,25 @@ export class CarPhysics {
         worstSurface = ws;
       }
 
+      // 차체 요(Yaw) 기울기까지 반영한 타이어 접지면의 횡방향 투영 반폭 계산
+      const wheelLatExtent =
+        Math.abs(rightX * wp.sample.right.x + rightZ * wp.sample.right.z) * w.halfWidth +
+        Math.abs(fwdX * wp.sample.right.x + fwdZ * wp.sample.right.z) * 0.22;
+
+      // FIA 흰선 기준: 타이어 접지면의 안쪽 끝이 트랙 폭(흰선 포함, +0.03m 스플라인 보정)에 걸쳐 있으면 정상
       const wheelInLimits =
-        wp.lateralOffset >= -(wp.sample.widthLeft + 0.15) &&
-        wp.lateralOffset <= wp.sample.widthRight + 0.15;
+        wp.lateralOffset + wheelLatExtent >= -(wp.sample.widthLeft + 0.03) &&
+        wp.lateralOffset - wheelLatExtent <= wp.sample.widthRight + 0.03;
       if (wheelInLimits) anyWheelInLimits = true;
     }
 
+    const frontGrip = frontGripSum * 0.5;
+    const rearGrip = rearGripSum * 0.5;
+
     return {
-      grip: gripSum * 0.25,
+      grip: (frontGrip + rearGrip) * 0.5,
+      frontGrip,
+      rearGrip,
       dragMult: dragSum * 0.25,
       maxSpeedMult: maxSpeedSum * 0.25,
       dominantSurface: worstSurface,

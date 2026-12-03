@@ -1,13 +1,48 @@
 import * as THREE from 'three';
+import type { RacingLineProfile } from '../track/RacingLineOptimizer';
 import { TrackSpline } from '../track/TrackSpline';
 import type { TrackSample } from '../track/types';
 
 export interface TrackVisuals {
   group: THREE.Group;
   brakingLineMesh: THREE.Mesh;
-  updateBrakingLineColors: (carSpeedMps: number) => void;
+  setRacingLineProfile: (profile: RacingLineProfile) => void;
+  updateBrakingLineColors: (
+    carSpeedMps: number,
+    tireLife?: number,
+    wingDamage?: number
+  ) => void;
   setBrakingLineVisible: (visible: boolean) => void;
   setGantryLights: (litCount: number) => void;
+  dispose: () => void;
+}
+
+/** Three.js 그룹 하위 메시들의 Geometry, Material, CanvasTexture 리소스를 안전하게 해제한다. */
+function disposeGroupResources(root: THREE.Group): void {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (mesh.geometry) {
+      geometries.add(mesh.geometry);
+    }
+    const mat = mesh.material;
+    if (Array.isArray(mat)) {
+      mat.forEach((m) => materials.add(m));
+    } else if (mat) {
+      materials.add(mat);
+    }
+  });
+
+  materials.forEach((m) => {
+    const withMap = m as THREE.Material & { map?: THREE.Texture | null };
+    if (withMap.map) textures.add(withMap.map);
+    m.dispose();
+  });
+  textures.forEach((t) => t.dispose());
+  geometries.forEach((g) => g.dispose());
 }
 
 function buildStripGeometry(
@@ -156,13 +191,34 @@ function buildSegmentedSideMesh(
 export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
   const group = new THREE.Group();
   const samples = track.samples;
+  const isSpaTheme = track.definition.environmentTheme === 'spa';
+
+  // 서킷 바운딩 박스를 산출해 7km 규모 서킷에서도 지면 가장자리가 노출되지 않도록 맞춘다.
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  let minY = Infinity;
+  for (const s of samples) {
+    if (s.position.x < minX) minX = s.position.x;
+    if (s.position.x > maxX) maxX = s.position.x;
+    if (s.position.z < minZ) minZ = s.position.z;
+    if (s.position.z > maxZ) maxZ = s.position.z;
+    if (s.position.y < minY) minY = s.position.y;
+  }
+  const centerX = (minX + maxX) * 0.5;
+  const centerZ = (minZ + maxZ) * 0.5;
+  const spanX = maxX - minX;
+  const spanZ = maxZ - minZ;
 
   // 1. Wide surrounding terrain base plane
-  const groundGeo = new THREE.PlaneGeometry(4200, 2600);
-  const groundMat = new THREE.MeshLambertMaterial({ color: 0x2a4f29 });
+  const groundW = Math.max(4600, spanX + 3400);
+  const groundD = Math.max(3000, spanZ + 3400);
+  const groundGeo = new THREE.PlaneGeometry(groundW, groundD);
+  const groundMat = new THREE.MeshLambertMaterial({ color: isSpaTheme ? 0x1f3f24 : 0x2a4f29 });
   const ground = new THREE.Mesh(groundGeo, groundMat);
   ground.rotation.x = -Math.PI / 2;
-  ground.position.set(0, -0.55, 0);
+  ground.position.set(centerX, minY - 0.65, centerZ);
   group.add(ground);
 
   // Helper to cap inward shoulder/embankment width on tight curves so meshes never fold over
@@ -200,20 +256,22 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
   );
   group.add(leftShoulder, rightShoulder);
 
-  // 2.5 Sloped Roadbed Embankments (connects elevated track sections cleanly to base terrain)
+  // 2.5 고저차 구간(예: 오 루주/라이디용, 케멜)이 공중에 떠 보이지 않도록 고도 비례 경사 노반을 지면까지 연결
+  const embankmentColor = isSpaTheme ? 0x224727 : 0x2d5a2b;
   const buildEmbankment = (sideSign: number) => {
     const n = samples.length;
     const pos: number[] = [];
     const idx: number[] = [];
     for (let i = 0; i <= n; i++) {
       const s = samples[i % n];
+      const elevAboveBase = Math.max(0, s.position.y - minY);
       const innerDist = safeOuterDist(s, sideSign, 30.8) * sideSign;
-      const outerDist = safeOuterDist(s, sideSign, 52.0) * sideSign;
+      const outerDist = safeOuterDist(s, sideSign, 52.0 + elevAboveBase * 1.45) * sideSign;
       const ix = s.position.x + s.right.x * innerDist;
       const iz = s.position.z + s.right.z * innerDist;
       const ox = s.position.x + s.right.x * outerDist;
       const oz = s.position.z + s.right.z * outerDist;
-      pos.push(ix, s.position.y + 0.005, iz, ox, -1.2, oz);
+      pos.push(ix, s.position.y + 0.005, iz, ox, minY - 1.2, oz);
       if (i < n) {
         const b = i * 2;
         if (sideSign > 0) {
@@ -229,7 +287,7 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
     geo.computeVertexNormals();
     return new THREE.Mesh(
       geo,
-      new THREE.MeshLambertMaterial({ color: 0x2d5a2b, flatShading: true, side: THREE.DoubleSide })
+      new THREE.MeshLambertMaterial({ color: embankmentColor, flatShading: true, side: THREE.DoubleSide })
     );
   };
   group.add(buildEmbankment(-1), buildEmbankment(1));
@@ -363,13 +421,14 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
   // 7. Start/Finish Line + Gantry + Grandstands
   const gantryBulbs = addStartFinishStructures(group, samples[0]);
 
-  // 8. Dynamic Braking Line Strip
+  // 8. 차량별 레코드라인 및 동적 브레이킹 포인트 스트립
   const n = samples.length;
+  const lineHalfWidth = 0.42;
   const lineColors = new Float32Array((n + 1) * 2 * 3);
   const brakingGeo = buildStripGeometry(
     samples,
-    () => -0.35,
-    () => 0.35,
+    () => -lineHalfWidth,
+    () => lineHalfWidth,
     0.09,
     () => new THREE.Color(0x22c55e)
   );
@@ -378,30 +437,82 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
   const brakingMat = new THREE.MeshBasicMaterial({
     vertexColors: true,
     transparent: true,
-    opacity: 0.78,
+    opacity: 0.82,
     side: THREE.DoubleSide,
   });
   const brakingLineMesh = new THREE.Mesh(brakingGeo, brakingMat);
   group.add(brakingLineMesh);
+
+  let activeProfile: RacingLineProfile | null = null;
+
+  /** 선택된 차량의 레코드라인 횡방향 오프셋에 맞춰 브레이킹 라인 스트립 정점을 제자리 갱신한다. */
+  const setRacingLineProfile = (profile: RacingLineProfile): void => {
+    activeProfile = profile;
+    const posAttr = brakingGeo.getAttribute('position') as THREE.BufferAttribute;
+    const arr = posAttr.array as Float32Array;
+    const offsets = profile.lateralOffsets;
+
+    for (let i = 0; i <= n; i++) {
+      const idx = i % n;
+      const s = samples[idx];
+      const centerOff = idx < offsets.length ? offsets[idx] : 0;
+      const lOff = centerOff - lineHalfWidth;
+      const rOff = centerOff + lineHalfWidth;
+
+      const vIdx = i * 2;
+      arr[vIdx * 3] = s.position.x + s.right.x * lOff;
+      arr[vIdx * 3 + 1] = s.position.y + 0.09;
+      arr[vIdx * 3 + 2] = s.position.z + s.right.z * lOff;
+
+      arr[(vIdx + 1) * 3] = s.position.x + s.right.x * rOff;
+      arr[(vIdx + 1) * 3 + 1] = s.position.y + 0.09;
+      arr[(vIdx + 1) * 3 + 2] = s.position.z + s.right.z * rOff;
+    }
+    posAttr.needsUpdate = true;
+    brakingGeo.computeBoundingSphere();
+  };
 
   const colorGreen = new THREE.Color(0x22c55e);
   const colorYellow = new THREE.Color(0xfacc15);
   const colorRed = new THREE.Color(0xef4444);
   const tmpColor = new THREE.Color();
 
-  const updateBrakingLineColors = (carSpeedMps: number): void => {
+  const updateBrakingLineColors = (
+    carSpeedMps: number,
+    tireLife = 1.0,
+    wingDamage = 0
+  ): void => {
     const colorAttr = brakingGeo.getAttribute('color') as THREE.BufferAttribute;
     const arr = colorAttr.array as Float32Array;
+    // 퀵 레이스 중 타이어 마모와 프론트윙 손상에 따른 제동·선회 한계 저하를 라인 색상에 실시간 반영
+    const gripScale = Math.max(
+      0.72,
+      (0.8 + 0.2 * Math.max(0, Math.min(1, tireLife))) *
+        (1 - Math.max(0, Math.min(1, wingDamage)) * 0.24)
+    );
+    const speedLimitScale = Math.sqrt(gripScale);
+
     for (let i = 0; i <= n; i++) {
-      const sample = samples[i % n];
-      const excess = carSpeedMps - sample.targetSpeedMps;
-      if (sample.brakeIntensity >= 0.8 || excess > 6.5) {
-        tmpColor.copy(colorRed);
-      } else if (sample.brakeIntensity >= 0.4 || excess > 1.5) {
-        tmpColor.copy(colorYellow);
+      const idx = i % n;
+      const baseTarget = activeProfile
+        ? activeProfile.targetSpeeds[idx]
+        : samples[idx].targetSpeedMps;
+      const baseBrake = activeProfile
+        ? activeProfile.brakeIntensity[idx]
+        : samples[idx].brakeIntensity;
+
+      const effTarget = baseTarget * speedLimitScale;
+      const excessRatio = (carSpeedMps - effTarget) / 9.5;
+      const intensity = Math.max(0, Math.min(1, Math.max(baseBrake, excessRatio)));
+
+      if (intensity >= 0.45) {
+        const u = Math.min(1, (intensity - 0.45) / 0.45);
+        tmpColor.copy(colorYellow).lerp(colorRed, u);
       } else {
-        tmpColor.copy(colorGreen);
+        const u = intensity / 0.45;
+        tmpColor.copy(colorGreen).lerp(colorYellow, u);
       }
+
       const vIdx = i * 2;
       arr[vIdx * 3] = tmpColor.r;
       arr[vIdx * 3 + 1] = tmpColor.g;
@@ -418,6 +529,7 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
   return {
     group,
     brakingLineMesh,
+    setRacingLineProfile,
     updateBrakingLineColors,
     setBrakingLineVisible: (visible: boolean) => {
       brakingLineMesh.visible = visible;
@@ -427,6 +539,9 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
         const mat = gantryBulbs[i].material as THREE.MeshBasicMaterial;
         mat.color.setHex(i < litCount ? 0xef4444 : 0x1e293b);
       }
+    },
+    dispose: () => {
+      disposeGroupResources(group);
     },
   };
 }

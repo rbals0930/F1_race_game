@@ -11,12 +11,19 @@ import { loadKeyBindings } from './input/KeyBindings';
 import { RaceSessionManager } from './race/RaceSessionManager';
 import { CameraController, type CameraTargetPose } from './render/CameraController';
 import { buildCarVisuals, type CarVisuals } from './render/CarMeshBuilder';
-import { buildImolaEnvironment } from './render/EnvironmentBuilder';
+import { buildTrackEnvironment } from './render/EnvironmentBuilder';
 import { buildTrackVisuals } from './render/TrackMeshBuilder';
+import { computeRacingLineProfile } from './track/RacingLineOptimizer';
 import { TrackSpline } from './track/TrackSpline';
-import type { TeamDef, TeamDriverDef, TeamsData, TrackDefinition } from './track/types';
+import {
+  TRACK_CATALOG,
+  type TeamDef,
+  type TeamDriverDef,
+  type TeamsData,
+  type TrackDefinition,
+} from './track/types';
 import { HudController } from './ui/HudController';
-import { LobbyController } from './ui/LobbyController';
+import { LobbyController, TRACK_STORAGE_KEY } from './ui/LobbyController';
 
 function lerpAngle(a: number, b: number, t: number): number {
   let diff = b - a;
@@ -25,21 +32,58 @@ function lerpAngle(a: number, b: number, t: number): number {
   return a + diff * t;
 }
 
+/** 트랙 길이에 비례한 스플라인 샘플 개수를 반환한다(Imola 1600, Spa ~2240). */
+function sampleCountForTrack(def: TrackDefinition): number {
+  return Math.round(Math.max(1600, def.lengthMeters * 0.32));
+}
+
+function loadSavedTrackId(): string {
+  try {
+    const saved = localStorage.getItem(TRACK_STORAGE_KEY);
+    if (saved && TRACK_CATALOG.some((t) => t.id === saved)) {
+      return saved;
+    }
+  } catch {
+    // 스토리지 접근 불가 시 기본 서킷 사용
+  }
+  return TRACK_CATALOG[0].id;
+}
+
 async function bootstrap(): Promise<void> {
-  const [trackRes, teamsRes] = await Promise.all([
-    fetch(`${import.meta.env.BASE_URL}tracks/imola.json`),
+  const trackDefCache = new Map<string, TrackDefinition>();
+
+  const loadTrackDefinition = async (trackId: string): Promise<TrackDefinition> => {
+    const cached = trackDefCache.get(trackId);
+    if (cached) return cached;
+
+    const entry = TRACK_CATALOG.find((t) => t.id === trackId) ?? TRACK_CATALOG[0];
+    const res = await fetch(`${import.meta.env.BASE_URL}${entry.file}`);
+    if (!res.ok) {
+      throw new Error(`서킷 데이터를 불러오지 못했습니다: ${entry.shortName}`);
+    }
+    const def = (await res.json()) as TrackDefinition;
+    trackDefCache.set(entry.id, def);
+    return def;
+  };
+
+  const savedTrackId = loadSavedTrackId();
+  const initialShowcaseTrackEntry =
+    TRACK_CATALOG[Math.floor(Math.random() * TRACK_CATALOG.length)] ?? TRACK_CATALOG[0];
+  const [trackDef, teamsRes] = await Promise.all([
+    loadTrackDefinition(initialShowcaseTrackEntry.id),
     fetch(`${import.meta.env.BASE_URL}teams/teams.json`),
   ]);
 
-  if (!trackRes.ok || !teamsRes.ok) {
-    throw new Error('Failed to load Imola track or teams data.');
+  if (!teamsRes.ok) {
+    throw new Error('팀 데이터를 불러오지 못했습니다.');
   }
 
-  const trackDef = (await trackRes.json()) as TrackDefinition;
   const teamsData = (await teamsRes.json()) as TeamsData;
+  let loadedTrackId = trackDef.id;
+  let isStartingSession = false;
 
   // 1. 순수 시뮬레이션 코어 및 입력/햅틱 설정 초기화
-  const trackSpline = new TrackSpline(trackDef, 1600);
+  let trackSpline = new TrackSpline(trackDef, sampleCountForTrack(trackDef));
   const raceManager = new RaceSessionManager(trackSpline, teamsData.teams);
   const initialBindings = loadKeyBindings();
   const initialGamepadSettings = loadGamepadSettings();
@@ -54,8 +98,6 @@ async function bootstrap(): Promise<void> {
   renderer.setSize(window.innerWidth, window.innerHeight);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0xcbe4f7);
-  scene.fog = new THREE.Fog(0xcbe4f7, 420, 2000);
 
   const hemiLight = new THREE.HemisphereLight(0xf0f9ff, 0x334155, 1.2);
   scene.add(hemiLight);
@@ -64,15 +106,17 @@ async function bootstrap(): Promise<void> {
   sunLight.position.set(320, 460, -240);
   scene.add(sunLight);
 
-  const envVisuals = buildImolaEnvironment(trackSpline);
+  let envVisuals = buildTrackEnvironment(trackSpline);
   scene.add(envVisuals.group);
 
-  const trackVisuals = buildTrackVisuals(trackSpline);
+  let trackVisuals = buildTrackVisuals(trackSpline);
   scene.add(trackVisuals.group);
   trackVisuals.setGantryLights(0);
 
   // 22대 로우폴리 F1 차량 메시 풀 (타임 트라이얼 및 22대 퀵 레이스 공용)
   const defaultTeam = teamsData.teams[0];
+  trackVisuals.setRacingLineProfile(computeRacingLineProfile(trackSpline, defaultTeam.carStats));
+  trackVisuals.updateBrakingLineColors(0);
   const carPool: CarVisuals[] = [];
   for (let i = 0; i < 22; i++) {
     const cv = buildCarVisuals(defaultTeam.colors.primary, defaultTeam.colors.secondary);
@@ -90,6 +134,32 @@ async function bootstrap(): Promise<void> {
   );
   const cameraController = new CameraController();
 
+  /** 서킷 크기 및 테마에 맞춰 카메라 원거리 클리핑과 씬 안개 범위를 동적으로 조정한다. */
+  const applySceneBoundsForTrack = (spline: TrackSpline): void => {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const s of spline.samples) {
+      if (s.position.x < minX) minX = s.position.x;
+      if (s.position.x > maxX) maxX = s.position.x;
+      if (s.position.z < minZ) minZ = s.position.z;
+      if (s.position.z > maxZ) maxZ = s.position.z;
+    }
+    const boundRadius = Math.hypot((maxX - minX) * 0.5, (maxZ - minZ) * 0.5);
+    camera.far = Math.max(3200, boundRadius * 4.2);
+    camera.updateProjectionMatrix();
+
+    const fogColor = spline.definition.environmentTheme === 'spa' ? 0xcce0f0 : 0xcbe4f7;
+    scene.background = new THREE.Color(fogColor);
+    scene.fog = new THREE.Fog(
+      fogColor,
+      Math.max(420, boundRadius * 0.55),
+      Math.max(2000, boundRadius * 2.55)
+    );
+  };
+  applySceneBoundsForTrack(trackSpline);
+
   // 3. 오디오, HUD, 로비 및 게임패드 메뉴 네비게이터 초기화
   const audioEngine = new AudioEngine();
   audioEngine.setActive(false);
@@ -97,11 +167,12 @@ async function bootstrap(): Promise<void> {
   let brakingLineVisible = true;
   let audioUnlocked = false;
   let lastDevice: 'keyboard' | 'gamepad' = 'keyboard';
+  let trackSwitchSeq = 0;
   let lobbyController!: LobbyController;
   let menuNavigator!: GamepadMenuNavigator;
   let lastQuickConfig: { difficulty: AiDifficulty; laps: number } = {
     difficulty: 'normal',
-    laps: 21,
+    laps: trackDef.quickLaps,
   };
 
   const unlockAudioOnce = (): void => {
@@ -141,47 +212,141 @@ async function bootstrap(): Promise<void> {
     }
   };
 
-  const applyLobbySelection = (team: TeamDef, driver: TeamDriverDef): void => {
+  /** 선택된 팀 차량 특성에 맞춘 레코드라인 궤적 및 브레이킹 포인트를 트랙 시각화에 적용한다. */
+  const applyRacingLineForTeam = (team: TeamDef): void => {
+    trackVisuals.setRacingLineProfile(computeRacingLineProfile(trackSpline, team.carStats));
+    trackVisuals.updateBrakingLineColors(0);
+  };
+
+  /** 로비/개러지/솔로 배경에 보여줄 프리뷰 차량 1대를 현재 트랙 위에 배치한다. */
+  const applyPreviewCar = (team: TeamDef, driver: TeamDriverDef): void => {
     raceManager.setupTimeTrial(team, driver);
+    applyRacingLineForTeam(team);
     syncCarPoolToRacers();
     hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
   };
 
-  const enterTimeTrialRace = (): void => {
-    haptics.stopTestSequence();
-    const team = lobbyController.getSelectedTeam();
-    const driver = lobbyController.getSelectedDriver();
-    raceManager.setupTimeTrial(team, driver);
-    syncCarPoolToRacers();
-    trackVisuals.setGantryLights(0);
-    hud.closeAllMenus();
-    hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
-    hud.setVisible(true);
-    unlockAudioOnce();
-    audioEngine.setActive(true);
-    inputManager.resetState();
-    inputManager.syncGamepadButtons();
-    menuNavigator.syncButtons();
-    inputManager.setInputPaused(false);
+  /** 지정한 서킷이 아직 로드되지 않았으면 비동기로 전환하고 선택적으로 프리뷰 차량을 배치한다. */
+  const ensureTrackLoaded = async (
+    trackId: string,
+    previewTeam?: TeamDef,
+    previewDriver?: TeamDriverDef
+  ): Promise<boolean> => {
+    const seq = ++trackSwitchSeq;
+    try {
+      if (loadedTrackId !== trackId) {
+        const nextDef = await loadTrackDefinition(trackId);
+        if (seq !== trackSwitchSeq) return false;
+
+        const nextSpline = new TrackSpline(nextDef, sampleCountForTrack(nextDef));
+
+        scene.remove(envVisuals.group);
+        scene.remove(trackVisuals.group);
+        envVisuals.dispose();
+        trackVisuals.dispose();
+
+        trackSpline = nextSpline;
+        loadedTrackId = nextDef.id;
+        envVisuals = buildTrackEnvironment(trackSpline);
+        trackVisuals = buildTrackVisuals(trackSpline);
+        trackVisuals.setBrakingLineVisible(brakingLineVisible);
+        trackVisuals.setGantryLights(0);
+        scene.add(envVisuals.group);
+        scene.add(trackVisuals.group);
+
+        applySceneBoundsForTrack(trackSpline);
+        raceManager.setTrack(trackSpline);
+        hud.setTrack(trackSpline);
+        lastQuickConfig = { difficulty: lastQuickConfig.difficulty, laps: nextDef.quickLaps };
+      }
+
+      if (previewTeam && previewDriver) {
+        applyPreviewCar(previewTeam, previewDriver);
+      } else {
+        applyRacingLineForTeam(raceManager.player.team);
+      }
+      menuNavigator.syncButtons();
+      return true;
+    } catch (err) {
+      console.error('서킷 전환 실패:', err);
+      return false;
+    }
   };
 
-  const enterQuickRace = (difficulty: AiDifficulty, raceLaps: number): void => {
-    haptics.stopTestSequence();
-    lastQuickConfig = { difficulty, laps: raceLaps };
-    const team = lobbyController.getSelectedTeam();
-    const driver = lobbyController.getSelectedDriver();
-    raceManager.setupQuickRace(team, driver, difficulty, raceLaps);
-    syncCarPoolToRacers();
-    trackVisuals.setGantryLights(0);
-    hud.closeAllMenus();
-    hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
-    hud.setVisible(true);
-    unlockAudioOnce();
-    audioEngine.setActive(true);
-    inputManager.resetState();
-    inputManager.syncGamepadButtons();
-    menuNavigator.syncButtons();
-    inputManager.setInputPaused(false);
+  /** 로비 화면 진입 시 배경에 등장할 서킷과 차량 리버리를 랜덤으로 골라 배치한다. */
+  const pickRandomShowcaseTarget = (): {
+    trackId: string;
+    team: TeamDef;
+    driver: TeamDriverDef;
+  } => {
+    const randTrack =
+      TRACK_CATALOG[Math.floor(Math.random() * TRACK_CATALOG.length)] ?? TRACK_CATALOG[0];
+    const randTeam =
+      teamsData.teams[Math.floor(Math.random() * teamsData.teams.length)] ?? teamsData.teams[0];
+    const randDriver = randTeam.drivers[Math.floor(Math.random() * randTeam.drivers.length)];
+    return { trackId: randTrack.id, team: randTeam, driver: randDriver };
+  };
+
+  const showRandomLobbyShowcase = (): void => {
+    const { trackId, team, driver } = pickRandomShowcaseTarget();
+    void ensureTrackLoaded(trackId, team, driver);
+  };
+
+  const enterTimeTrialRace = async (): Promise<void> => {
+    if (isStartingSession) return;
+    isStartingSession = true;
+    try {
+      const ok = await ensureTrackLoaded(lobbyController.getSelectedTrack().id);
+      if (!ok) return;
+      lobbyController.setScreenMode('race', false);
+      haptics.stopTestSequence();
+      const team = lobbyController.getSelectedTeam();
+      const driver = lobbyController.getSelectedDriver();
+      raceManager.setupTimeTrial(team, driver);
+      applyRacingLineForTeam(team);
+      syncCarPoolToRacers();
+      trackVisuals.setGantryLights(0);
+      hud.closeAllMenus();
+      hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
+      hud.setVisible(true);
+      unlockAudioOnce();
+      audioEngine.setActive(true);
+      inputManager.resetState();
+      inputManager.syncGamepadButtons();
+      menuNavigator.syncButtons();
+      inputManager.setInputPaused(false);
+    } finally {
+      isStartingSession = false;
+    }
+  };
+
+  const enterQuickRace = async (difficulty: AiDifficulty, raceLaps: number): Promise<void> => {
+    if (isStartingSession) return;
+    isStartingSession = true;
+    try {
+      const ok = await ensureTrackLoaded(lobbyController.getSelectedTrack().id);
+      if (!ok) return;
+      lobbyController.setScreenMode('race', false);
+      haptics.stopTestSequence();
+      lastQuickConfig = { difficulty, laps: raceLaps };
+      const team = lobbyController.getSelectedTeam();
+      const driver = lobbyController.getSelectedDriver();
+      raceManager.setupQuickRace(team, driver, difficulty, raceLaps);
+      applyRacingLineForTeam(team);
+      syncCarPoolToRacers();
+      trackVisuals.setGantryLights(0);
+      hud.closeAllMenus();
+      hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
+      hud.setVisible(true);
+      unlockAudioOnce();
+      audioEngine.setActive(true);
+      inputManager.resetState();
+      inputManager.syncGamepadButtons();
+      menuNavigator.syncButtons();
+      inputManager.setInputPaused(false);
+    } finally {
+      isStartingSession = false;
+    }
   };
 
   const returnToLobby = (): void => {
@@ -191,10 +356,6 @@ async function bootstrap(): Promise<void> {
     inputManager.setInputPaused(true);
     audioEngine.setActive(false);
     trackVisuals.setGantryLights(0);
-    const team = lobbyController.getSelectedTeam();
-    const driver = lobbyController.getSelectedDriver();
-    raceManager.setupTimeTrial(team, driver);
-    syncCarPoolToRacers();
     hud.setVisible(false);
     lobbyController.setScreenMode('lobby');
     menuNavigator.syncButtons();
@@ -231,9 +392,9 @@ async function bootstrap(): Promise<void> {
       onRestartSession: () => {
         unlockAudioOnce();
         if (raceManager.mode === 'TIME_TRIAL') {
-          enterTimeTrialRace();
+          void enterTimeTrialRace();
         } else if (raceManager.phase === 'QUALIFYING') {
-          enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
+          void enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
         } else {
           // 퀵 레이스 본 레이스 진행 중일 때는 그리드 출발부터 즉시 재시작
           raceManager.startMainRace();
@@ -269,7 +430,7 @@ async function bootstrap(): Promise<void> {
         inputManager.setInputPaused(false);
       },
       onReplayQuickRace: () => {
-        enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
+        void enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
       },
       onBindingsChanged: (nextBindings) => {
         inputManager.setBindings(nextBindings);
@@ -307,12 +468,38 @@ async function bootstrap(): Promise<void> {
   );
   hud.setVisible(false);
 
-  lobbyController = new LobbyController(teamsData.teams, {
+  lobbyController = new LobbyController(teamsData.teams, TRACK_CATALOG, savedTrackId, {
     onSelectionChanged: (team, driver) => {
-      applyLobbySelection(team, driver);
+      applyPreviewCar(team, driver);
     },
-    onStartTimeTrial: enterTimeTrialRace,
-    onStartQuickRace: enterQuickRace,
+    onTrackChanged: (trackId) => {
+      if (lobbyController.getScreenMode() === 'solo') {
+        void ensureTrackLoaded(
+          trackId,
+          lobbyController.getSelectedTeam(),
+          lobbyController.getSelectedDriver()
+        );
+      }
+    },
+    onScreenModeChanged: (mode) => {
+      if (mode === 'lobby') {
+        showRandomLobbyShowcase();
+      } else if (mode === 'garage') {
+        applyPreviewCar(lobbyController.getSelectedTeam(), lobbyController.getSelectedDriver());
+      } else if (mode === 'solo') {
+        void ensureTrackLoaded(
+          lobbyController.getSelectedTrack().id,
+          lobbyController.getSelectedTeam(),
+          lobbyController.getSelectedDriver()
+        );
+      }
+    },
+    onStartTimeTrial: () => {
+      void enterTimeTrialRace();
+    },
+    onStartQuickRace: (diff, laps) => {
+      void enterQuickRace(diff, laps);
+    },
     onOpenSettings: () => hud.openSettings(),
     isSettingsOpen: () => hud.isSettingsOpen(),
   });
@@ -363,10 +550,8 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  applyLobbySelection(
-    lobbyController.getSelectedTeam(),
-    lobbyController.getSelectedDriver()
-  );
+  const initCar = pickRandomShowcaseTarget();
+  applyPreviewCar(initCar.team, initCar.driver);
 
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight;
@@ -465,10 +650,15 @@ async function bootstrap(): Promise<void> {
       raceManager.step(dt, input);
 
       const pState = raceManager.player.physics.state;
-      if (pState.wallImpactIntensity > 0) {
-        haptics.triggerCollision(pState.wallImpactIntensity);
+      // 게임패드가 연결되어 있더라도 키보드로 조작 중일 때는 주행·충돌 진동을 완전히 차단한다.
+      if (lastDevice === 'gamepad') {
+        if (pState.wallImpactIntensity > 0) {
+          haptics.triggerCollision(pState.wallImpactIntensity);
+        }
+        haptics.updateContinuous(dt, pState);
+      } else {
+        haptics.stop();
       }
-      haptics.updateContinuous(dt, pState);
     },
     (alpha, renderDt) => {
       const snapshot = raceManager.consumeSnapshot();
@@ -508,7 +698,9 @@ async function bootstrap(): Promise<void> {
           audioEngine.playDrsChime(ev.open);
         } else if (ev.type === 'collision') {
           audioEngine.playCollisionThud(ev.intensity);
-          haptics.triggerCollision(ev.intensity);
+          if (lastDevice === 'gamepad') {
+            haptics.triggerCollision(ev.intensity);
+          }
         }
       }
 
@@ -532,7 +724,11 @@ async function bootstrap(): Promise<void> {
         cameraController.update(camera, interpPlayer, renderDt);
 
         if (brakingLineVisible && frameRenderCounter % 4 === 0) {
-          trackVisuals.updateBrakingLineColors(playerState.speedMps);
+          trackVisuals.updateBrakingLineColors(
+            playerState.speedMps,
+            playerState.tireLife,
+            playerState.frontWingDamage
+          );
         }
         frameRenderCounter++;
 

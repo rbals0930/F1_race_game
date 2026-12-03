@@ -1,10 +1,13 @@
 import type { AiDifficulty } from '../ai/AiDriver';
-import type { TeamDef, TeamDriverDef } from '../track/types';
+import type { TeamDef, TeamDriverDef, TrackCatalogItem } from '../track/types';
 
 export type ScreenMode = 'lobby' | 'solo' | 'garage' | 'race';
+export type QuickLapsMode = 'third' | 'short';
 
 export interface LobbyCallbacks {
   onSelectionChanged: (team: TeamDef, driver: TeamDriverDef) => void;
+  onTrackChanged: (trackId: string) => void;
+  onScreenModeChanged: (mode: ScreenMode) => void;
   onStartTimeTrial: () => void;
   onStartQuickRace: (difficulty: AiDifficulty, raceLaps: number) => void;
   onOpenSettings: () => void;
@@ -13,6 +16,7 @@ export interface LobbyCallbacks {
 
 const STORAGE_KEY = 'imola_selected_garage_v1';
 const QUICK_PREFS_KEY = 'imola_quick_race_prefs_v1';
+export const TRACK_STORAGE_KEY = 'apex_gp_selected_track_v1';
 
 const STAT_ROWS: { key: keyof TeamDef['carStats']; label: string }[] = [
   { key: 'topSpeed', label: '최고속도' },
@@ -32,6 +36,10 @@ export class LobbyController {
   private readonly selectedSwatchEl = document.getElementById('lobby-selected-swatch')!;
   private readonly selectedTeamEl = document.getElementById('lobby-selected-team')!;
   private readonly selectedDriverEl = document.getElementById('lobby-selected-driver')!;
+  private readonly soloCircuitPillsEl = document.getElementById('solo-circuit-pills')!;
+  private readonly soloTtDescEl = document.getElementById('solo-tt-desc')!;
+  private readonly soloFullDescEl = document.getElementById('solo-full-desc')!;
+  private readonly quickLapsMainBtn = document.getElementById('quick-laps-main')!;
 
   private readonly garageTeamListEl = document.getElementById('garage-team-list')!;
   private readonly garageSwatchPrimaryEl = document.getElementById('garage-swatch-primary')!;
@@ -42,35 +50,108 @@ export class LobbyController {
   private readonly garageStatBarsEl = document.getElementById('garage-stat-bars')!;
 
   private readonly teams: TeamDef[];
+  private readonly tracks: readonly TrackCatalogItem[];
   private readonly callbacks: LobbyCallbacks;
   private screenMode: ScreenMode = 'lobby';
+  private selectedTrackId: string;
   private selectedTeamIndex = 0;
   private selectedDriverIndex = 0;
   private quickDifficulty: AiDifficulty = 'normal';
-  private quickRaceLaps = 21;
+  private quickLapsMode: QuickLapsMode = 'third';
   private toastTimer: number | null = null;
 
-  constructor(teams: TeamDef[], callbacks: LobbyCallbacks) {
+  constructor(
+    teams: TeamDef[],
+    tracks: readonly TrackCatalogItem[],
+    initialTrackId: string,
+    callbacks: LobbyCallbacks
+  ) {
     this.teams = teams;
+    this.tracks = tracks;
+    this.selectedTrackId = tracks.some((t) => t.id === initialTrackId)
+      ? initialTrackId
+      : tracks[0].id;
     this.callbacks = callbacks;
     this.restoreSelection();
     this.restoreQuickPrefs();
     this.bindButtons();
     this.renderAll();
+    this.renderCircuitSelectors();
     this.renderQuickPrefs();
-    this.setScreenMode('lobby');
+    this.setScreenMode('lobby', false);
+  }
+
+  /** 현재 선택된 서킷 메타데이터를 반환한다. */
+  public getSelectedTrack(): TrackCatalogItem {
+    return this.tracks.find((t) => t.id === this.selectedTrackId) ?? this.tracks[0];
+  }
+
+  /** 로비/솔로 서킷 선택 시 상태·UI 문구·랩 옵션을 동기화하고 콜백으로 트랙 교체를 알린다. */
+  private selectTrack(trackId: string): void {
+    if (this.selectedTrackId === trackId) return;
+    if (!this.tracks.some((t) => t.id === trackId)) return;
+    this.selectedTrackId = trackId;
+    try {
+      localStorage.setItem(TRACK_STORAGE_KEY, trackId);
+    } catch {
+      // 스토리지 오류 무시
+    }
+    this.renderCircuitSelectors();
+    this.renderQuickPrefs();
+    this.callbacks.onTrackChanged(trackId);
+  }
+
+  /** 레이스·연습 진입 직전(솔로) 화면의 서킷 선택 버튼 목록과 안내 문구를 현재 서킷 기준으로 렌더링한다. */
+  private renderCircuitSelectors(): void {
+    const activeTrack = this.getSelectedTrack();
+    this.soloTtDescEl.textContent = `${activeTrack.shortName} 서킷 단독 주행 · S1/S2/S3 및 베스트 랩 기록`;
+    this.soloFullDescEl.textContent = `Q1/Q2/Q3 → ${activeTrack.fullLaps}랩 · S/M/H 타이어 피트스톱 · 풀 플래그`;
+    this.quickLapsMainBtn.textContent = `${activeTrack.quickLaps}랩 (1/3)`;
+
+    this.soloCircuitPillsEl.innerHTML = '';
+    for (const track of this.tracks) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `circuit-pill${track.id === this.selectedTrackId ? ' active' : ''}`;
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'circuit-pill-name';
+      nameEl.textContent = track.id === 'spa' ? 'SPA-FRANCORCHAMPS' : 'IMOLA';
+
+      const metaEl = document.createElement('span');
+      metaEl.className = 'circuit-pill-meta';
+      metaEl.textContent = `${(track.lengthMeters / 1000).toFixed(2)}km · ${track.drsCount} DRS`;
+
+      btn.append(nameEl, metaEl);
+      btn.addEventListener('click', () => {
+        this.selectTrack(track.id);
+      });
+      this.soloCircuitPillsEl.appendChild(btn);
+    }
+  }
+
+  private getResolvedQuickLaps(): number {
+    return this.quickLapsMode === 'short' ? 5 : this.getSelectedTrack().quickLaps;
   }
 
   private restoreQuickPrefs(): void {
     try {
       const raw = localStorage.getItem(QUICK_PREFS_KEY);
       if (!raw) return;
-      const parsed = JSON.parse(raw) as { difficulty?: AiDifficulty; laps?: number };
+      const parsed = JSON.parse(raw) as {
+        difficulty?: AiDifficulty;
+        lapsMode?: QuickLapsMode;
+        laps?: number;
+      };
       if (parsed.difficulty === 'easy' || parsed.difficulty === 'normal' || parsed.difficulty === 'hard') {
         this.quickDifficulty = parsed.difficulty;
       }
-      if (parsed.laps === 21 || parsed.laps === 5) {
-        this.quickRaceLaps = parsed.laps;
+      if (parsed.lapsMode === 'third' || parsed.lapsMode === 'short') {
+        this.quickLapsMode = parsed.lapsMode;
+      } else if (parsed.laps === 5) {
+        this.quickLapsMode = 'short';
+      } else if (typeof parsed.laps === 'number') {
+        this.quickLapsMode = 'third';
       }
     } catch {
       // Ignore storage errors
@@ -81,7 +162,7 @@ export class LobbyController {
     try {
       localStorage.setItem(
         QUICK_PREFS_KEY,
-        JSON.stringify({ difficulty: this.quickDifficulty, laps: this.quickRaceLaps })
+        JSON.stringify({ difficulty: this.quickDifficulty, lapsMode: this.quickLapsMode })
       );
     } catch {
       // Ignore storage errors
@@ -93,7 +174,7 @@ export class LobbyController {
       btn.classList.toggle('active', btn.dataset.diff === this.quickDifficulty);
     });
     document.querySelectorAll<HTMLButtonElement>('#quick-laps-pills .opt-pill').forEach((btn) => {
-      btn.classList.toggle('active', Number(btn.dataset.laps) === this.quickRaceLaps);
+      btn.classList.toggle('active', btn.dataset.lapsMode === this.quickLapsMode);
     });
   }
 
@@ -139,12 +220,15 @@ export class LobbyController {
     return this.screenMode;
   }
 
-  public setScreenMode(mode: ScreenMode): void {
+  public setScreenMode(mode: ScreenMode, notify = true): void {
     this.screenMode = mode;
     this.menuOverlay.classList.toggle('hidden', mode === 'race');
     this.viewLobby.classList.toggle('hidden', mode !== 'lobby');
     this.viewSolo.classList.toggle('hidden', mode !== 'solo');
     this.viewGarage.classList.toggle('hidden', mode !== 'garage');
+    if (notify) {
+      this.callbacks.onScreenModeChanged(mode);
+    }
   }
 
   private bindButtons(): void {
@@ -167,12 +251,10 @@ export class LobbyController {
       this.setScreenMode('lobby');
     });
     document.getElementById('btn-solo-timetrial')!.addEventListener('click', () => {
-      this.setScreenMode('race');
       this.callbacks.onStartTimeTrial();
     });
     document.getElementById('btn-solo-quick')!.addEventListener('click', () => {
-      this.setScreenMode('race');
-      this.callbacks.onStartQuickRace(this.quickDifficulty, this.quickRaceLaps);
+      this.callbacks.onStartQuickRace(this.quickDifficulty, this.getResolvedQuickLaps());
     });
     document.querySelectorAll<HTMLButtonElement>('#quick-diff-pills .opt-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -186,16 +268,17 @@ export class LobbyController {
     });
     document.querySelectorAll<HTMLButtonElement>('#quick-laps-pills .opt-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const laps = Number(btn.dataset.laps);
-        if (laps === 21 || laps === 5) {
-          this.quickRaceLaps = laps;
+        const mode = btn.dataset.lapsMode as QuickLapsMode | undefined;
+        if (mode === 'third' || mode === 'short') {
+          this.quickLapsMode = mode;
           this.persistQuickPrefs();
           this.renderQuickPrefs();
         }
       });
     });
     document.getElementById('btn-solo-full')!.addEventListener('click', () => {
-      this.showToast('AI 풀 레이스 (Q1~Q3 · 피트스톱 · 63랩)는 Phase 3에서 구현 예정입니다.');
+      const track = this.getSelectedTrack();
+      this.showToast(`AI 풀 레이스 (Q1~Q3 · 피트스톱 · ${track.fullLaps}랩)는 Phase 3에서 구현 예정입니다.`);
     });
 
     // Garage
@@ -206,8 +289,7 @@ export class LobbyController {
       this.setScreenMode('lobby');
     });
     document.getElementById('btn-garage-race')!.addEventListener('click', () => {
-      this.setScreenMode('race');
-      this.callbacks.onStartTimeTrial();
+      this.setScreenMode('solo');
     });
 
     // Escape returns from Solo/Garage back to Lobby (unless settings modal is open)

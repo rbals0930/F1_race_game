@@ -565,8 +565,9 @@ export class InputManager {
         kbThrottle === 0 &&
         kbBrake === 0)
     ) {
-      finalSteer = gpSteer;
-      this.smoothedSteer = gpSteer;
+      // 패드 스틱 설정(exponent)을 이중 왜곡 없이 그대로 반영하고 가벼운 떨림 필터(dt*20)만 적용한다.
+      this.smoothedSteer += (gpSteer - this.smoothedSteer) * Math.min(1, dt * 20.0);
+      finalSteer = this.smoothedSteer;
 
       // Switch Pro 등 디지털 트리거만 오는 환경에서는 부드러운 램프업/다운 보정을 적용한다.
       // 실제 아날로그 중간값(0.05~0.95)이 관측되면 즉시 아날로그 직결 모드로 전환한다.
@@ -586,13 +587,16 @@ export class InputManager {
         this.smoothedBrake = gpBrake;
       }
     } else {
-      const speedKmh = speedMps * 3.6;
-      const speedSteerCap = Math.max(0.42, 1.0 - (speedKmh / 340) * 0.58);
-      const targetSteer = kbRawSteer * speedSteerCap;
-
-      const steerRate = kbRawSteer !== 0 ? 5.8 : 9.5;
-      const alphaSteer = Math.min(1, dt * steerRate);
-      this.smoothedSteer += (targetSteer - this.smoothedSteer) * alphaSteer;
+      // 게임패드 입력이 없고 키보드 주행 키가 눌려 있으면 활성 장치를 즉시 키보드로 유지한다.
+      if (kbRawSteer !== 0 || kbThrottle > 0 || kbBrake > 0) {
+        this.activeDevice = 'keyboard';
+      }
+      // 이중 커브 없이 정직한 선형 램프로 키보드 조향(저속 5.2/s -> 고속 3.4/s, 복귀 10.5/s)을 적용한다.
+      const speedRatio = Math.min(1, speedMps / 93);
+      const buildRate = 5.2 - 1.8 * speedRatio;
+      const returnRate = 10.5;
+      const steerRate = kbRawSteer !== 0 ? buildRate : returnRate;
+      this.smoothedSteer += (kbRawSteer - this.smoothedSteer) * Math.min(1, dt * steerRate);
 
       const pedalRate = Math.min(1, dt * 11);
       this.smoothedThrottle += (kbThrottle - this.smoothedThrottle) * pedalRate;

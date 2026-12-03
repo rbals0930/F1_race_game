@@ -7,6 +7,8 @@
   "lengthMeters": 4904,
   "fullLaps": 63,
   "quickLaps": 21,
+  "referenceLapSec": 81.1,
+  "environmentTheme": "imola",
   "sectors": [
     0.0,
     0.33,

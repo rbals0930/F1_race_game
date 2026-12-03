@@ -1,16 +1,81 @@
 import * as THREE from 'three';
 import { TrackSpline } from '../track/TrackSpline';
-import type { TrackSample } from '../track/types';
+import type { TrackEnvironmentTheme, TrackSample } from '../track/types';
 
 export interface EnvironmentVisuals {
   group: THREE.Group;
   update: (dt: number) => void;
+  dispose: () => void;
+}
+
+interface TrackEnvBounds {
+  centerX: number;
+  centerZ: number;
+  halfSpanX: number;
+  halfSpanZ: number;
+  boundRadius: number;
+  minY: number;
+  maxY: number;
 }
 
 interface CloudEntry {
   mesh: THREE.Group;
   speed: number;
   baseZ: number;
+}
+
+/** Three.js 그룹 내 모든 지오메트리·재질·캔버스 텍스처를 일괄 해제한다. */
+function disposeEnvGroup(root: THREE.Group): void {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (mesh.geometry) {
+      geometries.add(mesh.geometry);
+    }
+    const mat = mesh.material;
+    if (Array.isArray(mat)) {
+      mat.forEach((m) => materials.add(m));
+    } else if (mat) {
+      materials.add(mat);
+    }
+  });
+
+  materials.forEach((m) => {
+    const withMap = m as THREE.Material & { map?: THREE.Texture | null };
+    if (withMap.map) textures.add(withMap.map);
+    m.dispose();
+  });
+  textures.forEach((t) => t.dispose());
+  geometries.forEach((g) => g.dispose());
+}
+
+function computeTrackBounds(samples: TrackSample[]): TrackEnvBounds {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (const s of samples) {
+    if (s.position.x < minX) minX = s.position.x;
+    if (s.position.x > maxX) maxX = s.position.x;
+    if (s.position.z < minZ) minZ = s.position.z;
+    if (s.position.z > maxZ) maxZ = s.position.z;
+    if (s.position.y < minY) minY = s.position.y;
+    if (s.position.y > maxY) maxY = s.position.y;
+  }
+
+  const centerX = (minX + maxX) * 0.5;
+  const centerZ = (minZ + maxZ) * 0.5;
+  const halfSpanX = Math.max(200, (maxX - minX) * 0.5);
+  const halfSpanZ = Math.max(200, (maxZ - minZ) * 0.5);
+  const boundRadius = Math.hypot(halfSpanX, halfSpanZ);
+
+  return { centerX, centerZ, halfSpanX, halfSpanZ, boundRadius, minY, maxY };
 }
 
 function createSignTexture(
@@ -34,7 +99,14 @@ function createSignTexture(
       ctx.fillRect(0, height - 14, width, 14);
     }
     ctx.fillStyle = fgHex;
-    ctx.font = `900 ${Math.round(height * 0.56)}px Inter, system-ui, sans-serif`;
+    const baseFontPx = Math.round(height * 0.56);
+    ctx.font = `900 ${baseFontPx}px Inter, system-ui, sans-serif`;
+    const measuredW = ctx.measureText(text).width;
+    const maxTextW = width * 0.9;
+    if (measuredW > maxTextW && measuredW > 0) {
+      const scaledPx = Math.max(18, Math.floor(baseFontPx * (maxTextW / measuredW)));
+      ctx.font = `900 ${scaledPx}px Inter, system-ui, sans-serif`;
+    }
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(text, width / 2, height / 2 + 2);
@@ -62,61 +134,78 @@ function isClearOfTrack(
   return true;
 }
 
-export function buildImolaEnvironment(track: TrackSpline): EnvironmentVisuals {
+/** 서킷 테마(이몰라 / 스파)와 트랙 바운딩 박스에 맞춘 주변 3D 환경을 생성한다. */
+export function buildTrackEnvironment(track: TrackSpline): EnvironmentVisuals {
   const group = new THREE.Group();
   const samples = track.samples;
+  const theme: TrackEnvironmentTheme = track.definition.environmentTheme ?? 'imola';
+  const bounds = computeTrackBounds(samples);
+  const skyRadius = Math.max(2350, bounds.boundRadius * 2.35);
+  const cloudSpan = Math.max(1950, bounds.boundRadius * 1.55);
 
-  // 1. Gradient Sky Dome + Sun + Drifting Low-Poly Clouds
-  addSkyDomeAndSun(group);
-  const clouds = addDriftingClouds(group);
+  // 1. 그라데이션 스카이 돔, 태양, 이동하는 구름 (서킷 크기에 비례 확장)
+  addSkyDomeAndSun(group, bounds.centerX, bounds.centerZ, bounds.minY, skyRadius, theme);
+  const clouds = addDriftingClouds(group, bounds.centerX, bounds.centerZ, cloudSpan, bounds.maxY);
 
-  // 2. Santerno River along North boundary + Rolling Emilia-Romagna Hills & Apennine Peaks
-  addSanternoRiver(group);
-  addSurroundingHills(group, samples);
+  // 2. 테마별 지형(산/언덕/강), 섹터 관중석, 스폰서 브리지, 수목 배치
+  if (theme === 'spa') {
+    addArdennesHills(group, samples, bounds);
+    addPitBuildingAndTower(group, samples);
+    addSectorGrandstands(group, samples, theme);
+    addSponsorBridges(group, samples, theme);
+    addBrakingBoards(group, track);
+    addArdennesForestAndChalets(group, samples, bounds);
+  } else {
+    addSanternoRiver(group);
+    addSurroundingHills(group, samples, bounds);
+    addPitBuildingAndTower(group, samples);
+    addSectorGrandstands(group, samples, theme);
+    addSponsorBridges(group, samples, theme);
+    addBrakingBoards(group, track);
+    addInstancedForestAndVillas(group, samples);
+  }
 
-  // 3. Pit Building & Race Control Tower (opposite Start/Finish Grandstand)
-  addPitBuildingAndTower(group, samples);
-
-  // 4. Sector Grandstands (Tosa, Acque Minerali, Rivazza)
-  addSectorGrandstands(group, samples);
-
-  // 5. Overhead Racing Sponsor Bridges
-  addSponsorBridges(group, samples);
-
-  // 6. Automatic 150 / 100 / 50 Braking Distance Boards
-  addBrakingBoards(group, track);
-
-  // 7. Instanced Cypresses, Mediterranean Pines, Villas & Trackside Light Poles
-  addInstancedForestAndVillas(group, samples);
-  addTracksideLightPoles(group, samples);
+  addTracksideLightPoles(group, samples, Math.max(40, Math.round(track.totalLength / 105)));
 
   return {
     group,
     update: (dt: number) => {
       for (const c of clouds) {
         c.mesh.position.x += c.speed * dt;
-        if (c.mesh.position.x > 1950) {
-          c.mesh.position.x = -1950;
+        if (c.mesh.position.x > bounds.centerX + cloudSpan) {
+          c.mesh.position.x = bounds.centerX - cloudSpan;
           c.mesh.position.z = c.baseZ;
         }
       }
     },
+    dispose: () => {
+      disposeEnvGroup(group);
+    },
   };
 }
 
-function addSkyDomeAndSun(group: THREE.Group): void {
-  const skyGeo = new THREE.SphereGeometry(2350, 24, 16);
+export const buildImolaEnvironment = buildTrackEnvironment;
+
+function addSkyDomeAndSun(
+  group: THREE.Group,
+  centerX: number,
+  centerZ: number,
+  minY: number,
+  skyRadius: number,
+  theme: TrackEnvironmentTheme
+): void {
+  const skyGeo = new THREE.SphereGeometry(skyRadius, 24, 16);
   const posAttr = skyGeo.getAttribute('position') as THREE.BufferAttribute;
   const colors = new Float32Array(posAttr.count * 3);
 
-  const zenithColor = new THREE.Color(0x2563a8);
-  const midColor = new THREE.Color(0x76b4e6);
-  const horizonColor = new THREE.Color(0xd5ebfa);
-  const groundColor = new THREE.Color(0x9bc4df);
+  const zenithColor = new THREE.Color(theme === 'spa' ? 0x205493 : 0x2563a8);
+  const midColor = new THREE.Color(theme === 'spa' ? 0x6ba6d9 : 0x76b4e6);
+  const horizonColor = new THREE.Color(theme === 'spa' ? 0xd8eaf6 : 0xd5ebfa);
+  const groundColor = new THREE.Color(theme === 'spa' ? 0x8db3ce : 0x9bc4df);
   const tmp = new THREE.Color();
 
   for (let i = 0; i < posAttr.count; i++) {
-    const yNorm = posAttr.getY(i) / 2350;
+    const yNorm = posAttr.getY(i) / skyRadius;
     if (yNorm >= 0.25) {
       tmp.copy(midColor).lerp(zenithColor, (yNorm - 0.25) / 0.75);
     } else if (yNorm >= 0) {
@@ -136,19 +225,28 @@ function addSkyDomeAndSun(group: THREE.Group): void {
     fog: false,
     depthWrite: false,
   });
-  group.add(new THREE.Mesh(skyGeo, skyMat));
+  const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+  skyMesh.position.set(centerX, minY, centerZ);
+  group.add(skyMesh);
 
-  // Afternoon sun sphere matching directional light direction (320, 460, -240)
+  // 방향광(320, 460, -240) 각도와 일치하는 태양 구체 배치
   const sunDir = new THREE.Vector3(320, 460, -240).normalize();
+  const sunRadius = Math.max(68, skyRadius * 0.029);
   const sunMesh = new THREE.Mesh(
-    new THREE.IcosahedronGeometry(68, 1),
+    new THREE.IcosahedronGeometry(sunRadius, 1),
     new THREE.MeshBasicMaterial({ color: 0xfff3b0, fog: false })
   );
-  sunMesh.position.copy(sunDir.multiplyScalar(1950));
+  sunMesh.position.set(centerX, minY, centerZ).addScaledVector(sunDir, skyRadius * 0.83);
   group.add(sunMesh);
 }
 
-function addDriftingClouds(group: THREE.Group): CloudEntry[] {
+function addDriftingClouds(
+  group: THREE.Group,
+  centerX: number,
+  centerZ: number,
+  cloudSpan: number,
+  maxY: number
+): CloudEntry[] {
   const clouds: CloudEntry[] = [];
   const cloudMat = new THREE.MeshLambertMaterial({
     color: 0xf8fafc,
@@ -159,8 +257,10 @@ function addDriftingClouds(group: THREE.Group): CloudEntry[] {
   });
 
   const puffGeo = new THREE.DodecahedronGeometry(1, 0);
+  const spreadZ = cloudSpan * 0.72;
+  const baseAlt = maxY + 210;
 
-  for (let i = 0; i < 26; i++) {
+  for (let i = 0; i < 28; i++) {
     const cGroup = new THREE.Group();
     const puffCount = 3 + (i % 3);
     for (let p = 0; p < puffCount; p++) {
@@ -173,9 +273,9 @@ function addDriftingClouds(group: THREE.Group): CloudEntry[] {
       cGroup.add(puff);
     }
 
-    const x = -1800 + ((i * 317) % 3600);
-    const y = 230 + ((i * 43) % 110);
-    const z = -1400 + ((i * 541) % 2800);
+    const x = centerX - cloudSpan * 0.92 + ((i * 419) % Math.round(cloudSpan * 1.84));
+    const y = baseAlt + ((i * 43) % 110);
+    const z = centerZ - spreadZ + ((i * 541) % Math.round(spreadZ * 2));
     cGroup.position.set(x, y, z);
     group.add(cGroup);
     clouds.push({ mesh: cGroup, speed: 4.5 + (i % 5) * 1.3, baseZ: z });
@@ -218,7 +318,11 @@ function addSanternoRiver(group: THREE.Group): void {
   group.add(buildRibbon(34, -0.32, 0x2b7cb8)); // Santerno river water
 }
 
-function addSurroundingHills(group: THREE.Group, samples: TrackSample[]): void {
+function addSurroundingHills(
+  group: THREE.Group,
+  samples: TrackSample[],
+  bounds: TrackEnvBounds
+): void {
   const hillGeo = new THREE.ConeGeometry(1, 1, 7);
   const innerMat = new THREE.MeshLambertMaterial({ color: 0x3b6e35, flatShading: true });
   const midMat = new THREE.MeshLambertMaterial({ color: 0x4b7746, flatShading: true });
@@ -243,8 +347,8 @@ function addSurroundingHills(group: THREE.Group, samples: TrackSample[]): void {
         ok = true;
         break;
       }
-      x *= 1.12;
-      z *= 1.12;
+      x = bounds.centerX + (x - bounds.centerX) * 1.12;
+      z = bounds.centerZ + (z - bounds.centerZ) * 1.12;
     }
     if (!ok) return;
 
@@ -258,10 +362,10 @@ function addSurroundingHills(group: THREE.Group, samples: TrackSample[]): void {
   // Inner Emilia-Romagna rolling hills (strictly outside circuit + runoff)
   for (let i = 0; i < 30; i++) {
     const angle = (i / 30) * Math.PI * 2 + 0.08;
-    const radiusX = 1320 + ((i * 73) % 260);
-    const radiusZ = 920 + ((i * 59) % 260);
-    const x = Math.cos(angle) * radiusX;
-    const z = Math.sin(angle) * radiusZ;
+    const radiusX = bounds.halfSpanX + 420 + ((i * 73) % 260);
+    const radiusZ = bounds.halfSpanZ + 380 + ((i * 59) % 260);
+    const x = bounds.centerX + Math.cos(angle) * radiusX;
+    const z = bounds.centerZ + Math.sin(angle) * radiusZ;
     const h = 55 + ((i * 31) % 65);
     const r = 175 + ((i * 47) % 110);
     placeClearHill(
@@ -271,7 +375,7 @@ function addSurroundingHills(group: THREE.Group, samples: TrackSample[]): void {
       h,
       i * 0.7,
       i % 2 === 0 ? innerMat : midMat,
-      -2,
+      bounds.minY - 2,
       0.85 + (i % 3) * 0.15
     );
   }
@@ -279,14 +383,90 @@ function addSurroundingHills(group: THREE.Group, samples: TrackSample[]): void {
   // Distant Apennine mountain ridge (strongest to the South/West)
   for (let i = 0; i < 28; i++) {
     const angle = (i / 28) * Math.PI * 2;
-    const radiusX = 1750 + ((i * 89) % 400);
-    const radiusZ = 1320 + ((i * 67) % 360);
+    const radiusX = bounds.halfSpanX + 850 + ((i * 89) % 400);
+    const radiusZ = bounds.halfSpanZ + 780 + ((i * 67) % 360);
     const southBias = Math.sin(angle) > 0 ? 1.35 : 0.8;
-    const x = Math.cos(angle) * radiusX;
-    const z = Math.sin(angle) * radiusZ;
+    const x = bounds.centerX + Math.cos(angle) * radiusX;
+    const z = bounds.centerZ + Math.sin(angle) * radiusZ;
     const h = (120 + ((i * 53) % 130)) * southBias;
     const r = 280 + ((i * 61) % 140);
-    placeClearHill(x, z, r, h, i * 1.1, peakMat, -4, 0.9);
+    placeClearHill(x, z, r, h, i * 1.1, peakMat, bounds.minY - 4, 0.9);
+  }
+}
+
+/** 스파-프랑코르샹(아르덴 산악·침엽수림) 외곽 산맥과 구릉을 트랙 바운딩 박스에 맞춰 배치한다. */
+function addArdennesHills(
+  group: THREE.Group,
+  samples: TrackSample[],
+  bounds: TrackEnvBounds
+): void {
+  const hillGeo = new THREE.ConeGeometry(1, 1, 7);
+  const forestHillMat = new THREE.MeshLambertMaterial({ color: 0x234f2b, flatShading: true });
+  const ridgeMat = new THREE.MeshLambertMaterial({ color: 0x2d5c37, flatShading: true });
+  const mistPeakMat = new THREE.MeshLambertMaterial({ color: 0x4a6670, flatShading: true });
+
+  const placeArdennesHill = (
+    initX: number,
+    initZ: number,
+    r: number,
+    h: number,
+    rotY: number,
+    mat: THREE.Material,
+    yBase: number,
+    stretchZ: number
+  ): void => {
+    let x = initX;
+    let z = initZ;
+    const minClearance = r + 135;
+    let ok = false;
+    for (let attempt = 0; attempt < 9; attempt++) {
+      if (isClearOfTrack(samples, x, z, minClearance)) {
+        ok = true;
+        break;
+      }
+      x = bounds.centerX + (x - bounds.centerX) * 1.14;
+      z = bounds.centerZ + (z - bounds.centerZ) * 1.14;
+    }
+    if (!ok) return;
+
+    const mesh = new THREE.Mesh(hillGeo, mat);
+    mesh.position.set(x, h * 0.42 + yBase, z);
+    mesh.scale.set(r, h, r * stretchZ);
+    mesh.rotation.y = rotY;
+    group.add(mesh);
+  };
+
+  // 근거리 아르덴 구릉지 (트랙 주변 360도 에워쌈)
+  for (let i = 0; i < 36; i++) {
+    const angle = (i / 36) * Math.PI * 2 + 0.05;
+    const radiusX = bounds.halfSpanX + 360 + ((i * 73) % 320);
+    const radiusZ = bounds.halfSpanZ + 320 + ((i * 59) % 300);
+    const x = bounds.centerX + Math.cos(angle) * radiusX;
+    const z = bounds.centerZ + Math.sin(angle) * radiusZ;
+    const h = 85 + ((i * 37) % 85);
+    const r = 210 + ((i * 47) % 130);
+    placeArdennesHill(
+      x,
+      z,
+      r,
+      h,
+      i * 0.75,
+      i % 2 === 0 ? forestHillMat : ridgeMat,
+      bounds.minY - 3,
+      0.82 + (i % 3) * 0.16
+    );
+  }
+
+  // 원거리 아르덴 고원 산맥
+  for (let i = 0; i < 32; i++) {
+    const angle = (i / 32) * Math.PI * 2;
+    const radiusX = bounds.halfSpanX + 760 + ((i * 97) % 440);
+    const radiusZ = bounds.halfSpanZ + 700 + ((i * 79) % 450);
+    const x = bounds.centerX + Math.cos(angle) * radiusX;
+    const z = bounds.centerZ + Math.sin(angle) * radiusZ;
+    const h = 145 + ((i * 53) % 115);
+    const r = 320 + ((i * 61) % 160);
+    placeArdennesHill(x, z, r, h, i * 1.15, i % 3 === 0 ? ridgeMat : mistPeakMat, bounds.minY - 5, 0.9);
   }
 }
 
@@ -343,12 +523,24 @@ function addPitBuildingAndTower(group: THREE.Group, samples: TrackSample[]): voi
   group.add(pitGroup);
 }
 
-function addSectorGrandstands(group: THREE.Group, samples: TrackSample[]): void {
-  const specs = [
-    { t: 0.30, color: 0x2563eb }, // Tosa Hairpin
-    { t: 0.56, color: 0x16a34a }, // Acque Minerali
-    { t: 0.82, color: 0xdc2626 }, // Rivazza
-  ];
+function addSectorGrandstands(
+  group: THREE.Group,
+  samples: TrackSample[],
+  theme: TrackEnvironmentTheme
+): void {
+  const specs =
+    theme === 'spa'
+      ? [
+          { t: 0.11, color: 0xe10600 }, // Eau Rouge / Raidillon
+          { t: 0.27, color: 0xfacc15 }, // Les Combes
+          { t: 0.49, color: 0x2563eb }, // Pouhon
+          { t: 0.94, color: 0x16a34a }, // Bus Stop Chicane
+        ]
+      : [
+          { t: 0.30, color: 0x2563eb }, // Tosa Hairpin
+          { t: 0.56, color: 0x16a34a }, // Acque Minerali
+          { t: 0.82, color: 0xdc2626 }, // Rivazza
+        ];
 
   const baseMat = new THREE.MeshLambertMaterial({ color: 0x475569 });
   const tierMat = new THREE.MeshLambertMaterial({ color: 0x64748b });
@@ -373,7 +565,7 @@ function addSectorGrandstands(group: THREE.Group, samples: TrackSample[]): void 
     const standGroup = new THREE.Group();
     const wx = s.position.x + s.right.x * 40 * chosenSide;
     const wz = s.position.z + s.right.z * 40 * chosenSide;
-    standGroup.position.set(wx, Math.max(0, s.position.y - 0.5), wz);
+    standGroup.position.set(wx, s.position.y - 0.5, wz);
     standGroup.rotation.y = Math.atan2(s.tangent.x, s.tangent.z);
 
     const roofMat = new THREE.MeshLambertMaterial({ color: spec.color });
@@ -389,12 +581,24 @@ function addSectorGrandstands(group: THREE.Group, samples: TrackSample[]): void 
   }
 }
 
-function addSponsorBridges(group: THREE.Group, samples: TrackSample[]): void {
-  const bridges = [
-    { t: 0.08, label: 'IMOLA GP', bg: '#0f172a', fg: '#f8fafc', accent: '#ff8000' },
-    { t: 0.42, label: 'APEX RACING', bg: '#1e1b4b', fg: '#facc15', accent: '#e10600' },
-    { t: 0.76, label: 'SIMCADE F1', bg: '#14532d', fg: '#ffffff', accent: '#22c55e' },
-  ];
+function addSponsorBridges(
+  group: THREE.Group,
+  samples: TrackSample[],
+  theme: TrackEnvironmentTheme
+): void {
+  const bridges =
+    theme === 'spa'
+      ? [
+          { t: 0.06, label: 'BELGIAN GP', bg: '#0f172a', fg: '#facc15', accent: '#e10600' },
+          { t: 0.20, label: 'SPA-FRANCORCHAMPS', bg: '#1e1b4b', fg: '#f8fafc', accent: '#ff8000' },
+          { t: 0.72, label: 'EAU ROUGE · RAIDILLON', bg: '#7f1d1d', fg: '#fef2f2', accent: '#facc15' },
+          { t: 0.91, label: 'ARDENNES APEX GP', bg: '#14532d', fg: '#ffffff', accent: '#22c55e' },
+        ]
+      : [
+          { t: 0.08, label: 'IMOLA GP', bg: '#0f172a', fg: '#f8fafc', accent: '#ff8000' },
+          { t: 0.42, label: 'APEX RACING', bg: '#1e1b4b', fg: '#facc15', accent: '#e10600' },
+          { t: 0.76, label: 'SIMCADE F1', bg: '#14532d', fg: '#ffffff', accent: '#22c55e' },
+        ];
 
   const steelMat = new THREE.MeshLambertMaterial({ color: 0x334155 });
 
@@ -614,8 +818,136 @@ function addInstancedForestAndVillas(group: THREE.Group, samples: TrackSample[])
   );
 }
 
-function addTracksideLightPoles(group: THREE.Group, samples: TrackSample[]): void {
-  const count = 48;
+/** 스파 아르덴 숲의 울창한 가문비/소나무 숲과 외곽 샬레를 경사 지형에 맞춰 배치한다. */
+function addArdennesForestAndChalets(
+  group: THREE.Group,
+  samples: TrackSample[],
+  bounds: TrackEnvBounds
+): void {
+  const spruceMax = 420;
+  const pineMax = 320;
+  const chaletMax = 24;
+
+  const trunkGeo = new THREE.CylinderGeometry(0.28, 0.46, 2.5, 5);
+  const trunkMat = new THREE.MeshLambertMaterial({ color: 0x4b3426 });
+  const spruceGeo = new THREE.ConeGeometry(1.9, 8.6, 6);
+  const spruceMat = new THREE.MeshLambertMaterial({ color: 0x164226, flatShading: true });
+  const pineGeo = new THREE.ConeGeometry(2.6, 6.4, 6);
+  const pineMat = new THREE.MeshLambertMaterial({ color: 0x225832, flatShading: true });
+
+  const spruceTrunks = new THREE.InstancedMesh(trunkGeo, trunkMat, spruceMax);
+  const spruceCrowns = new THREE.InstancedMesh(spruceGeo, spruceMat, spruceMax);
+  const pineTrunks = new THREE.InstancedMesh(trunkGeo, trunkMat, pineMax);
+  const pineCrowns = new THREE.InstancedMesh(pineGeo, pineMat, pineMax);
+
+  const wallGeo = new THREE.BoxGeometry(9.2, 4.6, 7.6);
+  const wallMat = new THREE.MeshLambertMaterial({ color: 0xd9cdb8 });
+  const roofGeo = new THREE.ConeGeometry(7.0, 3.2, 4);
+  roofGeo.rotateY(Math.PI / 4);
+  const roofMat = new THREE.MeshLambertMaterial({ color: 0x475569, flatShading: true });
+
+  const chaletWalls = new THREE.InstancedMesh(wallGeo, wallMat, chaletMax);
+  const chaletRoofs = new THREE.InstancedMesh(roofGeo, roofMat, chaletMax);
+  const dummy = new THREE.Object3D();
+
+  let sPlaced = 0;
+  for (let i = 0; i < spruceMax * 2 && sPlaced < spruceMax; i++) {
+    const s = samples[(i * 17) % samples.length];
+    const side = i % 2 === 0 ? 1 : -1;
+    const dist = 39 + ((i * 23) % 92);
+    const wx = s.position.x + s.right.x * dist * side;
+    const wz = s.position.z + s.right.z * dist * side;
+    if (!isClearOfTrack(samples, wx, wz, 36)) continue;
+
+    const scale = 0.85 + ((i * 11) % 10) * 0.08;
+    const baseY = Math.max(bounds.minY - 0.5, s.position.y - Math.max(0.4, (dist - 31) * 0.22));
+
+    dummy.position.set(wx, baseY + 1.2 * scale, wz);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.setScalar(scale);
+    dummy.updateMatrix();
+    spruceTrunks.setMatrixAt(sPlaced, dummy.matrix);
+
+    dummy.position.set(wx, baseY + 5.7 * scale, wz);
+    dummy.updateMatrix();
+    spruceCrowns.setMatrixAt(sPlaced, dummy.matrix);
+    sPlaced++;
+  }
+
+  let pPlaced = 0;
+  for (let i = 0; i < pineMax * 2 && pPlaced < pineMax; i++) {
+    const s = samples[(i * 29 + 11) % samples.length];
+    const side = i % 2 === 0 ? -1 : 1;
+    const dist = 42 + ((i * 31) % 108);
+    const wx = s.position.x + s.right.x * dist * side;
+    const wz = s.position.z + s.right.z * dist * side;
+    if (!isClearOfTrack(samples, wx, wz, 36)) continue;
+
+    const scale = 0.85 + ((i * 13) % 9) * 0.08;
+    const baseY = Math.max(bounds.minY - 0.5, s.position.y - Math.max(0.4, (dist - 31) * 0.24));
+
+    dummy.position.set(wx, baseY + 1.2 * scale, wz);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.setScalar(scale);
+    dummy.updateMatrix();
+    pineTrunks.setMatrixAt(pPlaced, dummy.matrix);
+
+    dummy.position.set(wx, baseY + 4.8 * scale, wz);
+    dummy.updateMatrix();
+    pineCrowns.setMatrixAt(pPlaced, dummy.matrix);
+    pPlaced++;
+  }
+
+  let cPlaced = 0;
+  for (let i = 0; i < chaletMax * 3 && cPlaced < chaletMax; i++) {
+    const s = samples[(i * 47 + 19) % samples.length];
+    const side = i % 2 === 0 ? 1 : -1;
+    const dist = 120 + ((i * 41) % 160);
+    const wx = s.position.x + s.right.x * dist * side;
+    const wz = s.position.z + s.right.z * dist * side;
+    if (!isClearOfTrack(samples, wx, wz, 96)) continue;
+
+    const scale = 0.95 + (i % 4) * 0.14;
+    const rotY = (i * 0.75) % (Math.PI * 2);
+    const baseY = bounds.minY - 0.4;
+
+    dummy.position.set(wx, baseY + 2.3 * scale, wz);
+    dummy.rotation.set(0, rotY, 0);
+    dummy.scale.setScalar(scale);
+    dummy.updateMatrix();
+    chaletWalls.setMatrixAt(cPlaced, dummy.matrix);
+
+    dummy.position.set(wx, baseY + 6.1 * scale, wz);
+    dummy.updateMatrix();
+    chaletRoofs.setMatrixAt(cPlaced, dummy.matrix);
+    cPlaced++;
+  }
+
+  spruceTrunks.count = sPlaced;
+  spruceCrowns.count = sPlaced;
+  pineTrunks.count = pPlaced;
+  pineCrowns.count = pPlaced;
+  chaletWalls.count = cPlaced;
+  chaletRoofs.count = cPlaced;
+
+  spruceTrunks.instanceMatrix.needsUpdate = true;
+  spruceCrowns.instanceMatrix.needsUpdate = true;
+  pineTrunks.instanceMatrix.needsUpdate = true;
+  pineCrowns.instanceMatrix.needsUpdate = true;
+  chaletWalls.instanceMatrix.needsUpdate = true;
+  chaletRoofs.instanceMatrix.needsUpdate = true;
+
+  group.add(
+    spruceTrunks,
+    spruceCrowns,
+    pineTrunks,
+    pineCrowns,
+    chaletWalls,
+    chaletRoofs
+  );
+}
+
+function addTracksideLightPoles(group: THREE.Group, samples: TrackSample[], count = 48): void {
   const poleGeo = new THREE.CylinderGeometry(0.12, 0.16, 6.5, 6);
   const poleMat = new THREE.MeshLambertMaterial({ color: 0x94a3b8 });
   const headGeo = new THREE.BoxGeometry(1.1, 0.25, 0.45);

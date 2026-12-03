@@ -25,6 +25,48 @@ export interface PitLaneDef {
   speedLimitKmh: number;
 }
 
+export type TrackEnvironmentTheme = 'imola' | 'spa';
+
+export interface TrackCatalogItem {
+  id: 'imola' | 'spa';
+  name: string;
+  shortName: string;
+  country: string;
+  lengthMeters: number;
+  fullLaps: number;
+  quickLaps: number;
+  drsCount: number;
+  file: string;
+  subtitle: string;
+}
+
+export const TRACK_CATALOG: readonly TrackCatalogItem[] = [
+  {
+    id: 'imola',
+    name: 'Autodromo Internazionale Enzo e Dino Ferrari',
+    shortName: 'IMOLA CIRCUIT',
+    country: 'Italy',
+    lengthMeters: 4904,
+    fullLaps: 63,
+    quickLaps: 21,
+    drsCount: 1,
+    file: 'tracks/imola.json',
+    subtitle: 'Autodromo Internazionale Enzo e Dino Ferrari — IMOLA',
+  },
+  {
+    id: 'spa',
+    name: 'Circuit de Spa-Francorchamps',
+    shortName: 'SPA-FRANCORCHAMPS',
+    country: 'Belgium',
+    lengthMeters: 7004,
+    fullLaps: 44,
+    quickLaps: 15,
+    drsCount: 2,
+    file: 'tracks/spa.json',
+    subtitle: 'Circuit de Spa-Francorchamps — BELGIUM',
+  },
+];
+
 export interface TrackDefinition {
   id: string;
   name: string;
@@ -34,6 +76,8 @@ export interface TrackDefinition {
   lengthMeters: number;
   fullLaps: number;
   quickLaps: number;
+  referenceLapSec?: number;
+  environmentTheme?: TrackEnvironmentTheme;
   sectors: [number, number, number];
   drsZones: DrsZoneDef[];
   pitLane: PitLaneDef;

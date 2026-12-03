@@ -44,6 +44,12 @@ function formatSector(seconds: number | null): string {
   return seconds.toFixed(2);
 }
 
+function formatDelta(deltaSec: number): string {
+  if (Math.abs(deltaSec) < 0.0005) return '±0.000';
+  const sign = deltaSec < 0 ? '-' : '+';
+  return `${sign}${Math.abs(deltaSec).toFixed(3)}`;
+}
+
 const SURFACE_LABEL: Record<SurfaceType, { text: string; cls: string }> = {
   asphalt: { text: 'ASPHALT', cls: 'surface-asphalt' },
   kerb: { text: 'KERB', cls: 'surface-kerb' },
@@ -74,12 +80,15 @@ export class HudController {
   private readonly lapEl = document.getElementById('hud-lap')!;
   private readonly currentLapEl = document.getElementById('hud-current-lap')!;
   private readonly hudLapInvalidEl = document.getElementById('hud-lap-invalid')!;
+  private readonly deltaEl = document.getElementById('hud-delta')!;
+  private readonly predictedLapEl = document.getElementById('hud-predicted-lap')!;
   private readonly bestLapEl = document.getElementById('hud-best-lap')!;
   private readonly lastLapEl = document.getElementById('hud-last-lap')!;
   private readonly s1El = document.getElementById('hud-s1')!;
   private readonly s2El = document.getElementById('hud-s2')!;
   private readonly s3El = document.getElementById('hud-s3')!;
   private readonly surfaceEl = document.getElementById('hud-surface')!;
+  private readonly circuitTitleEl = document.getElementById('hud-circuit-title')!;
   private readonly teamPillEl = document.getElementById('hud-team-pill')!;
 
   private readonly cameraBadgeEl = document.getElementById('hud-camera-badge')!;
@@ -202,6 +211,7 @@ export class HudController {
   private readonly minimapPoints: { x: number; y: number }[] = [];
   private minimapTransform = { minX: 0, minZ: 0, scale: 1, offsetX: 0, offsetY: 0 };
   private sectors: [number, number, number] = [0, 0.33, 0.67];
+  private circuitShortName: string;
 
   private bindings: KeyBindings;
   private gamepadSettings: GamepadSettings;
@@ -234,6 +244,8 @@ export class HudController {
     this.gamepadSettings = cloneGamepadSettings(initialGamepadSettings);
     this.callbacks = callbacks;
     this.sectors = track.definition.sectors;
+    this.circuitShortName = track.definition.shortName;
+    this.circuitTitleEl.textContent = this.circuitShortName;
     this.teamPillEl.textContent = teamShortName;
 
     const rpmContainer = document.getElementById('hud-rpm-leds')!;
@@ -1001,7 +1013,16 @@ export class HudController {
       `<span class="audio-hint">(아무 키나 클릭 시 엔진 사운드 활성화)</span>`;
   }
 
+  /** 서킷 변경 시 HUD 상단 타이틀, 섹터 구분선, 미니맵 경로를 새 트랙으로 갱신한다. */
+  public setTrack(track: TrackSpline): void {
+    this.sectors = track.definition.sectors;
+    this.circuitShortName = track.definition.shortName;
+    this.circuitTitleEl.textContent = this.circuitShortName;
+    this.prepareMinimap(track);
+  }
+
   private prepareMinimap(track: TrackSpline): void {
+    this.minimapPoints.length = 0;
     const w = this.minimapCanvas.width;
     const h = this.minimapCanvas.height;
     const pad = 16;
@@ -1060,13 +1081,13 @@ export class HudController {
 
     // 일시정지 메뉴 내 현재 세션 표시 및 재시작 버튼 문구 동기화
     if (!isQuick) {
-      this.pauseSubtitleEl.textContent = 'TIME TRIAL · IMOLA CIRCUIT';
+      this.pauseSubtitleEl.textContent = `TIME TRIAL · ${this.circuitShortName}`;
       this.pauseRestartLabelEl.textContent = '타임 트라이얼 재시작';
     } else if (snapshot.phase === 'QUALIFYING') {
-      this.pauseSubtitleEl.textContent = 'QUICK RACE · ONE-SHOT QUALIFYING';
+      this.pauseSubtitleEl.textContent = `QUICK RACE · ${this.circuitShortName} · QUALI`;
       this.pauseRestartLabelEl.textContent = '퀄리파잉 재시작';
     } else {
-      this.pauseSubtitleEl.textContent = `QUICK RACE · LAP ${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`;
+      this.pauseSubtitleEl.textContent = `QUICK RACE · ${this.circuitShortName} · LAP ${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`;
       this.pauseRestartLabelEl.textContent = '본 레이스 재시작';
     }
 
@@ -1080,6 +1101,26 @@ export class HudController {
     this.currentLapEl.classList.toggle('invalid-lap-time', showInvalid);
     this.bestLapEl.textContent = car.bestLapTime !== null ? formatTime(car.bestLapTime) : '--:--.---';
     this.lastLapEl.textContent = car.lastLapTime !== null ? formatTime(car.lastLapTime) : '--:--.---';
+
+    const deltaSec = snapshot.playerLiveDeltaSec;
+    const predictedSec = snapshot.playerPredictedLapSec;
+    if (deltaSec !== null && predictedSec !== null) {
+      const toneCls =
+        deltaSec <= -0.005
+          ? 'delta-faster'
+          : deltaSec >= 0.005
+            ? 'delta-slower'
+            : 'delta-neutral';
+      this.deltaEl.textContent = formatDelta(deltaSec);
+      this.deltaEl.className = `delta-badge mono ${toneCls}`;
+      this.predictedLapEl.textContent = formatTime(predictedSec);
+      this.predictedLapEl.className = `value mono ${toneCls}`;
+    } else {
+      this.deltaEl.textContent = '--.---';
+      this.deltaEl.className = 'delta-badge mono delta-neutral';
+      this.predictedLapEl.textContent = '--:--.---';
+      this.predictedLapEl.className = 'value mono delta-neutral';
+    }
 
     this.updateSectorPill(
       this.s1El,
@@ -1289,7 +1330,7 @@ export class HudController {
   private openSummaryModal(snapshot: SessionSnapshot): void {
     this.lastSummaryPhase = snapshot.phase;
     const isQuali = snapshot.phase === 'QUALI_RESULTS';
-    this.summarySubtitleEl.textContent = `IMOLA CIRCUIT · ${snapshot.racers.length} CARS · ${snapshot.difficulty.toUpperCase()}`;
+    this.summarySubtitleEl.textContent = `${this.circuitShortName} · ${snapshot.racers.length} CARS · ${snapshot.difficulty.toUpperCase()}`;
     this.summaryTitleEl.textContent = isQuali
       ? 'ONE-SHOT QUALIFYING GRID'
       : `QUICK RACE RESULTS (${snapshot.raceLaps} LAPS)`;

@@ -35,12 +35,11 @@ function getTeamSpeedProfile(track: TrackSpline, team: TeamDef): Float64Array {
 
   const n = track.samples.length;
   const ds = track.totalLength / n;
-  const cornMult = 1 + (team.carStats.cornering - 90) * 0.016;
-  const brkMult = 1 + (team.carStats.braking - 90) * 0.017;
-  const topMult = 1 + (team.carStats.topSpeed - 90) * 0.011;
+  const cornMult = 1 + (team.carStats.cornering - 90) * 0.025;
+  const brkMult = 1 + (team.carStats.braking - 90) * 0.028;
+  const topMult = 1 + (team.carStats.topSpeed - 90) * 0.015;
 
   const vProfile = new Float64Array(n);
-  const maxLat = 21.5 * cornMult;
   const maxStraight = 91.5 * topMult;
 
   for (let i = 0; i < n; i++) {
@@ -49,10 +48,18 @@ function getTeamSpeedProfile(track: TrackSpline, team: TeamDef): Float64Array {
       const c = Math.abs(track.samples[(i + k + n) % n].curvature);
       if (c > maxCurv) maxCurv = c;
     }
-    vProfile[i] = Math.min(maxStraight, Math.sqrt(maxLat / Math.max(maxCurv, 1e-4)));
+    // TrackSpline.curvature의 2*ds 기준 오차(0.5배 스케일)를 보정하고 상향된 고다운포스 횡그립 한계에 맞춰 목표 속도 산출
+    const trueCurv = Math.max(maxCurv * 2.0, 1e-4);
+    let vEst = Math.min(maxStraight, Math.sqrt((34.5 * cornMult) / trueCurv));
+    for (let it = 0; it < 2; it++) {
+      const sr = Math.min(1, vEst / 93);
+      const aiLat = (33.5 + 23.8 * Math.pow(sr, 1.25)) * cornMult;
+      vEst = Math.min(maxStraight, Math.sqrt(aiLat / trueCurv));
+    }
+    vProfile[i] = vEst;
   }
 
-  const aBrake = 25.5 * brkMult;
+  const aBrake = 29.5 * brkMult;
   for (let pass = 0; pass < 2; pass++) {
     for (let i = n - 1; i >= 0; i--) {
       const vNext = vProfile[(i + 1) % n];
@@ -376,14 +383,23 @@ export class AiDriver {
     while (yawErr > Math.PI) yawErr -= Math.PI * 2;
     while (yawErr < -Math.PI) yawErr += Math.PI * 2;
 
-    const steerGain = hasBlockerAhead && minBlockerDist < 16 ? 3.2 : 2.75;
-    const steer = Math.max(-1, Math.min(1, -yawErr * steerGain));
+    // 물리 엔진의 속도별 조향 한계가 제거되었으므로, AI는 고속에서 최적 슬립각을 유지하도록 자체 조향 게인을 조절한다.
+    const aiSpeedScale = Math.min(
+      1.0,
+      (3.2 * 64) / Math.max(25, self.speedMps * self.speedMps) + 0.36
+    );
+    const steerGain = (hasBlockerAhead && minBlockerDist < 16 ? 3.5 : 3.0) * aiSpeedScale;
+    const yawDamp = 0.08 * aiSpeedScale;
+    const steer = Math.max(-1, Math.min(1, -yawErr * steerGain + self.yawRate * yawDamp));
 
     // 6. 난이도별 목표 속도 및 부드러운 가감속 제어 (울컥거림 방지)
     const diffPace = AI_DIFFICULTY_PACE[difficulty] * this.driverPaceMod;
     const yellowMult = hazardAheadSlowdown ? 0.88 : 1.0;
-    const speedLookIdx = (self.splineIndex + 6) % n;
-    let vTarget = this.speedProfile[speedLookIdx] * diffPace * yellowMult;
+    // 현재 위치와 전방 브레이킹 구간 중 가장 낮은 목표 속도를 사용해 코너 에이펙스 전 조기 가속(언더스티어 이탈)을 방지한다
+    const vCur = this.speedProfile[self.splineIndex];
+    const vMid = this.speedProfile[(self.splineIndex + 3) % n];
+    const vFar = this.speedProfile[(self.splineIndex + 6) % n];
+    let vTarget = Math.min(vCur, vMid, vFar) * diffPace * yellowMult;
 
     if (trafficSpeedCap < vTarget) {
       vTarget = trafficSpeedCap;

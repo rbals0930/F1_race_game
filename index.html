@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>APEX GP — IMOLA 3D F1 Simcade</title>
+    <title>APEX GP — 3D F1 Simcade</title>
   </head>
   <body>
     <div id="app">
@@ -17,7 +17,7 @@
             <div class="brand-header">
               <span class="brand-tag">SIMCADE F1 · WEB 3D</span>
               <h1 class="brand-title">APEX <span>GP</span></h1>
-              <p class="brand-sub">Autodromo Internazionale Enzo e Dino Ferrari — IMOLA</p>
+              <p class="brand-sub" id="brand-circuit-sub">World Championship · 11 Teams · Multi-Circuit</p>
             </div>
 
             <div class="selected-banner" id="lobby-selected-banner">
@@ -67,13 +67,18 @@
               </div>
             </div>
 
+            <div class="circuit-picker-box solo-circuit-picker">
+              <span class="label">CIRCUIT SELECTION</span>
+              <div class="circuit-pills" id="solo-circuit-pills"></div>
+            </div>
+
             <div class="solo-cards">
               <button type="button" class="menu-btn" id="btn-solo-timetrial">
                 <div class="menu-btn-head">
                   <span class="menu-btn-title">개인 랩타임 (TIME TRIAL)</span>
                   <span class="live-badge">PLAYABLE</span>
                 </div>
-                <span class="menu-btn-desc">Imola 서킷 단독 주행 · S1/S2/S3 및 베스트 랩 기록</span>
+                <span class="menu-btn-desc" id="solo-tt-desc">Imola 서킷 단독 주행 · S1/S2/S3 및 베스트 랩 기록</span>
               </button>
 
               <div class="quick-race-card">
@@ -96,8 +101,8 @@
                   <div class="opt-group">
                     <span class="opt-label">레이스 길이</span>
                     <div class="opt-pills" id="quick-laps-pills">
-                      <button type="button" class="opt-pill active" data-laps="21">21랩 (1/3)</button>
-                      <button type="button" class="opt-pill" data-laps="5">5랩 (단축)</button>
+                      <button type="button" class="opt-pill active" id="quick-laps-main" data-laps-mode="third">21랩 (1/3)</button>
+                      <button type="button" class="opt-pill" data-laps-mode="short">5랩 (단축)</button>
                     </div>
                   </div>
                 </div>
@@ -108,7 +113,7 @@
                   <span class="menu-btn-title">AI 풀 레이스 (FULL RACE)</span>
                   <span class="soon-badge">Phase 3 예정</span>
                 </div>
-                <span class="menu-btn-desc">Q1/Q2/Q3 → 63랩 · S/M/H 타이어 피트스톱 · 풀 플래그</span>
+                <span class="menu-btn-desc" id="solo-full-desc">Q1/Q2/Q3 → 63랩 · S/M/H 타이어 피트스톱 · 풀 플래그</span>
               </button>
             </div>
           </div>
@@ -155,7 +160,7 @@
 
                 <div class="garage-actions">
                   <button type="button" class="hud-btn" id="btn-garage-confirm">선택 완료 · 로비</button>
-                  <button type="button" class="hud-btn active" id="btn-garage-race">바로 랩타임 시작 →</button>
+                  <button type="button" class="hud-btn active" id="btn-garage-race">서킷 선택 · 출발 →</button>
                 </div>
               </div>
             </div>
@@ -172,7 +177,7 @@
         <div class="hud-panel hud-top-left">
           <div class="circuit-header">
             <span class="badge-live">LIVE</span>
-            <span class="circuit-title">IMOLA CIRCUIT</span>
+            <span class="circuit-title" id="hud-circuit-title">IMOLA CIRCUIT</span>
             <span class="team-pill" id="hud-team-pill">PAPAYA APEX</span>
           </div>
 
@@ -187,6 +192,17 @@
                 <span class="lap-invalid-badge hidden" id="hud-lap-invalid">INVALID</span>
               </div>
               <span class="value mono" id="hud-current-lap">0:00.000</span>
+            </div>
+          </div>
+
+          <div class="delta-row">
+            <div class="delta-box">
+              <span class="label">DELTA</span>
+              <span class="delta-badge mono delta-neutral" id="hud-delta">--.---</span>
+            </div>
+            <div class="predicted-box">
+              <span class="label">EST. LAP</span>
+              <span class="value mono delta-neutral" id="hud-predicted-lap">--:--.---</span>
             </div>
           </div>
 
