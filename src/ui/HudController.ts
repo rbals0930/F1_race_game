@@ -100,7 +100,6 @@ export class HudController {
   private readonly currentLapEl = document.getElementById('hud-current-lap')!;
   private readonly hudLapInvalidEl = document.getElementById('hud-lap-invalid')!;
   private readonly deltaEl = document.getElementById('hud-delta')!;
-  private readonly predictedLapEl = document.getElementById('hud-predicted-lap')!;
   private readonly bestLapEl = document.getElementById('hud-best-lap')!;
   private readonly lastLapEl = document.getElementById('hud-last-lap')!;
   private readonly s1El = document.getElementById('hud-s1')!;
@@ -1234,8 +1233,7 @@ export class HudController {
     this.lastLapEl.textContent = car.lastLapTime !== null ? formatTime(car.lastLapTime) : '--:--.---';
 
     const deltaSec = snapshot.playerLiveDeltaSec;
-    const predictedSec = snapshot.playerPredictedLapSec;
-    if (deltaSec !== null && predictedSec !== null) {
+    if (deltaSec !== null) {
       const toneCls =
         deltaSec <= -0.005
           ? 'delta-faster'
@@ -1244,13 +1242,9 @@ export class HudController {
             : 'delta-neutral';
       this.deltaEl.textContent = formatDelta(deltaSec);
       this.deltaEl.className = `delta-badge mono ${toneCls}`;
-      this.predictedLapEl.textContent = formatTime(predictedSec);
-      this.predictedLapEl.className = `value mono ${toneCls}`;
     } else {
       this.deltaEl.textContent = '--.---';
       this.deltaEl.className = 'delta-badge mono delta-neutral';
-      this.predictedLapEl.textContent = '--:--.---';
-      this.predictedLapEl.className = 'value mono delta-neutral';
     }
 
     this.updateSectorPill(
