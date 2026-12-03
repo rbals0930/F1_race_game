@@ -203,12 +203,8 @@
 
       <!-- In-Game HUD (hidden until entering race) -->
       <div id="hud" class="hidden">
-        <!-- 5방향(좌·우 측면, 하단 후미, 좌하단·우하단 후측방) 근접 차량 화면 가장자리 반투명 경고 글로우 -->
-        <div class="edge-proximity edge-left" id="hud-edge-left"></div>
-        <div class="edge-proximity edge-right" id="hud-edge-right"></div>
-        <div class="edge-proximity edge-rear" id="hud-edge-rear"></div>
-        <div class="edge-proximity edge-rear-left" id="hud-edge-rear-left"></div>
-        <div class="edge-proximity edge-rear-right" id="hud-edge-rear-right"></div>
+        <!-- 측방·후측방·후방 근접 차량 연속 가장자리 반투명 경고 글로우 캔버스 -->
+        <canvas class="edge-proximity-canvas" id="hud-edge-proximity-canvas" width="360" height="210"></canvas>
 
         <!-- Top-Left: Circuit, Lap & Sector Timings -->
         <div class="hud-panel hud-top-left">

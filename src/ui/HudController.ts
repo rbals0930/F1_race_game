@@ -143,11 +143,10 @@ export class HudController {
   private readonly radarWrapEl = document.getElementById('hud-proximity-radar-wrap')!;
   private readonly radarCanvas = document.getElementById('hud-proximity-radar') as HTMLCanvasElement;
   private readonly radarCtx = this.radarCanvas.getContext('2d')!;
-  private readonly edgeLeftEl = document.getElementById('hud-edge-left')!;
-  private readonly edgeRightEl = document.getElementById('hud-edge-right')!;
-  private readonly edgeRearEl = document.getElementById('hud-edge-rear')!;
-  private readonly edgeRearLeftEl = document.getElementById('hud-edge-rear-left')!;
-  private readonly edgeRearRightEl = document.getElementById('hud-edge-rear-right')!;
+  private readonly edgeCanvas = document.getElementById(
+    'hud-edge-proximity-canvas'
+  ) as HTMLCanvasElement;
+  private readonly edgeCtx = this.edgeCanvas.getContext('2d')!;
   // 풀 레이스 피트스톱 오버레이 및 우측 상단 피트 전략 컨트롤
   private readonly pitOverlayEl = document.getElementById('hud-pit-overlay')!;
   private readonly pitStageEl = document.getElementById('hud-pit-stage')!;
@@ -1416,89 +1415,100 @@ export class HudController {
     this.drawMinimap(snapshot);
   }
 
-  /** 5방향(좌·우 측면, 하단 후미, 좌하단·우하단 후측방) 주변 차량 거리에 따라 화면 가장자리 반투명 색상 글로우를 갱신한다. */
+  /** 측방·후측방·후방 주변 차량의 연속 방위각을 화면 테두리에 투영해 끊김 없는 반투명 글로우로 렌더링한다. */
   private updateEdgeProximityIndicators(snapshot: SessionSnapshot): void {
+    const ctx = this.edgeCtx;
+    const w = this.edgeCanvas.width;
+    const h = this.edgeCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
     const active =
       (snapshot.mode === 'QUICK_RACE' || snapshot.mode === 'FULL_RACE') &&
       snapshot.phase === 'RACING' &&
       snapshot.player.pit.stage === 'NONE';
+    if (!active || snapshot.proximityBlips.length === 0) return;
 
-    if (!active || snapshot.proximityBlips.length === 0) {
-      this.edgeLeftEl.style.opacity = '0';
-      this.edgeRightEl.style.opacity = '0';
-      this.edgeRearEl.style.opacity = '0';
-      this.edgeRearLeftEl.style.opacity = '0';
-      this.edgeRearRightEl.style.opacity = '0';
-      return;
-    }
+    const cx = w * 0.5;
+    const cy = h * 0.5;
 
-    let leftDist = Infinity;
-    let leftOverlap = false;
-    let rightDist = Infinity;
-    let rightOverlap = false;
-    let rearDist = Infinity;
-    let rearLeftDist = Infinity;
-    let rearRightDist = Infinity;
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
 
     for (const b of snapshot.proximityBlips) {
-      // 1) 좌·우 측면: 차체 옆(-6.0m ~ +7.5m)
-      if (b.aheadM >= -6.0 && b.aheadM <= 7.5) {
-        const effDist = Math.hypot(Math.abs(b.rightM), Math.max(0, Math.abs(b.aheadM) - 2.6));
-        if (b.rightM < -0.75) {
-          if (effDist < leftDist) leftDist = effDist;
-          if (b.isOverlap) leftOverlap = true;
-        } else if (b.rightM > 0.75) {
-          if (effDist < rightDist) rightDist = effDist;
-          if (b.isOverlap) rightOverlap = true;
-        }
+      // 전방 시야를 가리지 않도록 순수 전방 차량은 제외하고 측방·후측방·후방만 표시
+      if (b.aheadM > 7.5 || b.aheadM < -22.5) continue;
+      if (b.aheadM > 2.8 && Math.abs(b.rightM) < 1.8) continue;
+
+      // 차체 실제 간격(m) 산출 및 방향별 최대 감지 거리
+      const latGap = Math.max(0, Math.abs(b.rightM) - 1.1);
+      const longGap = Math.max(0, Math.abs(b.aheadM) - 2.6);
+      const effDist = Math.hypot(latGap, longGap);
+      const maxRange = b.aheadM < -2.0 ? 19.5 : 13.0;
+      if (effDist > maxRange) continue;
+
+      const closeness = Math.max(0, Math.min(1, 1 - effDist / maxRange));
+      // 전방(+aheadM)으로 치우칠수록 부드럽게 페이드아웃해 상단 진입 시 끊김 방지
+      const frontFade =
+        b.aheadM > 3.0 ? Math.max(0, Math.min(1, (7.5 - b.aheadM) / 4.5)) : 1.0;
+      const intensity = Math.max(0, Math.min(1, closeness * frontFade));
+      if (intensity <= 0.02) continue;
+
+      // 연속 방위 벡터(우측=+X, 후방=+Y)를 화면 테두리(좌·하·우 U자 경계)에 정확히 투영
+      const vx = b.rightM;
+      const vy = -b.aheadM;
+      const vLen = Math.hypot(vx, vy);
+      if (vLen < 1e-3) continue;
+      const dx = vx / vLen;
+      const dy = vy / vLen;
+
+      // 중심(cx, cy)에서 좌/우(x=0, w) 또는 하단(y=h) 경계까지의 최소 레이 교점 계산
+      let tEdge = Infinity;
+      if (Math.abs(dx) > 1e-4) {
+        const tx = dx > 0 ? (w - cx) / dx : (0 - cx) / dx;
+        if (tx > 0 && tx < tEdge) tEdge = tx;
       }
-      // 2) 좌하단·우하단 후측방(사각지대 코너): 후방 -2.5m ~ -19m, 측면 1.2m ~ 12.5m
-      if (b.aheadM <= -2.5 && b.aheadM >= -19.0) {
-        const diagDist = Math.hypot(Math.abs(b.rightM), Math.max(0, Math.abs(b.aheadM) - 2.6));
-        if (b.rightM <= -1.2 && b.rightM >= -12.5) {
-          if (diagDist < rearLeftDist) rearLeftDist = diagDist;
-        } else if (b.rightM >= 1.2 && b.rightM <= 12.5) {
-          if (diagDist < rearRightDist) rearRightDist = diagDist;
-        }
+      if (dy > 1e-4) {
+        const ty = (h - cy) / dy;
+        if (ty > 0 && ty < tEdge) tEdge = ty;
       }
-      // 3) 정후미(하단 중앙): 후방 -2.0m ~ -22.0m, 횡방향 ±4.8m 이내
-      if (b.aheadM < -2.0 && Math.abs(b.rightM) <= 4.8) {
-        const gapM = Math.max(0, Math.abs(b.aheadM) - 2.6);
-        if (gapM < rearDist) rearDist = gapM;
+      if (!Number.isFinite(tEdge)) continue;
+
+      const ex = Math.max(0, Math.min(w, cx + dx * tEdge));
+      const ey = Math.max(h * 0.2, Math.min(h, cy + dy * tEdge));
+
+      // 거리별 연속 RGB 색상 보간: 노랑(250,204,21) -> 주황(249,115,22) -> 빨강(239,68,68)
+      const danger = b.isOverlap ? Math.max(0.85, intensity) : intensity;
+      let r: number;
+      let g: number;
+      let bl: number;
+      if (danger < 0.5) {
+        const u = danger / 0.5;
+        r = Math.round(250 + (249 - 250) * u);
+        g = Math.round(204 + (115 - 204) * u);
+        bl = Math.round(21 + (22 - 21) * u);
+      } else {
+        const u = (danger - 0.5) / 0.5;
+        r = Math.round(249 + (239 - 249) * u);
+        g = Math.round(115 + (68 - 115) * u);
+        bl = Math.round(22 + (68 - 22) * u);
       }
+
+      const alphaCore = 0.16 + danger * 0.44;
+      const alphaMid = alphaCore * 0.36;
+      const radius = 58 + danger * 44;
+
+      const grad = ctx.createRadialGradient(ex, ey, 0, ex, ey, radius);
+      grad.addColorStop(0, `rgba(${r}, ${g}, ${bl}, ${alphaCore.toFixed(3)})`);
+      grad.addColorStop(0.45, `rgba(${r}, ${g}, ${bl}, ${alphaMid.toFixed(3)})`);
+      grad.addColorStop(1, `rgba(${r}, ${g}, ${bl}, 0)`);
+
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(ex, ey, radius, 0, Math.PI * 2);
+      ctx.fill();
     }
 
-    const applyEdge = (
-      el: HTMLElement,
-      dist: number,
-      maxRange: number,
-      isOverlap: boolean
-    ): void => {
-      if (!Number.isFinite(dist) || dist > maxRange) {
-        el.style.opacity = '0';
-        return;
-      }
-      const closeness = Math.max(0, Math.min(1, 1 - dist / maxRange));
-      if (isOverlap || dist <= 3.6) {
-        el.style.setProperty('--edge-color', 'rgba(239, 68, 68, 0.72)');
-        el.style.setProperty('--edge-mid', 'rgba(239, 68, 68, 0.24)');
-        el.style.opacity = (0.42 + closeness * 0.36).toFixed(2);
-      } else if (dist <= 8.5) {
-        el.style.setProperty('--edge-color', 'rgba(249, 115, 22, 0.62)');
-        el.style.setProperty('--edge-mid', 'rgba(249, 115, 22, 0.2)');
-        el.style.opacity = (0.24 + closeness * 0.28).toFixed(2);
-      } else {
-        el.style.setProperty('--edge-color', 'rgba(250, 204, 21, 0.5)');
-        el.style.setProperty('--edge-mid', 'rgba(250, 204, 21, 0.14)');
-        el.style.opacity = (0.12 + closeness * 0.2).toFixed(2);
-      }
-    };
-
-    applyEdge(this.edgeLeftEl, leftDist, 12.5, leftOverlap);
-    applyEdge(this.edgeRightEl, rightDist, 12.5, rightOverlap);
-    applyEdge(this.edgeRearEl, rearDist, 19.0, false);
-    applyEdge(this.edgeRearLeftEl, rearLeftDist, 17.0, false);
-    applyEdge(this.edgeRearRightEl, rearRightDist, 17.0, false);
+    ctx.restore();
   }
 
   /** 풀 레이스 4단계 피트스톱 진행 오버레이(진입 -> 정차 -> 타이어 교체 -> 출발)를 갱신한다. */

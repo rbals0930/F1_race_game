@@ -1715,78 +1715,14 @@ body,
   );
 }
 
-/* 5방향(좌·우 측면, 하단 후미, 좌하단·우하단 후측방) 반투명 근접 차량 경고 글로우 */
-.edge-proximity {
+/* 측방·후측방·후방 연속 가장자리 근접 경고 글로우 캔버스 */
+.edge-proximity-canvas {
   position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   pointer-events: none;
   z-index: 9;
-  opacity: 0;
-  transition: opacity 0.12s ease;
-}
-
-.edge-proximity.edge-left {
-  left: 0;
-  top: 12%;
-  width: 118px;
-  height: 76%;
-  background: linear-gradient(
-    90deg,
-    var(--edge-color, rgba(250, 204, 21, 0.5)) 0%,
-    var(--edge-mid, rgba(250, 204, 21, 0.18)) 42%,
-    rgba(0, 0, 0, 0) 100%
-  );
-}
-
-.edge-proximity.edge-right {
-  right: 0;
-  top: 12%;
-  width: 118px;
-  height: 76%;
-  background: linear-gradient(
-    270deg,
-    var(--edge-color, rgba(250, 204, 21, 0.5)) 0%,
-    var(--edge-mid, rgba(250, 204, 21, 0.18)) 42%,
-    rgba(0, 0, 0, 0) 100%
-  );
-}
-
-.edge-proximity.edge-rear {
-  bottom: 0;
-  left: 16%;
-  width: 68%;
-  height: 96px;
-  background: linear-gradient(
-    0deg,
-    var(--edge-color, rgba(250, 204, 21, 0.5)) 0%,
-    var(--edge-mid, rgba(250, 204, 21, 0.18)) 45%,
-    rgba(0, 0, 0, 0) 100%
-  );
-}
-
-.edge-proximity.edge-rear-left {
-  left: 0;
-  bottom: 0;
-  width: 260px;
-  height: 210px;
-  background: radial-gradient(
-    ellipse at 0% 100%,
-    var(--edge-color, rgba(250, 204, 21, 0.55)) 0%,
-    var(--edge-mid, rgba(250, 204, 21, 0.2)) 42%,
-    rgba(0, 0, 0, 0) 74%
-  );
-}
-
-.edge-proximity.edge-rear-right {
-  right: 0;
-  bottom: 0;
-  width: 260px;
-  height: 210px;
-  background: radial-gradient(
-    ellipse at 100% 100%,
-    var(--edge-color, rgba(250, 204, 21, 0.55)) 0%,
-    var(--edge-mid, rgba(250, 204, 21, 0.2)) 42%,
-    rgba(0, 0, 0, 0) 74%
-  );
 }
 
 /* 우측 상단 미니맵 하단 피트 전략 패널 */
