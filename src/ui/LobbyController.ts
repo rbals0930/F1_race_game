@@ -1,8 +1,10 @@
 import type { AiDifficulty } from '../ai/AiDriver';
+import type { TireCompound } from '../physics/CarPhysics';
 import type { TeamDef, TeamDriverDef, TrackCatalogItem } from '../track/types';
 
 export type ScreenMode = 'lobby' | 'solo' | 'garage' | 'race';
 export type QuickLapsMode = 'third' | 'short';
+export type FullLapsMode = 'full' | 'half' | 'short';
 
 export interface LobbyCallbacks {
   onSelectionChanged: (team: TeamDef, driver: TeamDriverDef) => void;
@@ -10,6 +12,11 @@ export interface LobbyCallbacks {
   onScreenModeChanged: (mode: ScreenMode) => void;
   onStartTimeTrial: () => void;
   onStartQuickRace: (difficulty: AiDifficulty, raceLaps: number) => void;
+  onStartFullRace: (
+    difficulty: AiDifficulty,
+    raceLaps: number,
+    startCompound: TireCompound
+  ) => void;
   onOpenSettings: () => void;
   isSettingsOpen: () => boolean;
 }
@@ -40,6 +47,8 @@ export class LobbyController {
   private readonly soloTtDescEl = document.getElementById('solo-tt-desc')!;
   private readonly soloFullDescEl = document.getElementById('solo-full-desc')!;
   private readonly quickLapsMainBtn = document.getElementById('quick-laps-main')!;
+  private readonly fullLapsMainBtn = document.getElementById('full-laps-main')!;
+  private readonly fullLapsHalfBtn = document.getElementById('full-laps-half')!;
 
   private readonly garageTeamListEl = document.getElementById('garage-team-list')!;
   private readonly garageSwatchPrimaryEl = document.getElementById('garage-swatch-primary')!;
@@ -58,6 +67,9 @@ export class LobbyController {
   private selectedDriverIndex = 0;
   private quickDifficulty: AiDifficulty = 'normal';
   private quickLapsMode: QuickLapsMode = 'third';
+  private fullDifficulty: AiDifficulty = 'normal';
+  private fullLapsMode: FullLapsMode = 'full';
+  private fullStartCompound: TireCompound = 'medium';
   private toastTimer: number | null = null;
 
   constructor(
@@ -107,6 +119,8 @@ export class LobbyController {
     this.soloTtDescEl.textContent = `${activeTrack.shortName} 서킷 단독 주행 · S1/S2/S3 및 베스트 랩 기록`;
     this.soloFullDescEl.textContent = `Q1/Q2/Q3 → ${activeTrack.fullLaps}랩 · S/M/H 타이어 피트스톱 · 풀 플래그`;
     this.quickLapsMainBtn.textContent = `${activeTrack.quickLaps}랩 (1/3)`;
+    this.fullLapsMainBtn.textContent = `${activeTrack.fullLaps}랩 (풀)`;
+    this.fullLapsHalfBtn.textContent = `${Math.max(15, Math.round(activeTrack.fullLaps * 0.5))}랩 (1/2)`;
 
     this.soloCircuitPillsEl.innerHTML = '';
     for (const track of this.tracks) {
@@ -132,6 +146,13 @@ export class LobbyController {
 
   private getResolvedQuickLaps(): number {
     return this.quickLapsMode === 'short' ? 5 : this.getSelectedTrack().quickLaps;
+  }
+
+  private getResolvedFullLaps(): number {
+    const full = this.getSelectedTrack().fullLaps;
+    if (this.fullLapsMode === 'short') return 12;
+    if (this.fullLapsMode === 'half') return Math.max(15, Math.round(full * 0.5));
+    return full;
   }
 
   private restoreQuickPrefs(): void {
@@ -175,6 +196,15 @@ export class LobbyController {
     });
     document.querySelectorAll<HTMLButtonElement>('#quick-laps-pills .opt-pill').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.lapsMode === this.quickLapsMode);
+    });
+    document.querySelectorAll<HTMLButtonElement>('#full-diff-pills .opt-pill').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.diff === this.fullDifficulty);
+    });
+    document.querySelectorAll<HTMLButtonElement>('#full-laps-pills .opt-pill').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.fullLaps === this.fullLapsMode);
+    });
+    document.querySelectorAll<HTMLButtonElement>('#full-tire-pills .opt-pill').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tire === this.fullStartCompound);
     });
   }
 
@@ -277,8 +307,38 @@ export class LobbyController {
       });
     });
     document.getElementById('btn-solo-full')!.addEventListener('click', () => {
-      const track = this.getSelectedTrack();
-      this.showToast(`AI 풀 레이스 (Q1~Q3 · 피트스톱 · ${track.fullLaps}랩)는 Phase 3에서 구현 예정입니다.`);
+      this.callbacks.onStartFullRace(
+        this.fullDifficulty,
+        this.getResolvedFullLaps(),
+        this.fullStartCompound
+      );
+    });
+    document.querySelectorAll<HTMLButtonElement>('#full-diff-pills .opt-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const diff = btn.dataset.diff as AiDifficulty | undefined;
+        if (diff === 'easy' || diff === 'normal' || diff === 'hard') {
+          this.fullDifficulty = diff;
+          this.renderQuickPrefs();
+        }
+      });
+    });
+    document.querySelectorAll<HTMLButtonElement>('#full-laps-pills .opt-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.fullLaps as FullLapsMode | undefined;
+        if (mode === 'full' || mode === 'half' || mode === 'short') {
+          this.fullLapsMode = mode;
+          this.renderQuickPrefs();
+        }
+      });
+    });
+    document.querySelectorAll<HTMLButtonElement>('#full-tire-pills .opt-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tire = btn.dataset.tire as TireCompound | undefined;
+        if (tire === 'soft' || tire === 'medium' || tire === 'hard') {
+          this.fullStartCompound = tire;
+          this.renderQuickPrefs();
+        }
+      });
     });
 
     // Garage

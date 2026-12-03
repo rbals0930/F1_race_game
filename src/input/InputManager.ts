@@ -23,6 +23,8 @@ export interface ControlInput {
   lineTogglePressed: boolean;
   gearModeTogglePressed: boolean;
   resetPressed: boolean;
+  pitTirePressed?: boolean;
+  pitBoxPressed?: boolean;
   pausePressed: boolean;
   activeDevice: 'keyboard' | 'gamepad';
   anyInputTriggered: boolean;
@@ -75,6 +77,8 @@ export class InputManager {
     lineToggle: false,
     gearModeToggle: false,
     reset: false,
+    pitTire: false,
+    pitBox: false,
     pause: false,
     anyKey: false,
   };
@@ -459,6 +463,8 @@ export class InputManager {
       if (code === this.bindings.brakingLine) this.queuedActions.lineToggle = true;
       if (code === this.bindings.gearMode) this.queuedActions.gearModeToggle = true;
       if (code === this.bindings.reset) this.queuedActions.reset = true;
+      if (code === this.bindings.pitTire) this.queuedActions.pitTire = true;
+      if (code === this.bindings.pitBox) this.queuedActions.pitBox = true;
       if (code === this.bindings.shiftUp) this.queuedActions.shiftUp = true;
       if (code === this.bindings.shiftDown) this.queuedActions.shiftDown = true;
     }
@@ -538,6 +544,8 @@ export class InputManager {
       if (pressedJustNow(gb.camera)) this.queuedActions.cameraToggle = true;
       if (pressedJustNow(gb.brakingLine)) this.queuedActions.lineToggle = true;
       if (pressedJustNow(gb.reset)) this.queuedActions.reset = true;
+      if (pressedJustNow(gb.pitTire)) this.queuedActions.pitTire = true;
+      if (pressedJustNow(gb.pitBox)) this.queuedActions.pitBox = true;
       if (pressedJustNow(gb.shiftUp)) this.queuedActions.shiftUp = true;
       if (pressedJustNow(gb.shiftDown)) this.queuedActions.shiftDown = true;
       if (pressedJustNow(gb.gearMode)) this.queuedActions.gearModeToggle = true;
@@ -645,6 +653,8 @@ export class InputManager {
       lineTogglePressed: this.queuedActions.lineToggle,
       gearModeTogglePressed: this.queuedActions.gearModeToggle,
       resetPressed: this.queuedActions.reset,
+      pitTirePressed: this.queuedActions.pitTire,
+      pitBoxPressed: this.queuedActions.pitBox,
       pausePressed: this.queuedActions.pause,
       activeDevice: this.activeDevice,
       anyInputTriggered: this.queuedActions.anyKey,
@@ -656,6 +666,8 @@ export class InputManager {
     this.queuedActions.lineToggle = false;
     this.queuedActions.gearModeToggle = false;
     this.queuedActions.reset = false;
+    this.queuedActions.pitTire = false;
+    this.queuedActions.pitBox = false;
     this.queuedActions.pause = false;
     this.queuedActions.anyKey = false;
 

@@ -1,4 +1,8 @@
 import {
+  DEFAULT_AUDIO_VOLUMES,
+  type AudioVolumeSettings,
+} from '../audio/AudioEngine';
+import {
   DEFAULT_DRIVING_ASSIST,
   DRIVING_ASSIST_DESCRIPTIONS,
   saveDrivingAssist,
@@ -27,6 +31,10 @@ import {
   type KeyAction,
   type KeyBindings,
 } from '../input/KeyBindings';
+import {
+  TIRE_COMPOUND_SPECS,
+  type TireCompound,
+} from '../physics/CarPhysics';
 import type {
   PracticeLapRecord,
   RaceRacer,
@@ -74,9 +82,13 @@ export interface HudCallbacks {
   onSkipQualifying: () => void;
   onStartMainRace: () => void;
   onReplayQuickRace: () => void;
+  onTogglePitRequest: () => void;
+  onSelectNextPitCompound: (compound: TireCompound) => void;
   onBindingsChanged: (bindings: KeyBindings) => void;
   onGamepadSettingsChanged: (settings: GamepadSettings) => void;
   onDrivingAssistChanged: (level: DrivingAssistLevel) => void;
+  onAudioVolumesChanged: (volumes: AudioVolumeSettings) => void;
+  onTestAudio: () => void;
   onTestRumble: () => void;
   onPauseStateChanged: (paused: boolean) => void;
   isSettingsShortcutAllowed: () => boolean;
@@ -114,6 +126,7 @@ export class HudController {
   private readonly rcSessionEl = document.getElementById('hud-rc-session')!;
   private readonly rcPosEl = document.getElementById('hud-rc-pos')!;
   private readonly rcFlagEl = document.getElementById('hud-rc-flag')!;
+  private readonly rcBlueFlagEl = document.getElementById('hud-rc-blue')!;
   private readonly rcDrsEl = document.getElementById('hud-rc-drs')!;
   private readonly rcTowEl = document.getElementById('hud-rc-tow')!;
   private readonly rcAlertEl = document.getElementById('hud-rc-alert')!;
@@ -126,7 +139,31 @@ export class HudController {
   private readonly quickTelemetryEl = document.getElementById('hud-quick-telemetry')!;
   private readonly tireLifeEl = document.getElementById('hud-tire-life')!;
   private readonly wingStatusEl = document.getElementById('hud-wing-status')!;
+  private readonly trackLimitsPillEl = document.getElementById('hud-track-limits-pill')!;
   private readonly penaltyPillEl = document.getElementById('hud-penalty-pill')!;
+  private readonly radarWrapEl = document.getElementById('hud-proximity-radar-wrap')!;
+  private readonly radarCanvas = document.getElementById('hud-proximity-radar') as HTMLCanvasElement;
+  private readonly radarCtx = this.radarCanvas.getContext('2d')!;
+  private readonly edgeLeftEl = document.getElementById('hud-edge-left')!;
+  private readonly edgeRightEl = document.getElementById('hud-edge-right')!;
+  private readonly edgeRearEl = document.getElementById('hud-edge-rear')!;
+  private readonly edgeRearLeftEl = document.getElementById('hud-edge-rear-left')!;
+  private readonly edgeRearRightEl = document.getElementById('hud-edge-rear-right')!;
+  // 풀 레이스 피트스톱 오버레이 및 우측 상단 피트 전략 컨트롤
+  private readonly pitOverlayEl = document.getElementById('hud-pit-overlay')!;
+  private readonly pitStageEl = document.getElementById('hud-pit-stage')!;
+  private readonly pitTimerEl = document.getElementById('hud-pit-timer')!;
+  private readonly pitBarEl = document.getElementById('hud-pit-bar')!;
+  private readonly pitDescEl = document.getElementById('hud-pit-desc')!;
+  private readonly pitStepEls: HTMLElement[] = [1, 2, 3, 4].map(
+    (n) => document.getElementById(`pit-step-${n}`)!
+  );
+  private readonly pitControlsEl = document.getElementById('hud-pit-controls')!;
+  private readonly btnPitBox = document.getElementById('btn-pit-box')!;
+  private readonly pitTireLabelEl = document.getElementById('hud-pit-tire-label')!;
+  private readonly pitTireBtns = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('#hud-pit-controls .pit-tire-btn')
+  );
 
   // Qualifying / Race Summary Modal
   private readonly summaryModal = document.getElementById('race-summary-modal')!;
@@ -142,10 +179,7 @@ export class HudController {
   private readonly btnCam = document.getElementById('btn-cam')!;
   private readonly btnLine = document.getElementById('btn-line')!;
   private readonly btnGearMode = document.getElementById('btn-gear-mode')!;
-  private readonly btnMute = document.getElementById('btn-mute')!;
   private readonly btnReset = document.getElementById('btn-reset')!;
-  private readonly btnMenu = document.getElementById('btn-menu')!;
-  private readonly btnLobby = document.getElementById('btn-lobby')!;
   private readonly hintBanner = document.getElementById('controls-hint')!;
   private readonly hudTtAlertEl = document.getElementById('hud-tt-alert')!;
 
@@ -176,8 +210,18 @@ export class HudController {
   private readonly assistBarDescEl = document.getElementById('assist-bar-desc')!;
   private readonly tabBtnKeyboard = document.getElementById('tab-btn-keyboard')!;
   private readonly tabBtnGamepad = document.getElementById('tab-btn-gamepad')!;
+  private readonly tabBtnAudio = document.getElementById('tab-btn-audio')!;
   private readonly panelKeyboard = document.getElementById('settings-panel-keyboard')!;
   private readonly panelGamepad = document.getElementById('settings-panel-gamepad')!;
+  private readonly panelAudio = document.getElementById('settings-panel-audio')!;
+  private readonly btnAudioMuteToggle = document.getElementById('btn-audio-mute-toggle')!;
+  private readonly btnAudioTest = document.getElementById('btn-audio-test')!;
+  private readonly audioMasterInput = document.getElementById('audio-master') as HTMLInputElement;
+  private readonly audioMasterValEl = document.getElementById('audio-master-val')!;
+  private readonly audioEngineInput = document.getElementById('audio-engine') as HTMLInputElement;
+  private readonly audioEngineValEl = document.getElementById('audio-engine-val')!;
+  private readonly audioSfxInput = document.getElementById('audio-sfx') as HTMLInputElement;
+  private readonly audioSfxValEl = document.getElementById('audio-sfx-val')!;
   private readonly keybindListEl = document.getElementById('keybind-list')!;
   private readonly gpStatusBadgeEl = document.getElementById('gp-status-badge')!;
   private readonly gpLiveSteerBarEl = document.getElementById('gp-live-steer-bar')!;
@@ -227,7 +271,8 @@ export class HudController {
   private bindings: KeyBindings;
   private gamepadSettings: GamepadSettings;
   private drivingAssist: DrivingAssistLevel;
-  private activeSettingsTab: 'keyboard' | 'gamepad' = 'keyboard';
+  private audioVolumes: AudioVolumeSettings;
+  private activeSettingsTab: 'keyboard' | 'gamepad' | 'audio' = 'keyboard';
   private pauseMenuOpen = false;
   private settingsOpen = false;
   private settingsOpenedFromPause = false;
@@ -251,11 +296,13 @@ export class HudController {
     initialBindings: KeyBindings,
     initialGamepadSettings: GamepadSettings,
     initialDrivingAssist: DrivingAssistLevel,
+    initialAudioVolumes: AudioVolumeSettings,
     callbacks: HudCallbacks
   ) {
     this.bindings = { ...initialBindings };
     this.gamepadSettings = cloneGamepadSettings(initialGamepadSettings);
     this.drivingAssist = initialDrivingAssist;
+    this.audioVolumes = { ...initialAudioVolumes };
     this.callbacks = callbacks;
     this.sectors = track.definition.sectors;
     this.circuitShortName = track.definition.shortName;
@@ -276,10 +323,20 @@ export class HudController {
     this.btnCam.addEventListener('click', callbacks.onToggleCamera);
     this.btnLine.addEventListener('click', callbacks.onToggleLine);
     this.btnGearMode.addEventListener('click', callbacks.onToggleGearMode);
-    this.btnMute.addEventListener('click', callbacks.onToggleMute);
-    this.btnReset.addEventListener('click', callbacks.onReset);
-    this.btnLobby.addEventListener('click', callbacks.onReturnToLobby);
+    this.btnReset.addEventListener('click', () => {
+      this.setPauseMenuOpen(false);
+      callbacks.onReset();
+    });
     this.btnSkipQuali.addEventListener('click', callbacks.onSkipQualifying);
+    this.btnPitBox.addEventListener('click', callbacks.onTogglePitRequest);
+    for (const btn of this.pitTireBtns) {
+      btn.addEventListener('click', () => {
+        const tire = btn.dataset.pitTire as TireCompound | undefined;
+        if (tire === 'soft' || tire === 'medium' || tire === 'hard') {
+          callbacks.onSelectNextPitCompound(tire);
+        }
+      });
+    }
     this.btnSummaryLobby.addEventListener('click', () => {
       this.hideSummaryModal();
       callbacks.onReturnToLobby();
@@ -295,7 +352,6 @@ export class HudController {
     });
 
     // 일시정지 (ESC / Start) 메뉴 및 조작 설정 모달 이벤트 연결
-    this.btnMenu.addEventListener('click', () => this.togglePauseMenu());
     this.btnPauseClose.addEventListener('click', () => this.setPauseMenuOpen(false));
     this.btnPauseResume.addEventListener('click', () => this.setPauseMenuOpen(false));
     this.btnPauseRestart.addEventListener('click', () => {
@@ -327,6 +383,27 @@ export class HudController {
     }
     this.tabBtnKeyboard.addEventListener('click', () => this.setSettingsTab('keyboard'));
     this.tabBtnGamepad.addEventListener('click', () => this.setSettingsTab('gamepad'));
+    this.tabBtnAudio.addEventListener('click', () => this.setSettingsTab('audio'));
+
+    this.btnAudioMuteToggle.addEventListener('click', () => {
+      this.callbacks.onToggleMute();
+    });
+    this.btnAudioTest.addEventListener('click', () => {
+      this.callbacks.onTestAudio();
+    });
+    const bindAudioSlider = (
+      inputEl: HTMLInputElement,
+      key: keyof AudioVolumeSettings
+    ): void => {
+      inputEl.addEventListener('input', () => {
+        this.audioVolumes[key] = Number(inputEl.value);
+        this.refreshAudioControlsDisplay();
+        this.callbacks.onAudioVolumesChanged({ ...this.audioVolumes });
+      });
+    };
+    bindAudioSlider(this.audioMasterInput, 'master');
+    bindAudioSlider(this.audioEngineInput, 'engine');
+    bindAudioSlider(this.audioSfxInput, 'sfx');
 
     this.gpDeadzoneInput.addEventListener('input', () => {
       this.gamepadSettings.deadzone = Number(this.gpDeadzoneInput.value);
@@ -371,6 +448,10 @@ export class HudController {
       this.callbacks.onDrivingAssistChanged(this.drivingAssist);
       if (this.activeSettingsTab === 'gamepad') {
         this.resetDefaultGamepadSettings();
+      } else if (this.activeSettingsTab === 'audio') {
+        this.audioVolumes = { ...DEFAULT_AUDIO_VOLUMES };
+        this.refreshAudioControlsDisplay();
+        this.callbacks.onAudioVolumesChanged({ ...this.audioVolumes });
       } else {
         this.resetDefaultBindings();
       }
@@ -387,6 +468,7 @@ export class HudController {
     this.refreshDrivingAssistUi();
     this.refreshBindingsDisplay();
     this.refreshGamepadControlsDisplay();
+    this.refreshAudioControlsDisplay();
     this.setSettingsTab('keyboard');
   }
 
@@ -552,7 +634,6 @@ export class HudController {
     this.capturingTriggerBaseline = null;
     this.pauseModal.classList.add('hidden');
     this.settingsModal.classList.add('hidden');
-    this.btnMenu.classList.remove('active');
     this.refreshKeybindButtons();
     this.refreshGamepadBindButtons();
     this.callbacks.onPauseStateChanged(false);
@@ -589,8 +670,8 @@ export class HudController {
     return false;
   }
 
-  /** 설정 모달 내 탭('keyboard' | 'gamepad')을 전환한다. */
-  public setSettingsTab(tab: 'keyboard' | 'gamepad'): void {
+  /** 설정 모달 내 탭('keyboard' | 'gamepad' | 'audio')을 전환한다. */
+  public setSettingsTab(tab: 'keyboard' | 'gamepad' | 'audio'): void {
     this.activeSettingsTab = tab;
     this.capturingAction = null;
     this.capturingGamepadAction = null;
@@ -598,21 +679,32 @@ export class HudController {
     this.capturingTriggerBaseline = null;
     this.tabBtnKeyboard.classList.toggle('active', tab === 'keyboard');
     this.tabBtnGamepad.classList.toggle('active', tab === 'gamepad');
+    this.tabBtnAudio.classList.toggle('active', tab === 'audio');
     this.panelKeyboard.classList.toggle('hidden', tab !== 'keyboard');
     this.panelGamepad.classList.toggle('hidden', tab !== 'gamepad');
+    this.panelAudio.classList.toggle('hidden', tab !== 'audio');
     this.refreshKeybindButtons();
     this.refreshGamepadBindButtons();
   }
 
   /** LB/RB 입력으로 설정 모달 탭을 좌우 순환 전환한다. */
   public cycleSettingsTab(dir: -1 | 1): void {
-    const next =
-      this.activeSettingsTab === 'keyboard'
-        ? dir > 0
-          ? 'gamepad'
-          : 'gamepad'
-        : 'keyboard';
+    const order: Array<'keyboard' | 'gamepad' | 'audio'> = ['keyboard', 'gamepad', 'audio'];
+    const cur = order.indexOf(this.activeSettingsTab);
+    const next = order[(cur + dir + order.length) % order.length];
     this.setSettingsTab(next);
+  }
+
+  /** 오디오 탭 내 슬라이더 값 및 퍼센트 표시를 최신 상태로 동기화한다. */
+  private refreshAudioControlsDisplay(): void {
+    this.audioMasterInput.value = this.audioVolumes.master.toFixed(2);
+    this.audioMasterValEl.textContent = `${Math.round(this.audioVolumes.master * 100)}%`;
+
+    this.audioEngineInput.value = this.audioVolumes.engine.toFixed(2);
+    this.audioEngineValEl.textContent = `${Math.round(this.audioVolumes.engine * 100)}%`;
+
+    this.audioSfxInput.value = this.audioVolumes.sfx.toFixed(2);
+    this.audioSfxValEl.textContent = `${Math.round(this.audioVolumes.sfx * 100)}%`;
   }
 
   /** 설정 모달 내 연결된 컨트롤러 상태 배지를 갱신한다. */
@@ -646,7 +738,6 @@ export class HudController {
     if (!visible) {
       this.pauseMenuOpen = false;
       this.pauseModal.classList.add('hidden');
-      this.btnMenu.classList.remove('active');
       this.hideSummaryModal();
     }
   }
@@ -676,7 +767,6 @@ export class HudController {
       this.renderPausePracticeLaps();
     }
     this.pauseModal.classList.toggle('hidden', !open);
-    this.btnMenu.classList.toggle('active', open || this.settingsOpen);
     this.callbacks.onPauseStateChanged(this.isAnyMenuOpen());
   }
 
@@ -798,7 +888,6 @@ export class HudController {
     this.capturingTriggerRole = null;
     this.capturingTriggerBaseline = null;
     this.settingsModal.classList.toggle('hidden', !open);
-    this.btnMenu.classList.toggle('active', this.isAnyMenuOpen());
     this.refreshKeybindButtons();
     this.refreshGamepadBindButtons();
     this.callbacks.onPauseStateChanged(this.isAnyMenuOpen());
@@ -1021,8 +1110,9 @@ export class HudController {
 
     const k = (act: KeyAction) => formatKeyCode(this.bindings[act]);
     this.btnCam.textContent = `CAM [${k('camera')}]`;
-    this.btnLine.textContent = `LINE [${k('brakingLine')}]`;
+    this.btnLine.textContent = `${this.btnLine.classList.contains('active') ? 'LINE ON' : 'LINE OFF'} [${k('brakingLine')}]`;
     this.btnReset.textContent = `RESET [${k('reset')}]`;
+    this.pitTireLabelEl.textContent = `타이어 [${k('pitTire')}]`;
 
     this.refreshHintBanner(this.lastDisplayedDevice);
   }
@@ -1098,12 +1188,13 @@ export class HudController {
 
   public setLineButtonActive(active: boolean): void {
     this.btnLine.classList.toggle('active', active);
+    this.btnLine.textContent = `${active ? 'LINE ON' : 'LINE OFF'} [${formatKeyCode(this.bindings.brakingLine)}]`;
   }
 
   public setMuteButtonState(muted: boolean): void {
-    this.btnMute.textContent = muted ? 'MUTED' : 'AUDIO ON';
-    this.btnMute.classList.toggle('active', !muted);
     this.pauseAudioLabelEl.textContent = muted ? '사운드: OFF' : '사운드: ON';
+    this.btnAudioMuteToggle.textContent = muted ? '사운드 OFF (음소거)' : '사운드 ON';
+    this.btnAudioMuteToggle.classList.toggle('active', !muted);
   }
 
   public update(
@@ -1112,7 +1203,9 @@ export class HudController {
     activeDevice: 'keyboard' | 'gamepad'
   ): void {
     const car = snapshot.player.physics.state;
-    const isQuick = snapshot.mode === 'QUICK_RACE';
+    const isFullRace = snapshot.mode === 'FULL_RACE';
+    const isQuick = snapshot.mode === 'QUICK_RACE' || isFullRace;
+    const modeLabel = isFullRace ? 'FULL RACE' : 'QUICK RACE';
     this.latestIsTimeTrial = !isQuick;
     this.latestPracticeLaps = snapshot.practiceLaps;
 
@@ -1121,10 +1214,11 @@ export class HudController {
       this.pauseSubtitleEl.textContent = `TIME TRIAL · ${this.circuitShortName}`;
       this.pauseRestartLabelEl.textContent = '타임 트라이얼 재시작';
     } else if (snapshot.phase === 'QUALIFYING') {
-      this.pauseSubtitleEl.textContent = `QUICK RACE · ${this.circuitShortName} · QUALI`;
+      const qLabel = snapshot.qualiRound > 0 ? `Q${snapshot.qualiRound}` : 'QUALI';
+      this.pauseSubtitleEl.textContent = `${modeLabel} · ${this.circuitShortName} · ${qLabel}`;
       this.pauseRestartLabelEl.textContent = '퀄리파잉 재시작';
     } else {
-      this.pauseSubtitleEl.textContent = `QUICK RACE · ${this.circuitShortName} · LAP ${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`;
+      this.pauseSubtitleEl.textContent = `${modeLabel} · ${this.circuitShortName} · LAP ${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`;
       this.pauseRestartLabelEl.textContent = '본 레이스 재시작';
     }
 
@@ -1229,7 +1323,7 @@ export class HudController {
     this.timingTowerEl.classList.toggle('hidden', !showTower);
     if (showTower) {
       if (this.towerTick % 6 === 0) {
-        this.renderTimingTower(snapshot.racers);
+        this.renderTimingTower(snapshot.racers, isFullRace);
       }
       this.towerTick++;
     }
@@ -1253,17 +1347,33 @@ export class HudController {
       this.updateRaceControlBanner(snapshot);
     }
 
-    // Quick Race Tire / Wing / Penalty telemetry
+    // Quick/Full Race Tire / Wing / Track Limits / Penalty telemetry
     const showQuickTel = isQuick && (snapshot.phase === 'GRID_LIGHTS' || snapshot.phase === 'RACING');
     this.quickTelemetryEl.classList.toggle('hidden', !showQuickTel);
     if (showQuickTel) {
       const tirePct = Math.round(car.tireLife * 100);
-      this.tireLifeEl.textContent = `TIRE ${tirePct}%`;
+      const compShort = TIRE_COMPOUND_SPECS[car.tireCompound].short;
+      this.tireLifeEl.textContent = isFullRace ? `[${compShort}] TIRE ${tirePct}%` : `TIRE ${tirePct}%`;
       this.tireLifeEl.className = `qt-pill${tirePct <= 40 ? ' danger' : tirePct <= 65 ? ' warn' : ''}`;
 
       const dmgPct = Math.round((car.frontWingDamage / 0.4) * 100);
-      this.wingStatusEl.textContent = dmgPct <= 5 ? 'WING OK' : `WING -${dmgPct}%`;
-      this.wingStatusEl.className = `qt-pill${dmgPct >= 50 ? ' danger' : dmgPct > 5 ? ' warn' : ''}`;
+      this.wingStatusEl.textContent = car.retired
+        ? 'DNF'
+        : dmgPct <= 5
+          ? 'WING OK'
+          : `WING -${dmgPct}%`;
+      this.wingStatusEl.className = `qt-pill${car.retired || dmgPct >= 50 ? ' danger' : dmgPct > 5 ? ' warn' : ''}`;
+
+      const tlWarn = car.trackLimitWarnings;
+      this.trackLimitsPillEl.textContent = tlWarn > 3 ? `TL ${tlWarn} (PEN)` : `TL ${tlWarn}/3`;
+      this.trackLimitsPillEl.className =
+        tlWarn >= 4
+          ? 'qt-pill danger'
+          : tlWarn === 3
+            ? 'qt-pill caution'
+            : tlWarn >= 1
+              ? 'qt-pill warn'
+              : 'qt-pill';
 
       const slowRem = snapshot.penaltySlowdownRemainingSec;
       if (slowRem > 0.05) {
@@ -1278,6 +1388,26 @@ export class HudController {
       }
     }
 
+    // 풀 레이스 피트 전략 컨트롤(우측 상단 미니맵 하단) & 4단계 피트스톱 오버레이 갱신
+    const showPitControls = isFullRace && snapshot.phase === 'RACING' && !car.retired;
+    this.pitControlsEl.classList.toggle('hidden', !showPitControls);
+    if (showPitControls) {
+      const pit = snapshot.player.pit;
+      const inPit = pit.stage !== 'NONE';
+      const boxKey = formatKeyCode(this.bindings.pitBox);
+      this.btnPitBox.textContent = inPit
+        ? 'IN PIT'
+        : pit.requested
+          ? `BOX 예약됨 [${boxKey}]`
+          : `BOX [${boxKey}]`;
+      this.btnPitBox.classList.toggle('box-active', pit.requested || inPit);
+      this.pitTireLabelEl.textContent = `타이어 [${formatKeyCode(this.bindings.pitTire)}]`;
+      for (const btn of this.pitTireBtns) {
+        btn.classList.toggle('active', btn.dataset.pitTire === pit.nextCompound);
+      }
+    }
+    this.updatePitOverlay(snapshot);
+
     // Qualifying / Race Results Summary Modal
     if (snapshot.phase === 'QUALI_RESULTS' || snapshot.phase === 'RACE_RESULTS') {
       if (this.lastSummaryPhase !== snapshot.phase) {
@@ -1287,17 +1417,302 @@ export class HudController {
       this.hideSummaryModal();
     }
 
+    this.drawProximityRadar(snapshot);
+    this.updateEdgeProximityIndicators(snapshot);
     this.drawMinimap(snapshot);
+  }
+
+  /** 5방향(좌·우 측면, 하단 후미, 좌하단·우하단 후측방) 주변 차량 거리에 따라 화면 가장자리 반투명 색상 글로우를 갱신한다. */
+  private updateEdgeProximityIndicators(snapshot: SessionSnapshot): void {
+    const active =
+      (snapshot.mode === 'QUICK_RACE' || snapshot.mode === 'FULL_RACE') &&
+      snapshot.phase === 'RACING' &&
+      snapshot.player.pit.stage === 'NONE';
+
+    if (!active || snapshot.proximityBlips.length === 0) {
+      this.edgeLeftEl.style.opacity = '0';
+      this.edgeRightEl.style.opacity = '0';
+      this.edgeRearEl.style.opacity = '0';
+      this.edgeRearLeftEl.style.opacity = '0';
+      this.edgeRearRightEl.style.opacity = '0';
+      return;
+    }
+
+    let leftDist = Infinity;
+    let leftOverlap = false;
+    let rightDist = Infinity;
+    let rightOverlap = false;
+    let rearDist = Infinity;
+    let rearLeftDist = Infinity;
+    let rearRightDist = Infinity;
+
+    for (const b of snapshot.proximityBlips) {
+      // 1) 좌·우 측면: 차체 옆(-6.0m ~ +7.5m)
+      if (b.aheadM >= -6.0 && b.aheadM <= 7.5) {
+        const effDist = Math.hypot(Math.abs(b.rightM), Math.max(0, Math.abs(b.aheadM) - 2.6));
+        if (b.rightM < -0.75) {
+          if (effDist < leftDist) leftDist = effDist;
+          if (b.isOverlap) leftOverlap = true;
+        } else if (b.rightM > 0.75) {
+          if (effDist < rightDist) rightDist = effDist;
+          if (b.isOverlap) rightOverlap = true;
+        }
+      }
+      // 2) 좌하단·우하단 후측방(사각지대 코너): 후방 -2.5m ~ -19m, 측면 1.2m ~ 12.5m
+      if (b.aheadM <= -2.5 && b.aheadM >= -19.0) {
+        const diagDist = Math.hypot(Math.abs(b.rightM), Math.max(0, Math.abs(b.aheadM) - 2.6));
+        if (b.rightM <= -1.2 && b.rightM >= -12.5) {
+          if (diagDist < rearLeftDist) rearLeftDist = diagDist;
+        } else if (b.rightM >= 1.2 && b.rightM <= 12.5) {
+          if (diagDist < rearRightDist) rearRightDist = diagDist;
+        }
+      }
+      // 3) 정후미(하단 중앙): 후방 -2.0m ~ -22.0m, 횡방향 ±4.8m 이내
+      if (b.aheadM < -2.0 && Math.abs(b.rightM) <= 4.8) {
+        const gapM = Math.max(0, Math.abs(b.aheadM) - 2.6);
+        if (gapM < rearDist) rearDist = gapM;
+      }
+    }
+
+    const applyEdge = (
+      el: HTMLElement,
+      dist: number,
+      maxRange: number,
+      isOverlap: boolean
+    ): void => {
+      if (!Number.isFinite(dist) || dist > maxRange) {
+        el.style.opacity = '0';
+        return;
+      }
+      const closeness = Math.max(0, Math.min(1, 1 - dist / maxRange));
+      if (isOverlap || dist <= 3.6) {
+        el.style.setProperty('--edge-color', 'rgba(239, 68, 68, 0.72)');
+        el.style.setProperty('--edge-mid', 'rgba(239, 68, 68, 0.24)');
+        el.style.opacity = (0.42 + closeness * 0.36).toFixed(2);
+      } else if (dist <= 8.5) {
+        el.style.setProperty('--edge-color', 'rgba(249, 115, 22, 0.62)');
+        el.style.setProperty('--edge-mid', 'rgba(249, 115, 22, 0.2)');
+        el.style.opacity = (0.24 + closeness * 0.28).toFixed(2);
+      } else {
+        el.style.setProperty('--edge-color', 'rgba(250, 204, 21, 0.5)');
+        el.style.setProperty('--edge-mid', 'rgba(250, 204, 21, 0.14)');
+        el.style.opacity = (0.12 + closeness * 0.2).toFixed(2);
+      }
+    };
+
+    applyEdge(this.edgeLeftEl, leftDist, 12.5, leftOverlap);
+    applyEdge(this.edgeRightEl, rightDist, 12.5, rightOverlap);
+    applyEdge(this.edgeRearEl, rearDist, 19.0, false);
+    applyEdge(this.edgeRearLeftEl, rearLeftDist, 17.0, false);
+    applyEdge(this.edgeRearRightEl, rearRightDist, 17.0, false);
+  }
+
+  /** 풀 레이스 4단계 피트스톱 진행 오버레이(진입 -> 정차 -> 타이어 교체 -> 출발)를 갱신한다. */
+  private updatePitOverlay(snapshot: SessionSnapshot): void {
+    const pit = snapshot.player.pit;
+    const active =
+      snapshot.mode === 'FULL_RACE' &&
+      snapshot.phase === 'RACING' &&
+      pit.stage !== 'NONE';
+    this.pitOverlayEl.classList.toggle('hidden', !active);
+    if (!active) return;
+
+    const stageIdx =
+      pit.stage === 'ENTERING'
+        ? 0
+        : pit.stage === 'STOPPING'
+          ? 1
+          : pit.stage === 'SERVICING'
+            ? 2
+            : 3;
+
+    this.pitStepEls.forEach((el, i) => {
+      el.classList.toggle('done', i < stageIdx);
+      el.classList.toggle('active', i === stageIdx);
+    });
+
+    if (pit.stage === 'ENTERING') {
+      this.pitStageEl.textContent =
+        pit.trafficHoldReason === 'AHEAD_CAR'
+          ? 'PIT ENTRY · TRAFFIC HOLD'
+          : 'PIT LANE ENTRY · 80 KM/H';
+      this.pitTimerEl.textContent = `${Math.round(pit.speedMps * 3.6)} KM/H`;
+      const pct = Math.max(5, Math.min(25, ((pit.sPos + 255) / 70) * 25));
+      this.pitBarEl.style.width = `${pct.toFixed(0)}%`;
+      this.pitDescEl.textContent =
+        pit.trafficHoldReason === 'AHEAD_CAR'
+          ? '앞차 피트 진입 대기 · 안전 간격 유지 중'
+          : '피트레인 진입 중 · 80 km/h 속도 리미터 자동 제어';
+    } else if (pit.stage === 'STOPPING') {
+      const remToBox = Math.max(0, pit.pitBoxS - pit.sPos);
+      this.pitStageEl.textContent =
+        pit.trafficHoldReason === 'DOUBLE_STACK'
+          ? 'DOUBLE STACK · BOX WAIT'
+          : pit.trafficHoldReason === 'AHEAD_CAR'
+            ? 'PIT LANE · TRAFFIC WAIT'
+            : 'APPROACHING TEAM PIT BOX';
+      this.pitTimerEl.textContent = `${remToBox.toFixed(0)}m`;
+      const span = Math.max(15, pit.pitBoxS + 185);
+      const pct = 25 + Math.max(0, Math.min(25, ((pit.sPos + 185) / span) * 25));
+      this.pitBarEl.style.width = `${pct.toFixed(0)}%`;
+      this.pitDescEl.textContent =
+        pit.trafficHoldReason === 'DOUBLE_STACK'
+          ? '동료 차량 피트박스 작업 중 · 더블 스택 대기'
+          : pit.trafficHoldReason === 'AHEAD_CAR'
+            ? '전방 피트 차량 정체 · 감속 대기 중'
+            : '소속 팀 피트박스 정차 위치로 진입 중...';
+    } else if (pit.stage === 'SERVICING') {
+      const holdRelease = pit.trafficHoldReason === 'RELEASE_TRAFFIC';
+      this.pitStageEl.textContent = holdRelease
+        ? 'HOLD FOR TRAFFIC · 출발 대기'
+        : pit.repairWing
+          ? 'SERVICING · 타이어 교체 + 윙 수리'
+          : `SERVICING · ${pit.nextCompound.toUpperCase()} 타이어 교체`;
+      this.pitTimerEl.textContent = `${pit.serviceTimer.toFixed(1)}s`;
+      const u = Math.min(1, pit.serviceTimer / Math.max(0.5, pit.serviceDuration));
+      this.pitBarEl.style.width = `${(50 + u * 35).toFixed(0)}%`;
+      this.pitDescEl.textContent = holdRelease
+        ? '패스트 레인 통과 차량 감지 · 안전 릴리즈 대기 중!'
+        : u < 0.2
+          ? '잭업(Jack-up) · 크루 작업 위치 정렬'
+          : u < 0.5
+            ? '휠건 작동 · 기존 타이어 탈거 중'
+            : u < 0.85
+              ? `신규 ${pit.nextCompound.toUpperCase()} 타이어 장착 완료`
+              : '잭 다운 · 출발 신호 대기 (GREEN LIGHT!)';
+    } else {
+      this.pitStageEl.textContent =
+        pit.trafficHoldReason === 'AHEAD_CAR'
+          ? 'PIT EXIT · TRAFFIC WAIT'
+          : 'PIT EXIT · GO! GO! GO!';
+      this.pitTimerEl.textContent = `${Math.round(pit.speedMps * 3.6)} KM/H`;
+      const span = Math.max(20, 95 - pit.pitBoxS);
+      const u = Math.max(0, Math.min(1, (pit.sPos - pit.pitBoxS) / span));
+      this.pitBarEl.style.width = `${(85 + u * 15).toFixed(0)}%`;
+      this.pitDescEl.textContent =
+        pit.trafficHoldReason === 'AHEAD_CAR'
+          ? '전방 피트 탈출 차량 대기 · 간격 조절 중'
+          : '패스트 레인 합류 후 본선 트랙 복귀 중';
+    }
+  }
+
+  /** 레이스 중 우측 하단 근접 차량 레이더를 상시 표시하고 확장된 반경(20m) 내 차량과 겹침 경고를 그린다. */
+  private drawProximityRadar(snapshot: SessionSnapshot): void {
+    const inActiveRace =
+      (snapshot.mode === 'QUICK_RACE' || snapshot.mode === 'FULL_RACE') &&
+      (snapshot.phase === 'RACING' || snapshot.phase === 'GRID_LIGHTS');
+    if (!inActiveRace) {
+      this.radarWrapEl.classList.remove('visible');
+      this.radarWrapEl.classList.add('hidden');
+      return;
+    }
+
+    this.radarWrapEl.classList.remove('hidden');
+    const blips = snapshot.proximityBlips;
+    this.radarWrapEl.classList.toggle('visible', blips.length > 0);
+
+    const ctx = this.radarCtx;
+    const w = this.radarCanvas.width;
+    const h = this.radarCanvas.height;
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    // 확장된 감지 거리(전방 20m / 후방 24m / 좌우 ±14m)를 수용하는 스케일
+    const pxPerM = 3.2;
+
+    ctx.clearRect(0, 0, w, h);
+
+    // 반투명 동심원(10m, 20m) 및 십자 가이드선
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
+    ctx.lineWidth = 1;
+    for (const ringM of [10, 20]) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringM * pxPerM, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 22 * pxPerM);
+    ctx.lineTo(cx, cy + 22 * pxPerM);
+    ctx.moveTo(cx - 22 * pxPerM, cy);
+    ctx.lineTo(cx + 22 * pxPerM, cy);
+    ctx.stroke();
+
+    // 좌/우 측면 겹침 경고 아크 (Overlap 발생 시 주황/적색 강조)
+    let leftOverlapDist = Infinity;
+    let rightOverlapDist = Infinity;
+    for (const b of blips) {
+      if (!b.isOverlap) continue;
+      const absR = Math.abs(b.rightM);
+      if (b.rightM < 0) leftOverlapDist = Math.min(leftOverlapDist, absR);
+      else rightOverlapDist = Math.min(rightOverlapDist, absR);
+    }
+    const drawSideArc = (isLeft: boolean, dist: number): void => {
+      if (!Number.isFinite(dist)) return;
+      ctx.save();
+      ctx.beginPath();
+      const startAng = isLeft ? Math.PI * 0.65 : -Math.PI * 0.35;
+      const endAng = isLeft ? Math.PI * 1.35 : Math.PI * 0.35;
+      ctx.arc(cx, cy, 20.6 * pxPerM, startAng, endAng);
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = dist < 2.6 ? 'rgba(239, 68, 68, 0.92)' : 'rgba(249, 115, 22, 0.85)';
+      ctx.stroke();
+      ctx.restore();
+    };
+    drawSideArc(true, leftOverlapDist);
+    drawSideArc(false, rightOverlapDist);
+
+    // 플레이어 차체 실루엣 (중앙 고정)
+    const carW = Math.max(7.5, 2.3 * pxPerM);
+    const carL = Math.max(17, 5.2 * pxPerM);
+    ctx.save();
+    ctx.fillStyle = '#f8fafc';
+    ctx.strokeStyle = snapshot.player.team.colors.primary;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(cx - carW * 0.5, cy - carL * 0.5, carW, carL, 2.5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = snapshot.player.team.colors.primary;
+    ctx.fillRect(cx - 2.2, cy - carL * 0.5 + 1.2, 4.4, 2.5);
+    ctx.restore();
+
+    // 주변 AI 차량 블립 렌더링
+    for (const b of blips) {
+      const bx = cx + b.rightM * pxPerM;
+      const by = cy - b.aheadM * pxPerM;
+      if (Math.hypot(bx - cx, by - cy) > w * 0.48) continue;
+      ctx.save();
+      ctx.translate(bx, by);
+      ctx.rotate(-b.relYaw);
+      ctx.fillStyle = b.teamColor;
+      ctx.strokeStyle = b.isOverlap
+        ? Math.abs(b.rightM) < 2.6
+          ? '#ef4444'
+          : '#facc15'
+        : 'rgba(255, 255, 255, 0.72)';
+      ctx.lineWidth = b.isOverlap ? 1.8 : 1.1;
+      ctx.beginPath();
+      ctx.roundRect(-carW * 0.5, -carL * 0.5, carW, carL, 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   private updateRaceControlBanner(snapshot: SessionSnapshot): void {
     const car = snapshot.player.physics.state;
     const isQuali = snapshot.phase === 'QUALIFYING';
+    const isFull = snapshot.mode === 'FULL_RACE';
 
-    this.rcSessionEl.textContent = isQuali
-      ? 'ONE-SHOT QUALIFYING'
-      : `QUICK RACE · LAP ${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`;
+    if (isQuali) {
+      this.rcSessionEl.textContent =
+        isFull && snapshot.qualiRound > 0
+          ? `FULL RACE · Q${snapshot.qualiRound} QUALIFYING`
+          : 'ONE-SHOT QUALIFYING';
+    } else {
+      this.rcSessionEl.textContent = `${isFull ? 'FULL RACE' : 'QUICK RACE'} · LAP ${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`;
+    }
     this.btnSkipQuali.classList.toggle('hidden', !isQuali);
+    this.rcBlueFlagEl.classList.toggle('hidden', !snapshot.playerBlueFlag);
 
     this.rcPosEl.classList.toggle('hidden', isQuali);
     if (!isQuali) {
@@ -1338,9 +1753,35 @@ export class HudController {
     }
   }
 
-  private renderTimingTower(racers: RaceRacer[]): void {
+  private renderTimingTower(racers: RaceRacer[], showTireCompound = false): void {
     const frag = document.createDocumentFragment();
-    for (let i = 0; i < racers.length; i++) {
+    const playerIdx = racers.findIndex((r) => r.isPlayer);
+    const total = racers.length;
+
+    // 주행 시야 확보를 위해 선두(P1) + 플레이어 주변 ±2위(최대 6행)만 간소화 표시
+    const indices: number[] = [];
+    if (total > 0) {
+      if (playerIdx <= 3 || total <= 6) {
+        const end = Math.min(total - 1, 5);
+        for (let i = 0; i <= end; i++) indices.push(i);
+      } else {
+        indices.push(0);
+        const start = Math.max(1, Math.min(playerIdx - 2, total - 5));
+        const end = Math.min(total - 1, start + 4);
+        for (let i = start; i <= end; i++) indices.push(i);
+      }
+    }
+
+    let prevIdx = -1;
+    for (const i of indices) {
+      if (prevIdx >= 0 && i > prevIdx + 1) {
+        const sep = document.createElement('div');
+        sep.className = 'tower-sep';
+        sep.textContent = '···';
+        frag.appendChild(sep);
+      }
+      prevIdx = i;
+
       const r = racers[i];
       const row = document.createElement('div');
       row.className = `tower-row${r.isPlayer ? ' player' : ''}`;
@@ -1355,7 +1796,24 @@ export class HudController {
       const drvEl = document.createElement('span');
       drvEl.className = 'tower-driver';
       drvEl.textContent = r.driver.code;
-      if (r.physics.state.penaltySeconds > 0) {
+      if (showTireCompound) {
+        const comp = r.physics.state.tireCompound;
+        const tireBadge = document.createElement('span');
+        tireBadge.className = `tower-tire ${comp}`;
+        tireBadge.textContent = TIRE_COMPOUND_SPECS[comp].short;
+        drvEl.appendChild(tireBadge);
+      }
+      if (r.physics.state.retired) {
+        const dnf = document.createElement('span');
+        dnf.className = 'tower-status-tag dnf';
+        dnf.textContent = 'DNF';
+        drvEl.appendChild(dnf);
+      } else if (r.pit.stage !== 'NONE') {
+        const pitTag = document.createElement('span');
+        pitTag.className = 'tower-status-tag pit';
+        pitTag.textContent = 'PIT';
+        drvEl.appendChild(pitTag);
+      } else if (r.physics.state.penaltySeconds > 0) {
         const pen = document.createElement('span');
         pen.className = 'tower-pen';
         pen.textContent = `+${r.physics.state.penaltySeconds}s`;
@@ -1364,7 +1822,11 @@ export class HudController {
 
       const gapEl = document.createElement('span');
       gapEl.className = 'tower-gap';
-      gapEl.textContent = i === 0 ? 'LEADER' : `+${r.gapToLeaderSec.toFixed(1)}s`;
+      gapEl.textContent = r.physics.state.retired
+        ? 'OUT'
+        : i === 0
+          ? 'LEADER'
+          : `+${r.gapToLeaderSec.toFixed(1)}s`;
 
       row.append(posEl, barEl, drvEl, gapEl);
       frag.appendChild(row);
@@ -1376,13 +1838,32 @@ export class HudController {
   private openSummaryModal(snapshot: SessionSnapshot): void {
     this.lastSummaryPhase = snapshot.phase;
     const isQuali = snapshot.phase === 'QUALI_RESULTS';
+    const isFull = snapshot.mode === 'FULL_RACE';
     this.summarySubtitleEl.textContent = `${this.circuitShortName} · ${snapshot.racers.length} CARS · ${snapshot.difficulty.toUpperCase()}`;
-    this.summaryTitleEl.textContent = isQuali
-      ? 'ONE-SHOT QUALIFYING GRID'
-      : `QUICK RACE RESULTS (${snapshot.raceLaps} LAPS)`;
+    if (isQuali) {
+      if (isFull && snapshot.qualiRound > 0) {
+        this.summaryTitleEl.textContent =
+          snapshot.qualiRound === 1
+            ? 'FULL RACE · Q1 RESULTS (TOP 16 진출)'
+            : snapshot.qualiRound === 2
+              ? 'FULL RACE · Q2 RESULTS (TOP 10 진출)'
+              : 'FULL RACE · Q3 FINAL STARTING GRID';
+      } else {
+        this.summaryTitleEl.textContent = 'ONE-SHOT QUALIFYING GRID';
+      }
+    } else {
+      this.summaryTitleEl.textContent = `${isFull ? 'FULL RACE' : 'QUICK RACE'} RESULTS (${snapshot.raceLaps} LAPS)`;
+    }
     this.summaryColTimeEl.textContent = isQuali ? 'QUALI TIME' : 'GAP / TIME';
     this.summaryColBestEl.classList.toggle('hidden', isQuali);
-    this.btnSummaryPrimary.textContent = isQuali ? '본 레이스 출발 →' : '다시 레이스';
+    if (isQuali) {
+      this.btnSummaryPrimary.textContent =
+        isFull && snapshot.playerCanAdvanceQuali && snapshot.qualiRound < 3
+          ? `Q${snapshot.qualiRound + 1} 진출 →`
+          : '본 레이스 출발 →';
+    } else {
+      this.btnSummaryPrimary.textContent = isFull ? '풀 레이스 다시 도전' : '다시 레이스';
+    }
 
     // 본 레이스 전체 차량 중 최단 베스트랩(Fastest Lap) 탐색
     let fastestLap = Infinity;
@@ -1409,7 +1890,15 @@ export class HudController {
     this.summaryTbodyEl.innerHTML = '';
     snapshot.racers.forEach((r, idx) => {
       const tr = document.createElement('tr');
-      if (r.isPlayer) tr.className = 'player-row';
+      if (r.isPlayer) tr.classList.add('player-row');
+      if (isQuali && isFull) {
+        if ((snapshot.qualiRound === 1 && idx === 15) || (snapshot.qualiRound === 2 && idx === 9)) {
+          tr.classList.add('quali-cutoff-row');
+        }
+        if (r.qualiEliminatedRound > 0) {
+          tr.classList.add('quali-eliminated');
+        }
+      }
 
       const tdPos = document.createElement('td');
       tdPos.textContent = `P${idx + 1}`;
@@ -1432,6 +1921,8 @@ export class HudController {
       tdTime.className = 'mono';
       if (isQuali) {
         tdTime.textContent = r.qualiTimeSec !== null ? formatTime(r.qualiTimeSec) : '--:--.---';
+      } else if (r.physics.state.retired) {
+        tdTime.textContent = 'DNF';
       } else {
         tdTime.textContent =
           idx === 0
@@ -1521,8 +2012,8 @@ export class HudController {
 
     const { minX, minZ, scale, offsetX, offsetY } = this.minimapTransform;
 
-    // Draw AI dots in Quick Race (except during solo Qualifying)
-    if (snapshot.mode === 'QUICK_RACE' && snapshot.phase !== 'QUALIFYING') {
+    // Draw AI dots in Quick/Full Race (except during solo Qualifying)
+    if (snapshot.mode !== 'TIME_TRIAL' && snapshot.phase !== 'QUALIFYING') {
       for (const r of snapshot.racers) {
         if (r.isPlayer) continue;
         const px = offsetX + (r.physics.state.x - minX) * scale;

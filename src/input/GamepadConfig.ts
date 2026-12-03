@@ -6,6 +6,8 @@ export type GamepadButtonAction =
   | 'brakingLine'
   | 'gearMode'
   | 'reset'
+  | 'pitTire'
+  | 'pitBox'
   | 'pause';
 
 /** 액션별 표준 게임패드 버튼 인덱스 매핑 */
@@ -38,6 +40,8 @@ export const DEFAULT_GAMEPAD_BINDINGS: GamepadButtonBindings = {
   brakingLine: 2, // X / □
   gearMode: 0, // A / ✕
   reset: 1, // B / ○
+  pitTire: 14, // D-Pad Left
+  pitBox: 15, // D-Pad Right
   pause: 9, // Start / Options
 };
 
@@ -49,6 +53,8 @@ export const GAMEPAD_ACTION_ORDER: GamepadButtonAction[] = [
   'brakingLine',
   'gearMode',
   'reset',
+  'pitTire',
+  'pitBox',
   'pause',
 ];
 
@@ -60,6 +66,8 @@ export const GAMEPAD_ACTION_LABELS: Record<GamepadButtonAction, string> = {
   brakingLine: '브레이킹 라인 (Line)',
   gearMode: '자동/수동 변속 (Gear Mode)',
   reset: '트랙 복귀 (Reset)',
+  pitTire: '다음 타이어 선택 (Pit Tire)',
+  pitBox: '피트인 요청 (BOX)',
   pause: '일시정지 메뉴 (Pause)',
 };
 

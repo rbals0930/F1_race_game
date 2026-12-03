@@ -42,6 +42,17 @@ const SURFACE_PRIORITY: Record<SurfaceType, number> = {
   gravel: 3,
 };
 
+export type TireCompound = 'soft' | 'medium' | 'hard';
+
+export const TIRE_COMPOUND_SPECS: Record<
+  TireCompound,
+  { gripMult: number; wearMult: number; label: string; short: string; color: string }
+> = {
+  soft: { gripMult: 1.045, wearMult: 1.65, label: 'SOFT', short: 'S', color: '#ef4444' },
+  medium: { gripMult: 1.0, wearMult: 1.0, label: 'MEDIUM', short: 'M', color: '#facc15' },
+  hard: { gripMult: 0.965, wearMult: 0.62, label: 'HARD', short: 'H', color: '#f8fafc' },
+};
+
 export interface CarState {
   x: number;
   y: number;
@@ -74,8 +85,11 @@ export interface CarState {
   wheelSpinAngle: number;
 
   // Race & Simcade telemetry
-  tireLife: number; // 1.0 -> 0.30 floor in Quick Race
-  frontWingDamage: number; // 0.0 -> 0.40 cap in Quick Race
+  tireCompound: TireCompound;
+  tireLife: number; // 1.0 -> 0.30 floor (Quick) / 0.15 floor (Full)
+  frontWingDamage: number; // 0.0 -> 0.40 cap
+  chassisDamage: number; // 0.0 -> 1.0 (Full Race 치명 손상 시 DNF)
+  retired: boolean;
   drsActive: boolean;
   drsArmed: boolean;
   slipstream: number; // 0..1
@@ -112,6 +126,9 @@ export interface ExternalRaceFactors {
   gridStandingAssist?: boolean;
   enableTireWear?: boolean;
   enableDamage?: boolean;
+  autoHealDamage?: boolean;
+  allowRetirement?: boolean;
+  tireWearScale?: number;
   trackLimitsEnabled?: boolean;
   invalidateOnOffTrack?: boolean;
   strictQualiTrackLimits?: boolean;
@@ -229,8 +246,11 @@ export class CarPhysics {
       kerbIntensity: 0,
       wallImpactIntensity: 0,
       wheelSpinAngle: 0,
+      tireCompound: 'medium',
       tireLife: 1.0,
       frontWingDamage: 0,
+      chassisDamage: 0,
+      retired: false,
       drsActive: false,
       drsArmed: false,
       slipstream: 0,
@@ -306,6 +326,8 @@ export class CarPhysics {
     this.state.wallImpactIntensity = 0;
     this.state.tireLife = 1.0;
     this.state.frontWingDamage = 0;
+    this.state.chassisDamage = 0;
+    this.state.retired = false;
     this.state.drsActive = false;
     this.state.drsArmed = false;
     this.state.slipstream = 0;
@@ -362,9 +384,111 @@ export class CarPhysics {
     this.prevTrackS = sample.s;
   }
 
-  public applyImpactDamage(intensity: number): void {
+  /** 장착 타이어 컴파운드를 변경한다. */
+  public setTireCompound(compound: TireCompound): void {
+    this.state.tireCompound = compound;
+  }
+
+  /** 피트스톱 작업 완료 시 새 타이어를 장착하고 선택적으로 프론트윙을 수리한다. */
+  public servicePitStop(nextCompound: TireCompound, repairWing: boolean): void {
+    this.state.tireCompound = nextCompound;
+    this.state.tireLife = 1.0;
+    if (repairWing) {
+      this.state.frontWingDamage = 0;
+      this.state.chassisDamage = Math.max(0, this.state.chassisDamage - 0.35);
+    }
+  }
+
+  /** 4단계 피트스톱 자동 주행 중 차량 포즈·속도·휠 회전·랩 진행도를 부드럽게 갱신한다. */
+  public stepPitPose(
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    pitch: number,
+    speedMps: number,
+    steerAngle: number,
+    dt: number,
+    sMeters: number
+  ): StepEvent | null {
+    const s = this.state;
+    s.prevX = s.x;
+    s.prevY = s.y;
+    s.prevZ = s.z;
+    s.prevYaw = s.yaw;
+    s.prevPitch = s.pitch;
+    s.prevSteerAngle = s.steerAngle;
+    s.prevWheelSpinAngle = s.wheelSpinAngle;
+
+    s.x = x;
+    s.y = y;
+    s.z = z;
+    s.yaw = yaw;
+    s.pitch = pitch;
+    s.steerAngle = steerAngle;
+    s.speedMps = speedMps;
+    s.forwardSpeed = speedMps;
+    s.lateralSpeed = 0;
+    s.vx = Math.sin(yaw) * speedMps;
+    s.vz = Math.cos(yaw) * speedMps;
+    s.yawRate = 0;
+    s.surface = 'asphalt';
+    s.inTrackLimits = true;
+    s.slipRatio = 0;
+    s.kerbIntensity = 0;
+    s.wallImpactIntensity = 0;
+    s.drsActive = false;
+    s.gear = speedMps < 0.5 ? 1 : speedMps < 18 ? 1 : 2;
+    s.throttle = speedMps > 0.5 ? 0.35 : 0;
+    s.brake = speedMps < 0.5 ? 0.6 : 0;
+    s.rpm = this.computeRpm(s.gear, speedMps, s.throttle);
+    s.wheelSpinAngle = (s.wheelSpinAngle + (speedMps / 0.33) * dt) % (Math.PI * 2);
+
+    // 피트레인 통과 중에도 랩·누적 거리 및 S/F 라인 통과를 정확히 추적한다.
+    const total = this.track.totalLength;
+    const sNorm = ((sMeters % total) + total) % total;
+    let deltaS = sNorm - this.prevTrackS;
+    if (deltaS < -total * 0.5) deltaS += total;
+    if (deltaS > total * 0.5) deltaS -= total;
+    s.cumulativeDistance += deltaS;
+    const crossedSf = this.prevTrackS > total * 0.75 && sNorm < total * 0.25;
+    this.prevTrackS = sNorm;
+    s.trackProgressT = sNorm / total;
+    s.splineIndex = Math.floor(s.trackProgressT * this.track.samples.length) % this.track.samples.length;
+    s.currentLapTime += dt;
+
+    if (crossedSf && s.currentLapTime > 15) {
+      const completedLapTime = s.currentLapTime;
+      const completedLap = s.lap;
+      s.lastLapTime = completedLapTime;
+      if (s.bestLapTime === null || completedLapTime < s.bestLapTime) {
+        s.bestLapTime = completedLapTime;
+      }
+      s.lap += 1;
+      s.currentLapTime = 0;
+      s.currentSectorStart = 0;
+      s.lastSectorIdx = 0;
+      s.sectorTimes = [null, null, null];
+      return {
+        type: 'lap_complete',
+        lapTime: completedLapTime,
+        lapValid: true,
+        completedLap,
+      };
+    }
+    return null;
+  }
+
+  public applyImpactDamage(intensity: number, allowRetirement = false): void {
     const added = Math.max(0, Math.min(0.22, intensity * 0.16));
     this.state.frontWingDamage = Math.min(0.4, this.state.frontWingDamage + added);
+    if (allowRetirement && intensity > 0.35) {
+      const chassisAdd = Math.max(0, (intensity - 0.35) * 0.52);
+      this.state.chassisDamage = Math.min(1.0, this.state.chassisDamage + chassisAdd);
+      if (this.state.chassisDamage >= 1.0 || intensity >= 1.9) {
+        this.state.retired = true;
+      }
+    }
   }
 
   /** 현재 단수 최고속에 비례한 엔진 RPM과 다운쉬프트 레브매칭 블립을 계산한다. */
@@ -474,13 +598,19 @@ export class CarPhysics {
     const surfaceMod = preFootprint;
     const paceMult = ext?.paceMultiplier ?? 1.0;
 
-    // Quick Race Tire & Damage modifiers
-    const tireGripFactor = ext?.enableTireWear ? 0.8 + 0.2 * s.tireLife : 1.0;
-    const damageSpeedMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.16 : 1.0;
-    const damageCornerMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.24 : 1.0;
+    // Quick/Full Race Tire Compound & Front-Wing Damage modifiers
+    // 프론트윙 파손은 직선 최고속도를 인위적으로 제한하지 않고 전륜 그립(언더스티어)·코너링 안정성·제동력 저하로 반영한다.
+    const compoundSpec = TIRE_COMPOUND_SPECS[s.tireCompound];
+    const tireGripFactor =
+      (ext?.enableTireWear ? 0.8 + 0.2 * s.tireLife : 1.0) * compoundSpec.gripMult;
+    const frontAeroDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.55 : 1.0;
+    const rearStabilityDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.22 : 1.0;
+    const brakeDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.16 : 1.0;
+    const damageCornerMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.28 : 1.0;
 
-    // Gentle partial recovery of wing damage in Quick Race (since pit stops are disabled)
-    if (ext?.enableDamage && s.frontWingDamage > 0) {
+    // 퀵 레이스(피트스톱 없음)에서는 프론트윙 손상을 서서히 자동 완화, 풀 레이스는 피트 수리 필요
+    const shouldAutoHeal = ext?.autoHealDamage !== false;
+    if (ext?.enableDamage && shouldAutoHeal && s.frontWingDamage > 0) {
       s.frontWingDamage = Math.max(0, s.frontWingDamage - dt * 0.006);
     }
 
@@ -532,8 +662,7 @@ export class CarPhysics {
       const gearTop =
         this.getGearTopSpeed(s.gear) *
         (s.gear >= 6 ? drsBoostMult * towBoostMult : 1.0) *
-        paceMult *
-        damageSpeedMult;
+        paceMult;
       const tcsScale = (0.65 + 0.35 * surfaceMod.grip) * tireGripFactor;
       const penaltyCap =
         ext?.speedCapMps !== undefined && ext.speedCapMps > 0 ? ext.speedCapMps : Infinity;
@@ -554,7 +683,11 @@ export class CarPhysics {
       if (input.brake > 0.01) {
         if (vForward > 0.5) {
           const brakeDecel =
-            36.0 * (0.55 + 0.45 * surfaceMod.grip) * this.brakingMult * tireGripFactor;
+            36.0 *
+            (0.55 + 0.45 * surfaceMod.grip) *
+            this.brakingMult *
+            tireGripFactor *
+            brakeDamageMult;
           accelCmd -= input.brake * brakeDecel;
         } else {
           vForward = Math.max(0, vForward);
@@ -587,8 +720,7 @@ export class CarPhysics {
       this.topSpeedMult *
       drsBoostMult *
       towBoostMult *
-      paceMult *
-      damageSpeedMult;
+      paceMult;
     const effectiveMaxForward =
       ext?.speedCapMps !== undefined && ext.speedCapMps > 0
         ? Math.min(maxForward, ext.speedCapMps)
@@ -605,9 +737,21 @@ export class CarPhysics {
     // 3. 에너지 보존 코리올리 항이 복구된 2-DOF 동역학 자전거 모델 (+16.7% 정적 안정 여유로 스핀 방지)
     const postSpeedRatio = Math.min(1, Math.max(0, Math.abs(vForward) / 93));
     const downforceLatG = 40.0 + 29.0 * Math.pow(postSpeedRatio, 1.25);
-    const aLatBase = downforceLatG * effectiveCornerMult;
-    const fyMaxF = CAR_MASS * (-REAR_AXLE_Z / WHEELBASE) * aLatBase * surfaceMod.frontGrip * 0.96;
-    const fyMaxR = CAR_MASS * (FRONT_AXLE_Z / WHEELBASE) * aLatBase * surfaceMod.rearGrip * 1.12;
+    const aLatBase = downforceLatG * this.corneringMult * tireGripFactor;
+    const fyMaxF =
+      CAR_MASS *
+      (-REAR_AXLE_Z / WHEELBASE) *
+      aLatBase *
+      surfaceMod.frontGrip *
+      0.96 *
+      frontAeroDamageMult;
+    const fyMaxR =
+      CAR_MASS *
+      (FRONT_AXLE_Z / WHEELBASE) *
+      aLatBase *
+      surfaceMod.rearGrip *
+      1.12 *
+      rearStabilityDamageMult;
     const effectiveIz = CAR_IZ / this.corneringAgility;
     const bFront = 8.0;
     const bRear = 9.2;
@@ -765,7 +909,7 @@ export class CarPhysics {
           s.wallImpactIntensity = Math.min(1, (vOut - 3.5) / 22);
         }
         if (ext?.enableDamage && vOut > 8 && this.barrierDamageCooldown <= 0) {
-          this.applyImpactDamage((vOut - 6) / 25);
+          this.applyImpactDamage((vOut - 6) / 25, Boolean(ext.allowRetirement));
           this.barrierDamageCooldown = 0.8;
         }
         s.vx -= normX * vOut;
@@ -804,14 +948,16 @@ export class CarPhysics {
     s.wheelSpinAngle = (s.wheelSpinAngle + (vForward / 0.33) * dt) % (Math.PI * 2);
     s.rpm = this.computeRpm(s.gear, vForward, input.throttle);
 
-    // Quick Race Tire Wear (1.0 -> 0.30 floor over ~21 laps)
+    // Tire Wear (컴파운드별 마모 계수 및 모드별 스케일 적용)
     if (ext?.enableTireWear && s.speedMps > 5) {
       const loadFactor =
         0.75 +
         0.55 * Math.min(1, Math.abs(vLateral) / 3.8) +
         (s.surface === 'grass' || s.surface === 'gravel' ? 0.35 : 0);
-      const wearRate = 0.00038 * this.tireMgmtMult * loadFactor;
-      s.tireLife = Math.max(0.3, s.tireLife - wearRate * dt);
+      const wearScale = ext?.tireWearScale ?? 1.0;
+      const wearRate = 0.00038 * this.tireMgmtMult * compoundSpec.wearMult * wearScale * loadFactor;
+      const minFloor = ext?.allowRetirement ? 0.15 : 0.3;
+      s.tireLife = Math.max(minFloor, s.tireLife - wearRate * dt);
     }
 
     // 언더스티어 전륜 슬립과 차체 횡슬립을 모두 반영한 오디오·진동용 슬립 비율

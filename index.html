@@ -110,13 +110,41 @@
                 </div>
               </div>
 
-              <button type="button" class="menu-btn" id="btn-solo-full">
-                <div class="menu-btn-head">
-                  <span class="menu-btn-title">AI 풀 레이스 (FULL RACE)</span>
-                  <span class="soon-badge">Phase 3 예정</span>
+              <div class="quick-race-card full-race-card">
+                <button type="button" class="menu-btn primary" id="btn-solo-full">
+                  <div class="menu-btn-head">
+                    <span class="menu-btn-title">AI 풀 레이스 (FULL RACE)</span>
+                    <span class="live-badge">PLAYABLE</span>
+                  </div>
+                  <span class="menu-btn-desc" id="solo-full-desc">Q1/Q2/Q3 → 63랩 · S/M/H 타이어 피트스톱 · 풀 플래그</span>
+                </button>
+                <div class="quick-options full-options">
+                  <div class="opt-group">
+                    <span class="opt-label">AI 난이도</span>
+                    <div class="opt-pills" id="full-diff-pills">
+                      <button type="button" class="opt-pill" data-diff="easy">쉬움</button>
+                      <button type="button" class="opt-pill active" data-diff="normal">보통</button>
+                      <button type="button" class="opt-pill" data-diff="hard">어려움</button>
+                    </div>
+                  </div>
+                  <div class="opt-group">
+                    <span class="opt-label">레이스 길이</span>
+                    <div class="opt-pills" id="full-laps-pills">
+                      <button type="button" class="opt-pill active" id="full-laps-main" data-full-laps="full">63랩 (풀)</button>
+                      <button type="button" class="opt-pill" id="full-laps-half" data-full-laps="half">31랩 (1/2)</button>
+                      <button type="button" class="opt-pill" data-full-laps="short">12랩 (단축)</button>
+                    </div>
+                  </div>
+                  <div class="opt-group">
+                    <span class="opt-label">시작 타이어</span>
+                    <div class="opt-pills" id="full-tire-pills">
+                      <button type="button" class="opt-pill tire-opt-s" data-tire="soft">SOFT</button>
+                      <button type="button" class="opt-pill tire-opt-m active" data-tire="medium">MEDIUM</button>
+                      <button type="button" class="opt-pill tire-opt-h" data-tire="hard">HARD</button>
+                    </div>
+                  </div>
                 </div>
-                <span class="menu-btn-desc" id="solo-full-desc">Q1/Q2/Q3 → 63랩 · S/M/H 타이어 피트스톱 · 풀 플래그</span>
-              </button>
+              </div>
             </div>
           </div>
         </div>
@@ -175,6 +203,13 @@
 
       <!-- In-Game HUD (hidden until entering race) -->
       <div id="hud" class="hidden">
+        <!-- 5방향(좌·우 측면, 하단 후미, 좌하단·우하단 후측방) 근접 차량 화면 가장자리 반투명 경고 글로우 -->
+        <div class="edge-proximity edge-left" id="hud-edge-left"></div>
+        <div class="edge-proximity edge-right" id="hud-edge-right"></div>
+        <div class="edge-proximity edge-rear" id="hud-edge-rear"></div>
+        <div class="edge-proximity edge-rear-left" id="hud-edge-rear-left"></div>
+        <div class="edge-proximity edge-rear-right" id="hud-edge-rear-right"></div>
+
         <!-- Top-Left: Circuit, Lap & Sector Timings -->
         <div class="hud-panel hud-top-left">
           <div class="circuit-header">
@@ -247,6 +282,7 @@
             <span class="rc-chip" id="hud-rc-session">ONE-SHOT QUALI</span>
             <span class="rc-chip rc-pos hidden" id="hud-rc-pos">P1 / 22</span>
             <span class="rc-chip rc-flag-green" id="hud-rc-flag">GREEN</span>
+            <span class="rc-chip rc-flag-blue hidden" id="hud-rc-blue">BLUE FLAG</span>
             <span class="rc-chip rc-drs off" id="hud-rc-drs">DRS</span>
             <span class="rc-chip rc-tow hidden" id="hud-rc-tow">SLIPSTREAM</span>
             <button type="button" class="hud-btn rc-skip hidden" id="btn-skip-quali">SKIP QUALI →</button>
@@ -266,6 +302,24 @@
           <span class="start-lights-caption" id="hud-lights-caption">HOLD FOR LIGHTS OUT</span>
         </div>
 
+        <!-- 4단계 자동 피트스톱 진행 오버레이 (진입 -> 정차 -> 타이어 교체 -> 출발) -->
+        <div class="pit-overlay hidden" id="hud-pit-overlay">
+          <div class="pit-overlay-head">
+            <span class="pit-stage-badge" id="hud-pit-stage">PIT LANE ENTRY</span>
+            <span class="pit-timer mono" id="hud-pit-timer">0.0s</span>
+          </div>
+          <div class="pit-steps-row">
+            <span class="pit-step" id="pit-step-1">1. 진입</span>
+            <span class="pit-step" id="pit-step-2">2. 정차</span>
+            <span class="pit-step" id="pit-step-3">3. 교체</span>
+            <span class="pit-step" id="pit-step-4">4. 출발</span>
+          </div>
+          <div class="pit-bar-track">
+            <div class="pit-bar-fill" id="hud-pit-bar"></div>
+          </div>
+          <span class="pit-overlay-desc" id="hud-pit-desc">80 km/h 피트 리미터 작동 중</span>
+        </div>
+
         <!-- Top-Right: Minimap + Camera & Input Status -->
         <div class="hud-panel hud-top-right">
           <div class="status-badges">
@@ -275,7 +329,26 @@
           <canvas id="minimap-canvas" width="210" height="150"></canvas>
         </div>
 
-        <!-- Bottom-Center: Telemetry Cluster -->
+        <!-- 우측 상단 미니맵 하단: 풀 레이스 전용 피트스톱 및 다음 타이어 전략 패널 -->
+        <div class="hud-panel hud-pit-panel hidden" id="hud-pit-controls">
+          <div class="pit-panel-row">
+            <button type="button" class="hud-btn pit-box-btn" id="btn-pit-box">BOX [H]</button>
+          </div>
+          <div class="pit-panel-tires">
+            <span class="pit-next-label" id="hud-pit-tire-label">타이어 [G]</span>
+            <div class="pit-tire-group">
+              <button type="button" class="pit-tire-btn soft" data-pit-tire="soft">S</button>
+              <button type="button" class="pit-tire-btn medium" data-pit-tire="medium">M</button>
+              <button type="button" class="pit-tire-btn hard active" data-pit-tire="hard">H</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom-Right: Proximity Radar & Bottom-Center: Compact Telemetry Cluster -->
+        <div class="proximity-radar-wrap hidden" id="hud-proximity-radar-wrap">
+          <canvas id="hud-proximity-radar" width="156" height="156"></canvas>
+        </div>
+
         <div class="hud-panel hud-bottom-center">
           <div class="rpm-leds" id="hud-rpm-leds"></div>
 
@@ -308,17 +381,8 @@
           <div class="quick-telemetry hidden" id="hud-quick-telemetry">
             <span class="qt-pill" id="hud-tire-life">TIRE 100%</span>
             <span class="qt-pill" id="hud-wing-status">WING OK</span>
+            <span class="qt-pill" id="hud-track-limits-pill">TL 0/3</span>
             <span class="qt-pill" id="hud-penalty-pill">PEN +0s</span>
-          </div>
-
-          <div class="hud-actions">
-            <button type="button" class="hud-btn" id="btn-cam">CAM [C]</button>
-            <button type="button" class="hud-btn active" id="btn-line">LINE [L]</button>
-            <button type="button" class="hud-btn" id="btn-gear-mode">AUTO [M]</button>
-            <button type="button" class="hud-btn" id="btn-mute">AUDIO ON</button>
-            <button type="button" class="hud-btn" id="btn-reset">RESET [R]</button>
-            <button type="button" class="hud-btn" id="btn-menu">MENU [ESC]</button>
-            <button type="button" class="hud-btn" id="btn-lobby">LOBBY</button>
           </div>
         </div>
 
@@ -398,6 +462,12 @@
               </table>
             </div>
           </div>
+          <div class="pause-quick-toggles">
+            <button type="button" class="hud-btn" id="btn-cam">CAM [C]</button>
+            <button type="button" class="hud-btn active" id="btn-line">LINE ON [L]</button>
+            <button type="button" class="hud-btn" id="btn-gear-mode">AUTO [M]</button>
+            <button type="button" class="hud-btn" id="btn-reset">RESET [R]</button>
+          </div>
           <div class="pause-menu-list">
             <button type="button" class="pause-btn primary" id="btn-pause-resume">
               <span>게임 계속하기</span>
@@ -427,7 +497,7 @@
       <div class="modal-backdrop hidden" id="settings-modal">
         <div class="modal-card settings-card">
           <div class="modal-header">
-            <h2>조작 설정 (CONTROLS)</h2>
+            <h2>조작 · 오디오 설정 (SETTINGS)</h2>
             <button type="button" class="modal-close" id="btn-settings-close">✕</button>
           </div>
 
@@ -446,6 +516,7 @@
           <div class="settings-tabs">
             <button type="button" class="settings-tab active" id="tab-btn-keyboard">키보드 (KEYBOARD)</button>
             <button type="button" class="settings-tab" id="tab-btn-gamepad">게임패드 (GAMEPAD)</button>
+            <button type="button" class="settings-tab" id="tab-btn-audio">오디오 (AUDIO)</button>
           </div>
 
           <div id="settings-panel-keyboard">
@@ -563,6 +634,47 @@
                 버튼 항목을 누른 뒤 컨트롤러의 새 버튼을 누르세요. (LB/RB로 탭 전환, D-Pad로 항목 이동 및 슬라이더 조절)
               </p>
               <div class="keybind-list gp-bind-list" id="gp-bind-list"></div>
+            </div>
+          </div>
+
+          <div id="settings-panel-audio" class="hidden">
+            <p class="modal-desc">
+              마스터·엔진·효과음 볼륨을 개별 조절할 수 있으며 설정은 자동으로 저장됩니다.
+            </p>
+            <div class="gp-sliders audio-sliders">
+              <div class="gp-slider-row">
+                <div class="gp-slider-head">
+                  <span>사운드 출력 (Audio Output)</span>
+                  <div class="gp-rumble-actions">
+                    <button type="button" class="hud-btn active" id="btn-audio-mute-toggle">사운드 ON</button>
+                    <button type="button" class="hud-btn" id="btn-audio-test">사운드 테스트</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="gp-slider-row">
+                <div class="gp-slider-head">
+                  <span>마스터 볼륨 (Master Volume)</span>
+                  <span class="mono" id="audio-master-val">85%</span>
+                </div>
+                <input type="range" class="gp-range" id="audio-master" min="0" max="1" step="0.05" value="0.85" />
+              </div>
+
+              <div class="gp-slider-row">
+                <div class="gp-slider-head">
+                  <span>엔진 사운드 (Engine Volume)</span>
+                  <span class="mono" id="audio-engine-val">85%</span>
+                </div>
+                <input type="range" class="gp-range" id="audio-engine" min="0" max="1" step="0.05" value="0.85" />
+              </div>
+
+              <div class="gp-slider-row">
+                <div class="gp-slider-head">
+                  <span>효과음 볼륨 (스키드·연석·충돌·DRS)</span>
+                  <span class="mono" id="audio-sfx-val">90%</span>
+                </div>
+                <input type="range" class="gp-range" id="audio-sfx" min="0" max="1" step="0.05" value="0.90" />
+              </div>
             </div>
           </div>
 

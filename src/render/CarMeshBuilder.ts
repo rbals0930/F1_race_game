@@ -1,5 +1,13 @@
 import * as THREE from 'three';
 
+export type VisualTireCompound = 'soft' | 'medium' | 'hard';
+
+const TIRE_COMPOUND_HEX: Record<VisualTireCompound, number> = {
+  soft: 0xef4444,
+  medium: 0xfacc15,
+  hard: 0xf8fafc,
+};
+
 export interface CarVisuals {
   root: THREE.Group;
   frontLeftPivot: THREE.Group;
@@ -8,6 +16,10 @@ export interface CarVisuals {
   setLivery: (primaryHex: string, secondaryHex: string) => void;
   setDrsOpen: (open: boolean) => void;
   setDamage: (level: number) => void;
+  /** 타이어 컴파운드(S/M/H)에 맞춰 4바퀴 사이드월 컬러 링을 갱신한다. */
+  setTireCompound: (compound: VisualTireCompound) => void;
+  /** 피트스톱 정차 중 차체 잭업(m) 및 4바퀴 탈거·장착 슬라이드 오프셋(m)을 적용한다. */
+  setPitAnimation: (jackLiftM: number, wheelDetachM: number) => void;
   updatePose: (
     x: number,
     y: number,
@@ -35,8 +47,10 @@ interface SharedCarGeometries {
   rearEndplate: THREE.BoxGeometry;
   frontTire: THREE.CylinderGeometry;
   frontRim: THREE.CylinderGeometry;
+  frontSidewall: THREE.CylinderGeometry;
   rearTire: THREE.CylinderGeometry;
   rearRim: THREE.CylinderGeometry;
+  rearSidewall: THREE.CylinderGeometry;
 }
 
 let cachedGeos: SharedCarGeometries | null = null;
@@ -48,11 +62,15 @@ function getSharedCarGeometries(): SharedCarGeometries {
   frontTire.rotateZ(Math.PI / 2);
   const frontRim = new THREE.CylinderGeometry(0.34 * 0.55, 0.34 * 0.55, 0.36, 8);
   frontRim.rotateZ(Math.PI / 2);
+  const frontSidewall = new THREE.CylinderGeometry(0.34 * 0.78, 0.34 * 0.78, 0.352, 12);
+  frontSidewall.rotateZ(Math.PI / 2);
 
   const rearTire = new THREE.CylinderGeometry(0.36, 0.36, 0.42, 12);
   rearTire.rotateZ(Math.PI / 2);
   const rearRim = new THREE.CylinderGeometry(0.36 * 0.55, 0.36 * 0.55, 0.44, 8);
   rearRim.rotateZ(Math.PI / 2);
+  const rearSidewall = new THREE.CylinderGeometry(0.36 * 0.78, 0.36 * 0.78, 0.432, 12);
+  rearSidewall.rotateZ(Math.PI / 2);
 
   cachedGeos = {
     chassis: new THREE.BoxGeometry(0.95, 0.44, 3.3),
@@ -70,8 +88,10 @@ function getSharedCarGeometries(): SharedCarGeometries {
     rearEndplate: new THREE.BoxGeometry(0.07, 0.68, 0.56),
     frontTire,
     frontRim,
+    frontSidewall,
     rearTire,
     rearRim,
+    rearSidewall,
   };
   return cachedGeos;
 }
@@ -89,17 +109,22 @@ export function buildCarVisuals(primaryHex: string, secondaryHex: string): CarVi
   const primaryMat = new THREE.MeshLambertMaterial({ color: primaryHex });
   const secondaryMat = new THREE.MeshLambertMaterial({ color: secondaryHex });
   const frontWingMat = new THREE.MeshLambertMaterial({ color: secondaryHex });
+  const sidewallMat = new THREE.MeshBasicMaterial({ color: TIRE_COMPOUND_HEX.medium });
+
+  // 피트스톱 잭업 애니메이션 시 차체 전체를 일괄 상승시키는 서브 그룹
+  const bodyGroup = new THREE.Group();
+  root.add(bodyGroup);
 
   // Main monocoque body (aligned with +Z forward)
   const chassis = new THREE.Mesh(geos.chassis, primaryMat);
   chassis.position.set(0, 0.42, 0.05);
-  root.add(chassis);
+  bodyGroup.add(chassis);
 
   // Tapered nose cone (+Z)
   const nose = new THREE.Mesh(geos.nose, primaryMat);
   nose.position.set(0, 0.34, 2.15);
   nose.rotation.x = 0.09;
-  root.add(nose);
+  bodyGroup.add(nose);
 
   // Front wing assembly (tilts visibly on impact damage)
   const frontWingGroup = new THREE.Group();
@@ -110,38 +135,38 @@ export function buildCarVisuals(primaryHex: string, secondaryHex: string): CarVi
   const fEndR = new THREE.Mesh(geos.frontEndplate, primaryMat);
   fEndR.position.set(-1.02, 0.1, 0);
   frontWingGroup.add(frontWing, fEndL, fEndR);
-  root.add(frontWingGroup);
+  bodyGroup.add(frontWingGroup);
 
   // Sidepods
   const podL = new THREE.Mesh(geos.sidepod, primaryMat);
   podL.position.set(0.68, 0.38, -0.15);
   const podR = new THREE.Mesh(geos.sidepod, primaryMat);
   podR.position.set(-0.68, 0.38, -0.15);
-  root.add(podL, podR);
+  bodyGroup.add(podL, podR);
 
   // Floor plank
   const floor = new THREE.Mesh(geos.floor, sharedCarbonMat);
   floor.position.set(0, 0.16, -0.15);
-  root.add(floor);
+  bodyGroup.add(floor);
 
   // Engine cover & shark fin
   const engineCover = new THREE.Mesh(geos.engineCover, secondaryMat);
   engineCover.position.set(0, 0.72, -0.85);
-  root.add(engineCover);
+  bodyGroup.add(engineCover);
 
   // Airbox / T-cam pod
   const tcamStem = new THREE.Mesh(geos.tcamStem, sharedCarbonMat);
   tcamStem.position.set(0, 1.08, -0.25);
   const tcamBar = new THREE.Mesh(geos.tcamBar, primaryMat);
   tcamBar.position.set(0, 1.22, -0.25);
-  root.add(tcamStem, tcamBar);
+  bodyGroup.add(tcamStem, tcamBar);
 
   // Driver helmet & Halo
   const helmet = new THREE.Mesh(geos.helmet, sharedHelmetMat);
   helmet.position.set(0, 0.76, 0.15);
   const halo = new THREE.Mesh(geos.halo, sharedCarbonMat);
   halo.position.set(0, 0.87, 0.32);
-  root.add(helmet, halo);
+  bodyGroup.add(helmet, halo);
 
   // Rear wing + DRS flap
   const rearWingFlap = new THREE.Mesh(geos.rearWingTop, secondaryMat);
@@ -150,12 +175,16 @@ export function buildCarVisuals(primaryHex: string, secondaryHex: string): CarVi
   rEndL.position.set(0.75, 0.72, -2.15);
   const rEndR = new THREE.Mesh(geos.rearEndplate, primaryMat);
   rEndR.position.set(-0.75, 0.72, -2.15);
-  root.add(rearWingFlap, rEndL, rEndR);
+  bodyGroup.add(rearWingFlap, rEndL, rEndR);
 
   const makeWheel = (isFront: boolean): THREE.Mesh => {
     const wheel = new THREE.Mesh(isFront ? geos.frontTire : geos.rearTire, sharedTireMat);
+    const sidewall = new THREE.Mesh(
+      isFront ? geos.frontSidewall : geos.rearSidewall,
+      sidewallMat
+    );
     const rim = new THREE.Mesh(isFront ? geos.frontRim : geos.rearRim, sharedRimMat);
-    wheel.add(rim);
+    wheel.add(sidewall, rim);
     return wheel;
   };
 
@@ -205,6 +234,18 @@ export function buildCarVisuals(primaryHex: string, secondaryHex: string): CarVi
       frontWingGroup.rotation.z = clamped * 0.28;
       frontWingGroup.position.y = 0.16 - clamped * 0.06;
       frontWingMat.color.copy(currentSecondary).lerp(damageTint, clamped * 1.4);
+    },
+    setTireCompound: (compound) => {
+      sidewallMat.color.setHex(TIRE_COMPOUND_HEX[compound]);
+    },
+    setPitAnimation: (jackLiftM, wheelDetachM) => {
+      const lift = Math.max(0, jackLiftM);
+      const detach = Math.max(0, wheelDetachM);
+      bodyGroup.position.y = lift;
+      frontLeftPivot.position.set(0.95 + detach, 0.34 + lift * 0.75, 1.65);
+      frontRightPivot.position.set(-0.95 - detach, 0.34 + lift * 0.75, 1.65);
+      rlWheel.position.set(0.98 + detach, 0.36 + lift * 0.75, -1.55);
+      rrWheel.position.set(-0.98 - detach, 0.36 + lift * 0.75, -1.55);
     },
     updatePose: (x, y, z, yaw, pitch, steerAngle, wheelSpinAngle) => {
       root.position.set(x, y, z);

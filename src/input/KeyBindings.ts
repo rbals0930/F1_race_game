@@ -8,7 +8,9 @@ export type KeyAction =
   | 'camera'
   | 'brakingLine'
   | 'gearMode'
-  | 'reset';
+  | 'reset'
+  | 'pitTire'
+  | 'pitBox';
 
 export type KeyBindings = Record<KeyAction, string>;
 
@@ -23,6 +25,8 @@ export const DEFAULT_KEY_BINDINGS: KeyBindings = {
   brakingLine: 'KeyL',
   gearMode: 'KeyM',
   reset: 'KeyR',
+  pitTire: 'KeyG',
+  pitBox: 'KeyH',
 };
 
 export const KEY_ACTION_ORDER: KeyAction[] = [
@@ -36,6 +40,8 @@ export const KEY_ACTION_ORDER: KeyAction[] = [
   'brakingLine',
   'gearMode',
   'reset',
+  'pitTire',
+  'pitBox',
 ];
 
 export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
@@ -49,6 +55,8 @@ export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
   brakingLine: '브레이킹 라인 (Line)',
   gearMode: '자동/수동 변속 (Gear Mode)',
   reset: '트랙 복귀 (Reset)',
+  pitTire: '다음 타이어 선택 (Pit Tire)',
+  pitBox: '피트인 요청 (BOX)',
 };
 
 const STORAGE_KEY = 'imola_simcade_keybindings_v1';

@@ -137,4 +137,37 @@ export class CameraController {
       camera.updateProjectionMatrix();
     }
   }
+
+  /** 피트스톱 정차·타이어 교체 중 차량과 피트 크루가 한눈에 보이는 대각선 중계 뷰로 전환한다. */
+  public updatePitStopView(
+    camera: THREE.PerspectiveCamera,
+    car: CameraTargetPose,
+    dt: number,
+    serviceProgress01: number
+  ): void {
+    const safeDt = Math.max(0.001, Math.min(0.05, dt));
+    const fwdX = Math.sin(car.yaw);
+    const fwdZ = Math.cos(car.yaw);
+    const leftX = Math.cos(car.yaw);
+    const leftZ = -Math.sin(car.yaw);
+
+    // 작업 진행에 따라 살짝 패닝하는 방송용 피트박스 카메라
+    const pan = (serviceProgress01 - 0.5) * 1.4;
+    const targetX = car.x + fwdX * (4.8 + pan) + leftX * 4.4;
+    const targetY = car.y + 2.35;
+    const targetZ = car.z + fwdZ * (4.8 + pan) + leftZ * 4.4;
+
+    const alpha = 1 - Math.exp(-5.5 * safeDt);
+    camera.position.x += (targetX - camera.position.x) * alpha;
+    camera.position.y += (targetY - camera.position.y) * alpha;
+    camera.position.z += (targetZ - camera.position.z) * alpha;
+    camera.lookAt(car.x + fwdX * 0.4, car.y + 0.72, car.z + fwdZ * 0.4);
+
+    const targetFov = 54;
+    if (Math.abs(camera.fov - targetFov) > 0.05) {
+      camera.fov += (targetFov - camera.fov) * Math.min(1, safeDt * 7);
+      camera.updateProjectionMatrix();
+    }
+    this.initialized = false;
+  }
 }

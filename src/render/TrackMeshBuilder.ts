@@ -1,7 +1,12 @@
 import * as THREE from 'three';
 import type { RacingLineProfile } from '../track/RacingLineOptimizer';
 import { TrackSpline } from '../track/TrackSpline';
-import type { TrackSample } from '../track/types';
+import type { TeamDef, TrackSample } from '../track/types';
+
+export interface TeamPitCrewState {
+  approach01: number;
+  greenLight: boolean;
+}
 
 export interface TrackVisuals {
   group: THREE.Group;
@@ -14,6 +19,8 @@ export interface TrackVisuals {
   ) => void;
   setBrakingLineVisible: (visible: boolean) => void;
   setGantryLights: (litCount: number) => void;
+  /** 11개 팀별 피트박스 크루 접근 비율(0=대기, 1=밀착) 및 출발 신호등(초록/빨강)을 갱신한다. */
+  setTeamPitCrewStates: (states: readonly TeamPitCrewState[]) => void;
   dispose: () => void;
 }
 
@@ -188,7 +195,7 @@ function buildSegmentedSideMesh(
   return new THREE.Mesh(geo, mat);
 }
 
-export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
+export function buildTrackVisuals(track: TrackSpline, teams: TeamDef[] = []): TrackVisuals {
   const group = new THREE.Group();
   const samples = track.samples;
   const isSpaTheme = track.definition.environmentTheme === 'spa';
@@ -418,8 +425,10 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
   };
   group.add(buildWall(-1), buildWall(1));
 
-  // 7. Start/Finish Line + Gantry + Grandstands
+  // 7. Start/Finish Line + Gantry + Grandstands + 22-Car Starting Grid + 3D Pit Lane & 11 Team Garages
   const gantryBulbs = addStartFinishStructures(group, samples[0]);
+  addStartingGridMarkings(group, track);
+  const pitCrewCtrl = addPitLaneAndGarages(group, track, teams);
 
   // 8. 차량별 레코드라인 및 동적 브레이킹 포인트 스트립
   const n = samples.length;
@@ -540,6 +549,7 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
         mat.color.setHex(i < litCount ? 0xef4444 : 0x1e293b);
       }
     },
+    setTeamPitCrewStates: pitCrewCtrl.setStates,
     dispose: () => {
       disposeGroupResources(group);
     },
@@ -616,4 +626,463 @@ function addStartFinishStructures(group: THREE.Group, start: TrackSample): THREE
 
   group.add(sfGroup);
   return bulbs;
+}
+
+/** 스플라인 아크 거리 s 지점의 보간된 위치·접선·우측벡터·경사각을 산출한다. */
+function sampleTrackPoseAtS(
+  track: TrackSpline,
+  sRaw: number
+): {
+  x: number;
+  y: number;
+  z: number;
+  tx: number;
+  tz: number;
+  rx: number;
+  rz: number;
+  yaw: number;
+  pitch: number;
+  widthRight: number;
+} {
+  const total = track.totalLength;
+  const s = ((sRaw % total) + total) % total;
+  const n = track.samples.length;
+  const fIdx = (s / total) * n;
+  const i0 = Math.floor(fIdx) % n;
+  const i1 = (i0 + 1) % n;
+  const alpha = fIdx - Math.floor(fIdx);
+
+  const a = track.samples[i0];
+  const b = track.samples[i1];
+  const x = a.position.x + (b.position.x - a.position.x) * alpha;
+  const y = a.position.y + (b.position.y - a.position.y) * alpha;
+  const z = a.position.z + (b.position.z - a.position.z) * alpha;
+  const tx = a.tangent.x + (b.tangent.x - a.tangent.x) * alpha;
+  const tz = a.tangent.z + (b.tangent.z - a.tangent.z) * alpha;
+  const rx = a.right.x + (b.right.x - a.right.x) * alpha;
+  const rz = a.right.z + (b.right.z - a.right.z) * alpha;
+  const ds = total / n;
+  const slope = (b.position.y - a.position.y) / ds;
+
+  return {
+    x,
+    y,
+    z,
+    tx,
+    tz,
+    rx,
+    rz,
+    yaw: Math.atan2(tx, tz),
+    pitch: Math.atan(slope),
+    widthRight: a.widthRight + (b.widthRight - a.widthRight) * alpha,
+  };
+}
+
+/** 22대 F1 스탠딩 스타트 규격에 맞춘 바닥 그리드 박스(U자 백선 + 황색 정지선 + 번호)를 배치한다. */
+function addStartingGridMarkings(group: THREE.Group, track: TrackSpline): void {
+  const gridGroup = new THREE.Group();
+  const whiteMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc, side: THREE.DoubleSide });
+  const yellowMat = new THREE.MeshBasicMaterial({ color: 0xfacc15, side: THREE.DoubleSide });
+
+  const frontBarGeo = new THREE.PlaneGeometry(2.7, 0.22);
+  const sideBarGeo = new THREE.PlaneGeometry(0.22, 1.85);
+  const yellowMarkGeo = new THREE.PlaneGeometry(0.55, 0.16);
+  const numPlaneGeo = new THREE.PlaneGeometry(1.1, 1.1);
+
+  for (let idx = 0; idx < 22; idx++) {
+    // RaceSessionManager.startMainRace()와 100% 동일한 그리드 좌표
+    const slotDistBehind = 14 + idx * 8.5;
+    const lateral = idx % 2 === 0 ? -2.7 : 2.7;
+    const pose = sampleTrackPoseAtS(track, track.totalLength - slotDistBehind);
+
+    const slot = new THREE.Group();
+    slot.rotation.order = 'YXZ';
+    slot.position.set(
+      pose.x + pose.rx * lateral,
+      pose.y + 0.068,
+      pose.z + pose.rz * lateral
+    );
+    slot.rotation.y = pose.yaw;
+    slot.rotation.x = -pose.pitch;
+
+    // 전방 U자 가로선 (+Z가 진행 방향)
+    const frontBar = new THREE.Mesh(frontBarGeo, whiteMat);
+    frontBar.rotation.x = -Math.PI / 2;
+    frontBar.position.set(0, 0, 2.85);
+
+    const leftBar = new THREE.Mesh(sideBarGeo, whiteMat);
+    leftBar.rotation.x = -Math.PI / 2;
+    leftBar.position.set(1.24, 0, 2.02);
+
+    const rightBar = new THREE.Mesh(sideBarGeo, whiteMat);
+    rightBar.rotation.x = -Math.PI / 2;
+    rightBar.position.set(-1.24, 0, 2.02);
+
+    // 앞바퀴 정지 위치 기준 황색 보조 마커
+    const yellowMarker = new THREE.Mesh(yellowMarkGeo, yellowMat);
+    yellowMarker.rotation.x = -Math.PI / 2;
+    yellowMarker.position.set(idx % 2 === 0 ? 1.65 : -1.65, 0.002, 1.65);
+
+    slot.add(frontBar, leftBar, rightBar, yellowMarker);
+
+    // 바닥 그리드 순위 번호 (1~22)
+    if (typeof document !== 'undefined') {
+      const c = document.createElement('canvas');
+      c.width = 64;
+      c.height = 64;
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, 64, 64);
+        ctx.fillStyle = 'rgba(248, 250, 252, 0.78)';
+        ctx.font = '900 36px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(idx + 1), 32, 34);
+      }
+      const numTex = new THREE.CanvasTexture(c);
+      const numMesh = new THREE.Mesh(
+        numPlaneGeo,
+        new THREE.MeshBasicMaterial({ map: numTex, transparent: true, side: THREE.DoubleSide })
+      );
+      numMesh.rotation.x = -Math.PI / 2;
+      numMesh.rotation.z = Math.PI;
+      numMesh.position.set(0, 0.002, 3.65);
+      slot.add(numMesh);
+    }
+
+    gridGroup.add(slot);
+  }
+
+  group.add(gridGroup);
+}
+
+function smoothstep01(x: number): number {
+  const t = Math.max(0, Math.min(1, x));
+  return t * t * (3 - 2 * t);
+}
+
+/** 홈 스트레이트 우측 본선과 자연스럽게 연결되는 확장형 3D 피트레인, 피트월, 11개 팀 개러지·피트박스·크루를 배치한다. */
+function addPitLaneAndGarages(
+  group: THREE.Group,
+  track: TrackSpline,
+  teams: TeamDef[]
+): { setStates: (states: readonly TeamPitCrewState[]) => void } {
+  const pitGroup = new THREE.Group();
+  const total = track.totalLength;
+
+  // 피트레인 레이아웃 상수 (RaceSessionManager와 동일 기준)
+  const ENTRY_START_S = -255;
+  const WALL_START_S = -185;
+  const WALL_END_S = 25;
+  const EXIT_END_S = 100;
+  const WALL_EXTRA = 2.2;
+  const LANE_DIVIDER_EXTRA = 8.6;
+  const BOX_CENTER_EXTRA = 11.6;
+  const OUTER_EXTRA = 15.8;
+
+  // 1. 본선 아스팔트와 틈 없이 이어지는 Y자 진입/탈출 램프 + 확장형 피트레인 포장 (폭 13.6m)
+  const segCount = 96;
+  const pitPos: number[] = [];
+  const pitIdx: number[] = [];
+  const blendPos: number[] = [];
+  const blendIdx: number[] = [];
+
+  for (let i = 0; i <= segCount; i++) {
+    const u = i / segCount;
+    const sNow = ENTRY_START_S + (EXIT_END_S - ENTRY_START_S) * u;
+    const p = sampleTrackPoseAtS(track, total + sNow);
+
+    // 진입/탈출 구간은 본선 우측 가장자리(widthRight - 0.15)에서 시작해 부드럽게 확장·수렴
+    let rampBlend = 1.0;
+    if (sNow < WALL_START_S) {
+      rampBlend = smoothstep01((sNow - ENTRY_START_S) / (WALL_START_S - ENTRY_START_S));
+    } else if (sNow > WALL_END_S) {
+      rampBlend = 1.0 - smoothstep01((sNow - WALL_END_S) / (EXIT_END_S - WALL_END_S));
+    }
+
+    // 본선–피트월 사이 에이프런까지 한 장의 연속 아스팔트로 깔아 잔디 틈을 완전히 제거
+    const innerOff = p.widthRight - 0.15;
+    const outerOff = p.widthRight + 0.35 + (OUTER_EXTRA - 0.35) * rampBlend;
+
+    const ix = p.x + p.rx * innerOff;
+    const iz = p.z + p.rz * innerOff;
+    const ox = p.x + p.rx * outerOff;
+    const oz = p.z + p.rz * outerOff;
+    pitPos.push(ix, p.y + 0.043, iz, ox, p.y + 0.043, oz);
+    if (i < segCount) {
+      const b = i * 2;
+      pitIdx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+    }
+
+    // 피트레인 외곽 경계 흰색 가이드라인
+    const blIn = outerOff - 0.28;
+    const blOut = outerOff - 0.05;
+    blendPos.push(
+      p.x + p.rx * blIn,
+      p.y + 0.062,
+      p.z + p.rz * blIn,
+      p.x + p.rx * blOut,
+      p.y + 0.062,
+      p.z + p.rz * blOut
+    );
+    if (i < segCount) {
+      const b = i * 2;
+      blendIdx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+    }
+  }
+
+  const pitGeo = new THREE.BufferGeometry();
+  pitGeo.setAttribute('position', new THREE.Float32BufferAttribute(pitPos, 3));
+  pitGeo.setIndex(pitIdx);
+  pitGeo.computeVertexNormals();
+  pitGroup.add(
+    new THREE.Mesh(
+      pitGeo,
+      new THREE.MeshLambertMaterial({ color: 0x232730, side: THREE.DoubleSide })
+    )
+  );
+
+  const blendGeo = new THREE.BufferGeometry();
+  blendGeo.setAttribute('position', new THREE.Float32BufferAttribute(blendPos, 3));
+  blendGeo.setIndex(blendIdx);
+  pitGroup.add(
+    new THREE.Mesh(
+      blendGeo,
+      new THREE.MeshBasicMaterial({ color: 0xe2e8f0, side: THREE.DoubleSide })
+    )
+  );
+
+  // 2. 패스트 레인(주행) / 워킹 레인(피트박스) 구분 흰색 라인 (s = -185 ~ +25)
+  const divSegs = 44;
+  const divPos: number[] = [];
+  const divIdx: number[] = [];
+  for (let i = 0; i <= divSegs; i++) {
+    const sNow = WALL_START_S + ((WALL_END_S - WALL_START_S) * i) / divSegs;
+    const p = sampleTrackPoseAtS(track, total + sNow);
+    const lOff = p.widthRight + LANE_DIVIDER_EXTRA - 0.1;
+    const rOff = p.widthRight + LANE_DIVIDER_EXTRA + 0.1;
+    divPos.push(
+      p.x + p.rx * lOff,
+      p.y + 0.064,
+      p.z + p.rz * lOff,
+      p.x + p.rx * rOff,
+      p.y + 0.064,
+      p.z + p.rz * rOff
+    );
+    if (i < divSegs) {
+      const b = i * 2;
+      divIdx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+    }
+  }
+  const divGeo = new THREE.BufferGeometry();
+  divGeo.setAttribute('position', new THREE.Float32BufferAttribute(divPos, 3));
+  divGeo.setIndex(divIdx);
+  pitGroup.add(
+    new THREE.Mesh(divGeo, new THREE.MeshBasicMaterial({ color: 0xf8fafc, side: THREE.DoubleSide }))
+  );
+
+  // 3. 피트 속도 제한(80 km/h) 시작선(-185m) 및 해제선(+25m) 바닥 마킹
+  const limitMat = new THREE.MeshBasicMaterial({ color: 0xfacc15, side: THREE.DoubleSide });
+  for (const sLine of [WALL_START_S, WALL_END_S]) {
+    const p = sampleTrackPoseAtS(track, total + sLine);
+    const lineWidth = OUTER_EXTRA - WALL_EXTRA;
+    const centerOff = p.widthRight + (WALL_EXTRA + OUTER_EXTRA) * 0.5;
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(lineWidth, 0.36), limitMat);
+    m.rotation.order = 'YXZ';
+    m.position.set(p.x + p.rx * centerOff, p.y + 0.066, p.z + p.rz * centerOff);
+    m.rotation.y = p.yaw;
+    m.rotation.x = -Math.PI / 2 - p.pitch;
+    pitGroup.add(m);
+  }
+
+  // 4. 본선과 피트레인을 구분하는 콘크리트 피트월 (s = -185m ~ +25m)
+  const wallSegs = 44;
+  const wallPos: number[] = [];
+  const wallIdx: number[] = [];
+  for (let i = 0; i <= wallSegs; i++) {
+    const sNow = WALL_START_S + ((WALL_END_S - WALL_START_S) * i) / wallSegs;
+    const p = sampleTrackPoseAtS(track, total + sNow);
+    const wx = p.x + p.rx * (p.widthRight + WALL_EXTRA);
+    const wz = p.z + p.rz * (p.widthRight + WALL_EXTRA);
+    wallPos.push(wx, p.y + 0.04, wz, wx, p.y + 1.15, wz);
+    if (i < wallSegs) {
+      const b = i * 2;
+      wallIdx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+    }
+  }
+  const wallGeo = new THREE.BufferGeometry();
+  wallGeo.setAttribute('position', new THREE.Float32BufferAttribute(wallPos, 3));
+  wallGeo.setIndex(wallIdx);
+  wallGeo.computeVertexNormals();
+  pitGroup.add(
+    new THREE.Mesh(
+      wallGeo,
+      new THREE.MeshLambertMaterial({ color: 0xdbe4ef, side: THREE.DoubleSide })
+    )
+  );
+
+  // 5. 11개 팀 개러지, 팀별 피트박스 마킹, 오버헤드 신호등, 팀 컬러 피트 크루 배치
+  const teamCount = Math.max(1, teams.length || 11);
+  const rigMat = new THREE.MeshLambertMaterial({ color: 0x334155 });
+  const garageBodyMat = new THREE.MeshLambertMaterial({ color: 0x1e293b });
+  const garageDoorMat = new THREE.MeshLambertMaterial({ color: 0x0b101b });
+  const garageRoofMat = new THREE.MeshLambertMaterial({ color: 0x475569 });
+  const suitMat = new THREE.MeshLambertMaterial({ color: 0x0f172a });
+  const helmetMat = new THREE.MeshLambertMaterial({ color: 0xf8fafc });
+
+  const boxFrontGeo = new THREE.PlaneGeometry(3.2, 0.22);
+  const boxSideGeo = new THREE.PlaneGeometry(0.22, 5.8);
+  const rigPostGeo = new THREE.BoxGeometry(0.24, 3.6, 0.24);
+  const rigArmGeo = new THREE.BoxGeometry(3.9, 0.2, 0.24);
+  const pitLightGeo = new THREE.BoxGeometry(0.92, 0.32, 0.28);
+  const garageWallGeo = new THREE.BoxGeometry(6.0, 4.7, 14.4);
+  const garageDoorGeo = new THREE.BoxGeometry(0.35, 3.2, 8.6);
+  const garageRoofGeo = new THREE.BoxGeometry(7.6, 0.42, 14.8);
+  const fasciaGeo = new THREE.BoxGeometry(0.38, 0.85, 14.2);
+  const signGeo = new THREE.PlaneGeometry(8.8, 0.78);
+  const bodyGeo = new THREE.BoxGeometry(0.46, 0.85, 0.32);
+  const headGeo = new THREE.SphereGeometry(0.18, 8, 8);
+  const legGeo = new THREE.BoxGeometry(0.4, 0.65, 0.26);
+
+  const teamControllers: Array<{
+    lightMat: THREE.MeshBasicMaterial;
+    crews: Array<{
+      mesh: THREE.Group;
+      idleX: number;
+      workX: number;
+      idleZ: number;
+      workZ: number;
+    }>;
+  }> = [];
+
+  for (let tIdx = 0; tIdx < teamCount; tIdx++) {
+    const team = teams[tIdx];
+    const primaryHex = team?.colors.primary ?? '#f97316';
+    const labelText = team?.shortName ?? `TEAM ${tIdx + 1}`;
+    const pitBoxS = -165 + tIdx * 15;
+    const boxPose = sampleTrackPoseAtS(track, total + pitBoxS);
+    const boxLateral = boxPose.widthRight + BOX_CENTER_EXTRA;
+
+    const boxGroup = new THREE.Group();
+    boxGroup.rotation.order = 'YXZ';
+    boxGroup.position.set(
+      boxPose.x + boxPose.rx * boxLateral,
+      boxPose.y + 0.062,
+      boxPose.z + boxPose.rz * boxLateral
+    );
+    boxGroup.rotation.y = boxPose.yaw;
+    boxGroup.rotation.x = -boxPose.pitch;
+
+    // 팀 컬러 피트박스 바닥 사각형
+    const teamOutlineMat = new THREE.MeshBasicMaterial({ color: primaryHex, side: THREE.DoubleSide });
+    const boxFront = new THREE.Mesh(boxFrontGeo, teamOutlineMat);
+    boxFront.rotation.x = -Math.PI / 2;
+    boxFront.position.set(0, 0.01, 2.8);
+    const boxBack = new THREE.Mesh(boxFrontGeo, teamOutlineMat);
+    boxBack.rotation.x = -Math.PI / 2;
+    boxBack.position.set(0, 0.01, -2.8);
+    const boxLeft = new THREE.Mesh(boxSideGeo, teamOutlineMat);
+    boxLeft.rotation.x = -Math.PI / 2;
+    boxLeft.position.set(1.5, 0.01, 0);
+    const boxRight = new THREE.Mesh(boxSideGeo, teamOutlineMat);
+    boxRight.rotation.x = -Math.PI / 2;
+    boxRight.position.set(-1.5, 0.01, 0);
+    boxGroup.add(boxFront, boxBack, boxLeft, boxRight);
+
+    // 오버헤드 피트 갠트리 & 팀별 출발 신호등
+    const rigPost = new THREE.Mesh(rigPostGeo, rigMat);
+    rigPost.position.set(-3.4, 1.8, 2.6);
+    const rigArm = new THREE.Mesh(rigArmGeo, rigMat);
+    rigArm.position.set(-1.45, 3.45, 2.6);
+    const lightMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+    const pitLight = new THREE.Mesh(pitLightGeo, lightMat);
+    pitLight.position.set(0, 3.16, 2.6);
+    boxGroup.add(rigPost, rigArm, pitLight);
+
+    // 팀 개러지 건물 + 셔터 + 팀 컬러 파사드 간판 (피트박스 우측 외곽, -X가 우측)
+    const gBody = new THREE.Mesh(garageWallGeo, garageBodyMat);
+    gBody.position.set(-7.2, 2.35, 0);
+    const gDoor = new THREE.Mesh(garageDoorGeo, garageDoorMat);
+    gDoor.position.set(-4.15, 1.6, 0);
+    const gRoof = new THREE.Mesh(garageRoofGeo, garageRoofMat);
+    gRoof.position.set(-6.8, 4.85, 0);
+    const fasciaMat = new THREE.MeshLambertMaterial({ color: primaryHex });
+    const gFascia = new THREE.Mesh(fasciaGeo, fasciaMat);
+    gFascia.position.set(-4.12, 3.95, 0);
+    boxGroup.add(gBody, gDoor, gRoof, gFascia);
+
+    // 팀명 간판 텍스트 (피트레인 방향 +X를 바라봄)
+    if (typeof document !== 'undefined') {
+      const c = document.createElement('canvas');
+      c.width = 512;
+      c.height = 64;
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, 512, 64);
+        ctx.fillStyle = primaryHex;
+        ctx.fillRect(0, 0, 18, 64);
+        ctx.fillRect(494, 0, 18, 64);
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = '900 34px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(labelText.toUpperCase(), 256, 34);
+      }
+      const signTex = new THREE.CanvasTexture(c);
+      const signMesh = new THREE.Mesh(
+        signGeo,
+        new THREE.MeshBasicMaterial({ map: signTex })
+      );
+      signMesh.position.set(-3.91, 3.95, 0);
+      signMesh.rotation.y = Math.PI / 2;
+      boxGroup.add(signMesh);
+    }
+
+    // 팀 컬러 유니폼 로우폴리 피트 크루 5명
+    const vestMat = new THREE.MeshLambertMaterial({ color: primaryHex });
+    const makeCrew = (): THREE.Group => {
+      const g = new THREE.Group();
+      const legs = new THREE.Mesh(legGeo, suitMat);
+      legs.position.y = 0.325;
+      const torso = new THREE.Mesh(bodyGeo, vestMat);
+      torso.position.y = 1.05;
+      const head = new THREE.Mesh(headGeo, helmetMat);
+      head.position.y = 1.66;
+      g.add(legs, torso, head);
+      return g;
+    };
+
+    const crews = [
+      { mesh: makeCrew(), idleX: 2.2, workX: 1.5, idleZ: 1.65, workZ: 1.65 },
+      { mesh: makeCrew(), idleX: -2.4, workX: -1.5, idleZ: 1.65, workZ: 1.65 },
+      { mesh: makeCrew(), idleX: 2.2, workX: 1.52, idleZ: -1.55, workZ: -1.55 },
+      { mesh: makeCrew(), idleX: -2.4, workX: -1.52, idleZ: -1.55, workZ: -1.55 },
+      { mesh: makeCrew(), idleX: -1.65, workX: 0, idleZ: 3.7, workZ: 3.4 },
+    ];
+    for (const cr of crews) {
+      cr.mesh.position.set(cr.idleX, 0, cr.idleZ);
+      boxGroup.add(cr.mesh);
+    }
+
+    teamControllers.push({ lightMat, crews });
+    pitGroup.add(boxGroup);
+  }
+
+  group.add(pitGroup);
+
+  return {
+    setStates: (states: readonly TeamPitCrewState[]) => {
+      for (let i = 0; i < teamControllers.length; i++) {
+        const ctrl = teamControllers[i];
+        const st = states[i];
+        const t = st ? Math.max(0, Math.min(1, st.approach01)) : 0;
+        for (const cr of ctrl.crews) {
+          cr.mesh.position.x = cr.idleX + (cr.workX - cr.idleX) * t;
+          cr.mesh.position.z = cr.idleZ + (cr.workZ - cr.idleZ) * t;
+        }
+        ctrl.lightMat.color.setHex(st?.greenLight ? 0x22c55e : 0xef4444);
+      }
+    },
+  };
 }
