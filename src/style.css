@@ -1762,6 +1762,68 @@ body,
   width: min(490px, 94vw);
 }
 
+.assist-bar {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 128, 0, 0.28);
+}
+
+.assist-bar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.assist-bar-title {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: #f8fafc;
+}
+
+.assist-pill-group {
+  display: inline-grid;
+  grid-template-columns: repeat(3, auto);
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.assist-pill-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 800;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.assist-pill-btn:hover {
+  color: var(--text-main);
+}
+
+.assist-pill-btn.active {
+  background: rgba(255, 128, 0, 0.24);
+  border-color: rgba(255, 128, 0, 0.65);
+  color: #fff7ed;
+}
+
+.assist-bar-desc {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
 .settings-tabs {
   display: grid;
   grid-template-columns: 1fr 1fr;

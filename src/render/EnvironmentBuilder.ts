@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { computeRacingLineProfile } from '../track/RacingLineOptimizer';
 import { TrackSpline } from '../track/TrackSpline';
 import type { TrackEnvironmentTheme, TrackSample } from '../track/types';
 
@@ -634,11 +635,160 @@ function addSponsorBridges(
   }
 }
 
-function addBrakingBoards(group: THREE.Group, track: TrackSpline): void {
+export interface BrakingBoardSpec {
+  /** 코너 진입(턴인 시작) 샘플 인덱스 */
+  entryIndex: number;
+  /** 표지판이 설치될 샘플 인덱스 */
+  boardIndex: number;
+  /** 코너 진입 지점까지의 실제 거리 (150 | 100 | 50m) */
+  distanceM: 150 | 100 | 50;
+  /** 트랙 좌/우 코너 바깥쪽 설치 방향 (-1=좌측, +1=우측) */
+  sideSign: -1 | 1;
+  /** 진입 시 감속 폭 (km/h) */
+  speedDropKmh: number;
+}
+
+const BOARD_REFERENCE_STATS = {
+  topSpeed: 90,
+  acceleration: 90,
+  cornering: 90,
+  braking: 90,
+  tireManagement: 90,
+};
+
+/**
+ * 레코드라인 기반 실제 감속 코너만 선별해 FIA 기준(코너 진입점 기준 150/100/50m, 바깥쪽)으로
+ * 코너 거리 표지판 배치 명세를 산출한다.
+ */
+export function computeBrakingBoardSpecs(track: TrackSpline): BrakingBoardSpec[] {
   const samples = track.samples;
   const n = samples.length;
   const ds = track.totalLength / n;
-  const minZoneSpacingSamples = Math.round(240 / ds);
+  const profile = computeRacingLineProfile(track, BOARD_REFERENCE_STATS);
+
+  const isBrake = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    isBrake[i] = profile.brakeIntensity[i] >= 0.6 ? 1 : 0;
+  }
+
+  // 1. 연속된 실제 브레이킹 구간 추출 (S/F 경계 래핑 포함)
+  const rawZones: Array<{ startIdx: number; endIdx: number }> = [];
+  for (let i = 0; i < n; i++) {
+    if (isBrake[i] === 1 && isBrake[(i - 1 + n) % n] === 0) {
+      let len = 1;
+      while (len < n && isBrake[(i + len) % n] === 1) {
+        len++;
+      }
+      rawZones.push({ startIdx: i, endIdx: (i + len - 1) % n });
+    }
+  }
+  if (rawZones.length === 0) return [];
+
+  // 2. 120m 이내로 이어진 소구간들은 하나의 코너 복합 구간으로 병합
+  const mergeGapSamples = Math.round(120 / ds);
+  const mergedZones: Array<{ startIdx: number; endIdx: number }> = [{ ...rawZones[0] }];
+  for (let z = 1; z < rawZones.length; z++) {
+    const prev = mergedZones[mergedZones.length - 1];
+    const curr = rawZones[z];
+    const gap = (curr.startIdx - prev.endIdx - 1 + n) % n;
+    if (gap <= mergeGapSamples) {
+      prev.endIdx = curr.endIdx;
+    } else {
+      mergedZones.push({ ...curr });
+    }
+  }
+  if (mergedZones.length > 1) {
+    const first = mergedZones[0];
+    const last = mergedZones[mergedZones.length - 1];
+    const wrapGap = (first.startIdx - last.endIdx - 1 + n) % n;
+    if (wrapGap <= mergeGapSamples) {
+      first.startIdx = last.startIdx;
+      mergedZones.pop();
+    }
+  }
+
+  // 3. 주요 브레이킹 코너 필터링 및 진입점(0m) 기준 정확한 표지판 위치 산출
+  const minZoneSpacingSamples = Math.round(230 / ds);
+  const acceptedEntries: number[] = [];
+  const specs: BrakingBoardSpec[] = [];
+
+  for (const zone of mergedZones) {
+    const zoneLenSamples = (zone.endIdx - zone.startIdx + n) % n;
+    const vStartKmh = profile.targetSpeeds[zone.startIdx] * 3.6;
+
+    let vMinKmh = vStartKmh;
+    const minScanSamples = zoneLenSamples + Math.round(120 / ds);
+    for (let k = 0; k <= minScanSamples; k++) {
+      const v = profile.targetSpeeds[(zone.startIdx + k) % n] * 3.6;
+      if (v < vMinKmh) vMinKmh = v;
+    }
+    const speedDropKmh = vStartKmh - vMinKmh;
+    if (speedDropKmh < 50) continue;
+
+    // 코너 진입(턴인 시작: 실제 곡률 |2*c| >= 0.009) 지점을 0m 기준점으로 산출
+    let entryIdx = zone.endIdx;
+    const entryScanMax = zoneLenSamples + Math.round(90 / ds);
+    for (let k = 0; k <= entryScanMax; k++) {
+      const idx = (zone.startIdx + k) % n;
+      if (Math.abs(samples[idx].curvature * 2.0) >= 0.009) {
+        entryIdx = idx;
+        break;
+      }
+    }
+
+    // 중복 코너(S/F 래핑 거리 포함 230m 이내) 제외
+    let tooClose = false;
+    for (const prevEntry of acceptedEntries) {
+      const diff = Math.abs(entryIdx - prevEntry);
+      const circSamples = Math.min(diff, n - diff);
+      if (circSamples < minZoneSpacingSamples) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (tooClose) continue;
+
+    // 진입점 전방 100m 이내 최대 곡률 부호로 코너 좌/우 바깥쪽 판정
+    let peakCurv = 0;
+    const apexScanSamples = Math.round(100 / ds);
+    for (let k = 0; k <= apexScanSamples; k++) {
+      const c = samples[(entryIdx + k) % n].curvature;
+      if (Math.abs(c) > Math.abs(peakCurv)) peakCurv = c;
+    }
+    const sideSign: -1 | 1 = peakCurv >= 0 ? 1 : -1;
+
+    // 진입점 이전 직선/완만 접근 구간 길이 측정 (115m 미만이면 시케인/연속 코너 중간이므로 제외)
+    let cleanApproachM = 0;
+    const maxApproachScan = Math.round(220 / ds);
+    for (let k = 1; k <= maxApproachScan; k++) {
+      const idx = (entryIdx - k + n) % n;
+      if (Math.abs(samples[idx].curvature * 2.0) > 0.011) break;
+      cleanApproachM = k * ds;
+    }
+    if (cleanApproachM < 115) continue;
+
+    acceptedEntries.push(entryIdx);
+    const distances: Array<150 | 100 | 50> =
+      cleanApproachM >= 165 ? [150, 100, 50] : [100, 50];
+
+    for (const dist of distances) {
+      const boardIndex = (entryIdx - Math.round(dist / ds) + n) % n;
+      specs.push({
+        entryIndex: entryIdx,
+        boardIndex,
+        distanceM: dist,
+        sideSign,
+        speedDropKmh,
+      });
+    }
+  }
+
+  return specs;
+}
+
+function addBrakingBoards(group: THREE.Group, track: TrackSpline): void {
+  const samples = track.samples;
+  const specs = computeBrakingBoardSpecs(track);
 
   const postMat = new THREE.MeshLambertMaterial({ color: 0xe2e8f0 });
   const backMat = new THREE.MeshLambertMaterial({ color: 0x1e293b });
@@ -650,44 +800,26 @@ function addBrakingBoards(group: THREE.Group, track: TrackSpline): void {
     boardMaterials[dist] = [backMat, backMat, backMat, backMat, faceMat, faceMat];
   }
 
-  let lastZoneIdx = -minZoneSpacingSamples;
-  for (let i = 0; i < n; i++) {
-    const prev = samples[(i - 1 + n) % n];
-    const curr = samples[i];
-    if (curr.brakeIntensity >= 0.8 && prev.brakeIntensity < 0.8) {
-      if (i - lastZoneIdx < minZoneSpacingSamples) continue;
-      lastZoneIdx = i;
+  for (const spec of specs) {
+    const bs = samples[spec.boardIndex];
+    const lat = (spec.sideSign > 0 ? bs.widthRight : bs.widthLeft) + 3.4;
+    const wx = bs.position.x + bs.right.x * lat * spec.sideSign;
+    const wz = bs.position.z + bs.right.z * lat * spec.sideSign;
 
-      // Determine corner direction shortly ahead so boards sit on outside edge
-      const apex = samples[(i + Math.round(65 / ds)) % n];
-      const sideSign = apex.curvature >= 0 ? 1 : -1;
+    const boardGroup = new THREE.Group();
+    boardGroup.position.set(wx, bs.position.y, wz);
+    boardGroup.rotation.y = Math.atan2(bs.tangent.x, bs.tangent.z);
 
-      for (const dist of [150, 100, 50]) {
-        const bIdx = (i - Math.round((dist - 25) / ds) + n) % n;
-        const bs = samples[bIdx];
-        // Skip placing boards inside curved slalom/chicane sections
-        if (Math.abs(bs.curvature) > 0.0045) continue;
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.5, 0.12), postMat);
+    post.position.y = 0.75;
+    const panel = new THREE.Mesh(
+      new THREE.BoxGeometry(1.5, 0.95, 0.12),
+      boardMaterials[spec.distanceM]
+    );
+    panel.position.y = 1.65;
 
-        const lat = (sideSign > 0 ? bs.widthRight : bs.widthLeft) + 4.2;
-        const wx = bs.position.x + bs.right.x * lat * sideSign;
-        const wz = bs.position.z + bs.right.z * lat * sideSign;
-
-        const boardGroup = new THREE.Group();
-        boardGroup.position.set(wx, bs.position.y, wz);
-        boardGroup.rotation.y = Math.atan2(bs.tangent.x, bs.tangent.z);
-
-        const post = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.5, 0.12), postMat);
-        post.position.y = 0.75;
-        const panel = new THREE.Mesh(
-          new THREE.BoxGeometry(1.5, 0.95, 0.12),
-          boardMaterials[dist]
-        );
-        panel.position.y = 1.65;
-
-        boardGroup.add(post, panel);
-        group.add(boardGroup);
-      }
-    }
+    boardGroup.add(post, panel);
+    group.add(boardGroup);
   }
 }
 

@@ -1,4 +1,10 @@
 import {
+  DEFAULT_DRIVING_ASSIST,
+  DRIVING_ASSIST_DESCRIPTIONS,
+  saveDrivingAssist,
+  type DrivingAssistLevel,
+} from '../input/DrivingAssistConfig';
+import {
   DEFAULT_GAMEPAD_SETTINGS,
   GAMEPAD_ACTION_LABELS,
   GAMEPAD_ACTION_ORDER,
@@ -70,6 +76,7 @@ export interface HudCallbacks {
   onReplayQuickRace: () => void;
   onBindingsChanged: (bindings: KeyBindings) => void;
   onGamepadSettingsChanged: (settings: GamepadSettings) => void;
+  onDrivingAssistChanged: (level: DrivingAssistLevel) => void;
   onTestRumble: () => void;
   onPauseStateChanged: (paused: boolean) => void;
   isSettingsShortcutAllowed: () => boolean;
@@ -161,8 +168,12 @@ export class HudController {
   private readonly pauseAudioLabelEl = document.getElementById('pause-audio-label')!;
   private readonly btnPauseLobby = document.getElementById('btn-pause-lobby')!;
 
-  // 조작 설정 (키보드 / 게임패드 탭) 모달 요소
+  // 조작 설정 (주행 보정 / 키보드 / 게임패드 탭) 모달 요소
   private readonly settingsModal = document.getElementById('settings-modal')!;
+  private readonly assistPillButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('#assist-pill-group .assist-pill-btn')
+  );
+  private readonly assistBarDescEl = document.getElementById('assist-bar-desc')!;
   private readonly tabBtnKeyboard = document.getElementById('tab-btn-keyboard')!;
   private readonly tabBtnGamepad = document.getElementById('tab-btn-gamepad')!;
   private readonly panelKeyboard = document.getElementById('settings-panel-keyboard')!;
@@ -215,6 +226,7 @@ export class HudController {
 
   private bindings: KeyBindings;
   private gamepadSettings: GamepadSettings;
+  private drivingAssist: DrivingAssistLevel;
   private activeSettingsTab: 'keyboard' | 'gamepad' = 'keyboard';
   private pauseMenuOpen = false;
   private settingsOpen = false;
@@ -238,10 +250,12 @@ export class HudController {
     teamShortName: string,
     initialBindings: KeyBindings,
     initialGamepadSettings: GamepadSettings,
+    initialDrivingAssist: DrivingAssistLevel,
     callbacks: HudCallbacks
   ) {
     this.bindings = { ...initialBindings };
     this.gamepadSettings = cloneGamepadSettings(initialGamepadSettings);
+    this.drivingAssist = initialDrivingAssist;
     this.callbacks = callbacks;
     this.sectors = track.definition.sectors;
     this.circuitShortName = track.definition.shortName;
@@ -300,7 +314,17 @@ export class HudController {
       }
     });
 
-    // 설정 모달 탭 전환 및 게임패드 튜닝 컨트롤 연결
+    // 설정 모달 공용 주행 보정·탭 전환 및 게임패드 튜닝 컨트롤 연결
+    for (const btn of this.assistPillButtons) {
+      btn.addEventListener('click', () => {
+        const level = btn.dataset.assist as DrivingAssistLevel | undefined;
+        if (!level) return;
+        this.drivingAssist = level;
+        saveDrivingAssist(level);
+        this.refreshDrivingAssistUi();
+        this.callbacks.onDrivingAssistChanged(level);
+      });
+    }
     this.tabBtnKeyboard.addEventListener('click', () => this.setSettingsTab('keyboard'));
     this.tabBtnGamepad.addEventListener('click', () => this.setSettingsTab('gamepad'));
 
@@ -341,6 +365,10 @@ export class HudController {
     this.btnSettingsClose.addEventListener('click', () => this.closeSettingsModal());
     this.btnKeysDone.addEventListener('click', () => this.closeSettingsModal());
     this.btnKeysDefault.addEventListener('click', () => {
+      this.drivingAssist = DEFAULT_DRIVING_ASSIST;
+      saveDrivingAssist(this.drivingAssist);
+      this.refreshDrivingAssistUi();
+      this.callbacks.onDrivingAssistChanged(this.drivingAssist);
       if (this.activeSettingsTab === 'gamepad') {
         this.resetDefaultGamepadSettings();
       } else {
@@ -356,6 +384,7 @@ export class HudController {
 
     this.buildKeybindRows();
     this.buildGamepadBindRows();
+    this.refreshDrivingAssistUi();
     this.refreshBindingsDisplay();
     this.refreshGamepadControlsDisplay();
     this.setSettingsTab('keyboard');
@@ -893,6 +922,14 @@ export class HudController {
     this.capturingTriggerRole = null;
     this.capturingTriggerBaseline = null;
     this.commitGamepadSettings();
+  }
+
+  /** 공용 주행 조작 보정 버튼 활성 상태 및 설명 문구를 동기화한다. */
+  private refreshDrivingAssistUi(): void {
+    for (const btn of this.assistPillButtons) {
+      btn.classList.toggle('active', btn.dataset.assist === this.drivingAssist);
+    }
+    this.assistBarDescEl.textContent = DRIVING_ASSIST_DESCRIPTIONS[this.drivingAssist];
   }
 
   private commitGamepadSettings(): void {

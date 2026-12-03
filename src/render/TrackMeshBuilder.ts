@@ -502,7 +502,7 @@ export function buildTrackVisuals(track: TrackSpline): TrackVisuals {
         : samples[idx].brakeIntensity;
 
       const effTarget = baseTarget * speedLimitScale;
-      const excessRatio = (carSpeedMps - effTarget) / 9.5;
+      const excessRatio = (carSpeedMps - effTarget - 1.5) / 10.5;
       const intensity = Math.max(0, Math.min(1, Math.max(baseBrake, excessRatio)));
 
       if (intensity >= 0.45) {

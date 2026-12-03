@@ -1,4 +1,8 @@
 import {
+  DEFAULT_DRIVING_ASSIST,
+  type DrivingAssistLevel,
+} from './DrivingAssistConfig';
+import {
   cloneGamepadSettings,
   findActiveGamepad,
   formatGamepadName,
@@ -56,6 +60,7 @@ export class InputManager {
   private observedAnalogTrigger = false;
   private bindings: KeyBindings;
   private gamepadSettings: GamepadSettings;
+  private drivingAssist: DrivingAssistLevel = DEFAULT_DRIVING_ASSIST;
   private boundCodes = new Set<string>();
   private inputPaused = false;
 
@@ -112,6 +117,11 @@ export class InputManager {
   public setBindings(next: KeyBindings): void {
     this.bindings = { ...next };
     this.rebuildBoundCodes();
+  }
+
+  /** 키보드·게임패드 공용 주행 조작 보정 단계를 설정한다. */
+  public setDrivingAssist(level: DrivingAssistLevel): void {
+    this.drivingAssist = level;
   }
 
   public getGamepadSettings(): GamepadSettings {
@@ -553,7 +563,8 @@ export class InputManager {
       }
     }
 
-    // 3. 키보드 속도 감응 스무딩 또는 패드 아날로그 입력 선택
+    // 3. 키보드 속도 감응 스무딩 또는 패드 아날로그 입력 선택 (공용 주행 조작 보정 반영)
+    const speedRatio = Math.min(1, speedMps / 93);
     let finalSteer: number;
     let finalThrottle: number;
     let finalBrake: number;
@@ -565,8 +576,20 @@ export class InputManager {
         kbThrottle === 0 &&
         kbBrake === 0)
     ) {
-      // 패드 스틱 설정(exponent)을 이중 왜곡 없이 그대로 반영하고 가벼운 떨림 필터(dt*20)만 적용한다.
-      this.smoothedSteer += (gpSteer - this.smoothedSteer) * Math.min(1, dt * 20.0);
+      // 보정 단계에 따라 고속 구간 미세 흔들림 완화 및 떨림 필터링만 적용해 최대 타각은 유지한다.
+      const expAdd =
+        this.drivingAssist === 'strong' ? 0.35 : this.drivingAssist === 'light' ? 0.18 : 0.0;
+      const assistedGpSteer =
+        expAdd > 0
+          ? Math.sign(gpSteer) * Math.pow(Math.abs(gpSteer), 1 + expAdd * speedRatio)
+          : gpSteer;
+      const filterRate =
+        this.drivingAssist === 'strong'
+          ? 18.0 - 7.5 * speedRatio
+          : this.drivingAssist === 'light'
+            ? 20.0 - 5.5 * speedRatio
+            : 20.0;
+      this.smoothedSteer += (assistedGpSteer - this.smoothedSteer) * Math.min(1, dt * filterRate);
       finalSteer = this.smoothedSteer;
 
       // Switch Pro 등 디지털 트리거만 오는 환경에서는 부드러운 램프업/다운 보정을 적용한다.
@@ -591,10 +614,15 @@ export class InputManager {
       if (kbRawSteer !== 0 || kbThrottle > 0 || kbBrake > 0) {
         this.activeDevice = 'keyboard';
       }
-      // 이중 커브 없이 정직한 선형 램프로 키보드 조향(저속 5.2/s -> 고속 3.4/s, 복귀 10.5/s)을 적용한다.
-      const speedRatio = Math.min(1, speedMps / 93);
-      const buildRate = 5.2 - 1.8 * speedRatio;
-      const returnRate = 10.5;
+      // 보정 단계에 맞춰 고속 탭 조향 안정화를 부드럽게 조절한다.
+      const buildRate =
+        this.drivingAssist === 'strong'
+          ? 4.0 - 2.2 * speedRatio
+          : this.drivingAssist === 'light'
+            ? 4.6 - 2.1 * speedRatio
+            : 5.2 - 1.8 * speedRatio;
+      const returnRate =
+        this.drivingAssist === 'strong' ? 13.5 : this.drivingAssist === 'light' ? 12.0 : 10.5;
       const steerRate = kbRawSteer !== 0 ? buildRate : returnRate;
       this.smoothedSteer += (kbRawSteer - this.smoothedSteer) * Math.min(1, dt * steerRate);
 

@@ -1,4 +1,5 @@
 import { AI_DIFFICULTY_PACE, AiDriver, type AiDifficulty, type AiNeighborInfo } from '../ai/AiDriver';
+import { DEFAULT_DRIVING_ASSIST, type DrivingAssistLevel } from '../input/DrivingAssistConfig';
 import type { ControlInput } from '../input/InputManager';
 import { CarPhysics } from '../physics/CarPhysics';
 import { TrackSpline } from '../track/TrackSpline';
@@ -144,6 +145,7 @@ export class RaceSessionManager {
   private prevPlayerDrsOpen = false;
   private collisionSoundCooldown = 0;
   private racerArmedDrsZone = new Map<string, number>();
+  private drivingAssist: DrivingAssistLevel = DEFAULT_DRIVING_ASSIST;
 
   // 200구간 거리 인덱스 기반 실시간 델타·예상 랩타임 추적 테이블
   private currentLapTrace = new Float32Array(DELTA_BINS).fill(-1);
@@ -178,6 +180,11 @@ export class RaceSessionManager {
   /** 현재 세션에 적용되는 옐로우 플래그 정책을 설정한다(향후 풀 레이스 전환 대비). */
   public setYellowFlagPolicy(policy: Partial<YellowFlagPolicy>): void {
     this.yellowPolicy = { ...this.yellowPolicy, ...policy };
+  }
+
+  /** 플레이어 차량에 적용할 키보드·패드 공용 주행 조작 보정 단계를 설정한다. */
+  public setDrivingAssist(level: DrivingAssistLevel): void {
+    this.drivingAssist = level;
   }
 
   /** 옐로우 플래그 상태 및 위험 차량 누적 타이머를 초기화한다. */
@@ -572,6 +579,7 @@ export class RaceSessionManager {
     if (this.mode === 'TIME_TRIAL') {
       const ev = this.player.physics.step(dt, playerInput, {
         invalidateOnOffTrack: true,
+        drivingAssist: this.drivingAssist,
       });
       if (ev?.type === 'lap_invalidated') {
         const msg =
@@ -624,6 +632,7 @@ export class RaceSessionManager {
         trackLimitsEnabled: true,
         enableTireWear: false,
         enableDamage: false,
+        drivingAssist: this.drivingAssist,
       });
       if (ev?.type === 'track_limit_warning') {
         this.pushAlert(`TRACK LIMITS WARNING (${ev.warnings}/3)`, 'warn', 2.4);
@@ -768,6 +777,7 @@ export class RaceSessionManager {
         enableDamage: true,
         trackLimitsEnabled: r.isPlayer,
         raceElapsedSec: this.raceElapsedSec,
+        drivingAssist: r.isPlayer ? this.drivingAssist : 'off',
       });
 
       if (

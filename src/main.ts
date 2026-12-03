@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import type { AiDifficulty } from './ai/AiDriver';
 import { AudioEngine } from './audio/AudioEngine';
 import { GameLoop } from './core/GameLoop';
+import { loadDrivingAssist } from './input/DrivingAssistConfig';
 import { loadGamepadSettings } from './input/GamepadConfig';
 import { GamepadHaptics } from './input/GamepadHaptics';
 import { GamepadMenuNavigator } from './input/GamepadMenuNavigator';
@@ -87,7 +88,10 @@ async function bootstrap(): Promise<void> {
   const raceManager = new RaceSessionManager(trackSpline, teamsData.teams);
   const initialBindings = loadKeyBindings();
   const initialGamepadSettings = loadGamepadSettings();
+  const initialDrivingAssist = loadDrivingAssist();
   const inputManager = new InputManager(initialBindings, initialGamepadSettings);
+  inputManager.setDrivingAssist(initialDrivingAssist);
+  raceManager.setDrivingAssist(initialDrivingAssist);
   inputManager.setInputPaused(true);
   const haptics = new GamepadHaptics(initialGamepadSettings);
 
@@ -366,6 +370,7 @@ async function bootstrap(): Promise<void> {
     defaultTeam.shortName,
     initialBindings,
     initialGamepadSettings,
+    initialDrivingAssist,
     {
       onToggleCamera: () => {
         unlockAudioOnce();
@@ -438,6 +443,10 @@ async function bootstrap(): Promise<void> {
       onGamepadSettingsChanged: (nextSettings) => {
         inputManager.setGamepadSettings(nextSettings);
         haptics.setSettings(nextSettings);
+      },
+      onDrivingAssistChanged: (level) => {
+        inputManager.setDrivingAssist(level);
+        raceManager.setDrivingAssist(level);
       },
       onTestRumble: () => {
         haptics.startOrToggleTestSequence((label) => hud.setRumbleTestLabel(label));

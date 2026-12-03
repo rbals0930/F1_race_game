@@ -43,15 +43,15 @@ export function computeRacingLineProfile(
   const samples = track.samples;
   const n = samples.length;
 
-  // 1. FIA 화이트라인·연석 여유를 반영한 안전 횡방향 주행 한계 산출
+  // 1. 실제 F1 레코드라인 기준 연석(kerb) 적극 활용 및 화이트라인 한계 산출
   const dMin = new Float64Array(n);
   const dMax = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     const s = samples[i];
-    const marginLeft = s.kerbLeft ? 1.35 : 1.55;
-    const marginRight = s.kerbRight ? 1.35 : 1.55;
-    dMin[i] = -Math.max(1.0, s.widthLeft - marginLeft);
-    dMax[i] = Math.max(1.0, s.widthRight - marginRight);
+    const marginLeft = s.kerbLeft ? 0.45 : 0.85;
+    const marginRight = s.kerbRight ? 0.45 : 0.85;
+    dMin[i] = -Math.max(1.2, s.widthLeft - marginLeft);
+    dMax[i] = Math.max(1.2, s.widthRight - marginRight);
   }
 
   // 2. 부호 있는 Menger 외접원 곡률 제곱합(Σ κ²) 기반 다중 해상도 Gauss-Newton 최적화 (호장 단축 편향 제거)
@@ -80,11 +80,11 @@ export function computeRacingLineProfile(
   };
 
   const scales: Array<{ stride: number; iters: number }> = [
-    { stride: 32, iters: 30 },
-    { stride: 16, iters: 30 },
-    { stride: 8, iters: 28 },
-    { stride: 4, iters: 24 },
-    { stride: 2, iters: 18 },
+    { stride: 32, iters: 36 },
+    { stride: 16, iters: 36 },
+    { stride: 8, iters: 32 },
+    { stride: 4, iters: 26 },
+    { stride: 2, iters: 20 },
   ];
   const eps = 0.05;
   const inv2Eps = 1 / (2 * eps);
@@ -119,7 +119,7 @@ export function computeRacingLineProfile(
 
         const num = r0 * j0 + r1 * j1 + r2 * j2;
         const den = j0 * j0 + j1 * j1 + j2 * j2 + 1e-6;
-        const rawDelta = Math.max(-0.55, Math.min(0.55, -0.75 * (num / den)));
+        const rawDelta = Math.max(-0.65, Math.min(0.65, -0.8 * (num / den)));
 
         d[i] = Math.max(dMin[i], Math.min(dMax[i], orig + rawDelta));
         syncPoint(i);
@@ -127,9 +127,9 @@ export function computeRacingLineProfile(
     }
   }
 
-  // 미세 지터 제거용 가벼운 순환 평활화
+  // 미세 지터 제거용 가벼운 순환 평활화 (에이펙스 연석 클리핑 유지)
   const dSmooth = new Float64Array(d);
-  for (let pass = 0; pass < 4; pass++) {
+  for (let pass = 0; pass < 3; pass++) {
     for (let i = 0; i < n; i++) {
       const prev = dSmooth[(i - 1 + n) % n];
       const next = dSmooth[(i + 1) % n];
@@ -222,10 +222,10 @@ export function computeRacingLineProfile(
   const brakingMult = 1 + (stats.braking - 90) * 0.028;
 
   const maxStraight = 91.5 * topSpeedMult;
-  // CarPhysics의 상향된 횡그립 기준(40.0 + 29.0 * (v/93)^1.25)에 전륜 한계(0.96) 및 주행 안전 마진(0.86) 반영
+  // CarPhysics의 상향된 횡그립 기준(40.0 + 29.0 * (v/93)^1.25)에 전륜 한계(0.96) 기준 퀄리파잉 한계 페이스(0.96) 반영
   const maxCornerLatAccelAt = (v: number): number => {
     const sr = Math.min(1, Math.max(0, v / 93));
-    return (40.0 + 29.0 * Math.pow(sr, 1.25)) * corneringMult * 0.96 * 0.86;
+    return (40.0 + 29.0 * Math.pow(sr, 1.25)) * corneringMult * 0.96 * 0.96;
   };
   const dragDecelAt = (v: number): number =>
     0.00062 * v * v * aeroDragMult + (0.35 + 0.015 * v);
@@ -235,7 +235,7 @@ export function computeRacingLineProfile(
   const windowCurv = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     let localMaxC = 0;
-    for (let k = -2; k <= 2; k++) {
+    for (let k = -1; k <= 1; k++) {
       const c = lineCurv[(i + k + n) % n];
       if (c > localMaxC) localMaxC = c;
     }
@@ -251,7 +251,7 @@ export function computeRacingLineProfile(
     vCorner[i] = v;
   }
 
-  // Pass 2: 전방 가속 전파 (직선 도달 속도 및 오르막/공기저항 반영)
+  // Pass 2: 전방 가속 전파 (풀스로틀 직선 도달 속도 및 오르막/공기저항 반영)
   const vFwd = new Float64Array(vCorner);
   for (let pass = 0; pass < 2; pass++) {
     for (let i = 0; i < n; i++) {
@@ -259,7 +259,7 @@ export function computeRacingLineProfile(
       const v = vFwd[i];
       const sr = Math.min(1, Math.max(0, v / 93));
       const driveAccel =
-        16.0 * (1 - 0.32 * sr) * accelMult * 0.84 -
+        16.0 * (1 - 0.32 * sr) * accelMult * 0.93 -
         dragDecelAt(v) -
         9.81 * slopeLine[i];
       const vNextAllowed = Math.sqrt(Math.max(25, v * v + 2 * Math.max(0.4, driveAccel) * dsLine[i]));
@@ -269,23 +269,23 @@ export function computeRacingLineProfile(
     }
   }
 
-  // Pass 3: 후방 제동 전파 (마찰원 + 차량 제동력 + 내리막/오르막 경사 반영)
+  // Pass 3: 후방 제동 전파 (트레일 브레이킹 마찰원 + 레이트 브레이킹 제동력 + 경사 반영)
   const vTarget = new Float64Array(vFwd);
-  const baseBrakeDecel = 36.0 * brakingMult * 0.84;
+  const baseBrakeDecel = 36.0 * brakingMult * 0.95;
   for (let pass = 0; pass < 2; pass++) {
     for (let i = n - 1; i >= 0; i--) {
       const next = (i + 1) % n;
       const vNext = vTarget[next];
       const vRef = Math.max(vNext, 12);
       const aLatUsed = Math.min(
-        maxCornerLatAccelAt(vRef) * 0.85,
+        maxCornerLatAccelAt(vRef) * 0.88,
         vRef * vRef * windowCurv[i]
       );
       const latRatio = aLatUsed / Math.max(1, maxCornerLatAccelAt(vRef));
-      const longFactor = Math.sqrt(Math.max(0.28, 1 - latRatio * latRatio));
+      const longFactor = Math.sqrt(Math.max(0.45, 1 - 0.72 * latRatio * latRatio));
 
       const aBrake = Math.max(
-        10.0,
+        11.0,
         baseBrakeDecel * longFactor + dragDecelAt(vRef) + 2.2 + 9.81 * slopeLine[i]
       );
       const vAllowed = Math.sqrt(vNext * vNext + 2 * aBrake * dsLine[i]);
@@ -295,7 +295,7 @@ export function computeRacingLineProfile(
     }
   }
 
-  // Pass 4: 차량별 브레이킹/리프트 구간 강도(0..1) 산출
+  // Pass 4: 차량별 레이트 브레이킹/리프트 구간 강도(0..1) 산출
   const targetSpeeds = new Float32Array(n);
   const brakeIntensity = new Float32Array(n);
   const lateralOffsets = new Float32Array(n);
@@ -305,21 +305,20 @@ export function computeRacingLineProfile(
     targetSpeeds[i] = vTarget[i];
 
     const i3 = (i + 3) % n;
-    const i6 = (i + 6) % n;
     const span3 = Math.max(1.5, dsLine[i] + dsLine[(i + 1) % n] + dsLine[(i + 2) % n]);
     const dv3 = vTarget[i3] - vTarget[i];
     const decelGrad = -dv3 / span3; // m/s per m (감속 기울기)
-    const isBrakeZone = vFwd[i] > vTarget[i] + 0.65 && dv3 < -0.35;
+    const isBrakeZone = vFwd[i] > vTarget[i] + 1.3 && dv3 < -0.55;
     const leadIntoBrake =
-      vFwd[i6] > vTarget[i6] + 1.2 && vTarget[i6] < vTarget[i] - 2.2;
+      vFwd[i3] > vTarget[i3] + 1.3 && vTarget[i3] < vTarget[i] - 1.2;
 
     let b = 0;
     if (isBrakeZone) {
-      b = Math.max(0.72, Math.min(1.0, 0.72 + (decelGrad - 0.14) * 1.4));
-    } else if (decelGrad > 0.22) {
-      b = Math.max(0.65, Math.min(1.0, 0.65 + (decelGrad - 0.22) * 1.2));
-    } else if (leadIntoBrake || decelGrad > 0.08 || (dv3 < -0.3 && vTarget[i] < vCorner[i] - 1.5)) {
-      b = Math.max(0.32, Math.min(0.64, 0.32 + Math.max(0, decelGrad) * 1.8));
+      b = Math.max(0.72, Math.min(1.0, 0.72 + (decelGrad - 0.16) * 1.35));
+    } else if (decelGrad > 0.28) {
+      b = Math.max(0.68, Math.min(1.0, 0.68 + (decelGrad - 0.28) * 1.15));
+    } else if (leadIntoBrake || decelGrad > 0.11 || (dv3 < -0.45 && vTarget[i] < vCorner[i] - 1.5)) {
+      b = Math.max(0.34, Math.min(0.6, 0.34 + Math.max(0, decelGrad) * 1.6));
     }
     brakeIntensity[i] = b;
   }

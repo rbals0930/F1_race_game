@@ -1,3 +1,4 @@
+import type { DrivingAssistLevel } from '../input/DrivingAssistConfig';
 import type { ControlInput } from '../input/InputManager';
 import { TrackSpline } from '../track/TrackSpline';
 import type { SurfaceType, TeamDef, TrackProjection } from '../track/types';
@@ -114,6 +115,7 @@ export interface ExternalRaceFactors {
   trackLimitsEnabled?: boolean;
   invalidateOnOffTrack?: boolean;
   raceElapsedSec?: number;
+  drivingAssist?: DrivingAssistLevel;
 }
 
 export interface StepEvent {
@@ -478,16 +480,30 @@ export class CarPhysics {
       s.frontWingDamage = Math.max(0, s.frontWingDamage - dt * 0.006);
     }
 
-    // 1. 앞바퀴 조향각(δ): 속도별 하드 제한 없이 전 구간 풀 타각을 허용하고 즉각적이면서도 정직한 응답을 만든다.
+    // 1. 앞바퀴 조향각(δ): 저속 풀 타각을 유지하고, 보정 활성 시 고속에서 최적 슬립각 이내로 과조향을 억제한다.
     const absSpeed = Math.abs(prevForwardSpeed);
     const speedRatio = Math.min(1, Math.max(0, absSpeed / 93));
-    const targetSteerRad = input.steer * MAX_STEER_RAD;
+    const effectiveCornerMult = this.corneringMult * tireGripFactor * damageCornerMult;
+    const assistLevel = ext?.drivingAssist ?? 'off';
+    const assistStrength = assistLevel === 'strong' ? 1.0 : assistLevel === 'light' ? 0.55 : 0.0;
+
+    let effectiveMaxSteer = MAX_STEER_RAD;
+    if (assistStrength > 0 && absSpeed > 22) {
+      const aLatCap =
+        (40.0 + 29.0 * Math.pow(speedRatio, 1.25)) * effectiveCornerMult * 0.96;
+      const kinSteer = Math.atan((WHEELBASE * aLatCap) / Math.max(400, absSpeed * absSpeed));
+      const slipAllowance = assistLevel === 'strong' ? 0.088 : 0.115;
+      const optimalMaxSteer = Math.min(MAX_STEER_RAD, kinSteer + slipAllowance);
+      const speedBlend = Math.min(1, (absSpeed - 22) / 36);
+      effectiveMaxSteer = MAX_STEER_RAD + (optimalMaxSteer - MAX_STEER_RAD) * speedBlend;
+    }
+
+    const targetSteerRad = input.steer * effectiveMaxSteer;
     const steerRackRate = Math.min(1, dt * 15.0);
     this.currentSteerRad += (targetSteerRad - this.currentSteerRad) * steerRackRate;
     const deltaRight = this.currentSteerRad; // +: 우조향, -: 좌조향
     s.steerAngle = Math.max(-0.42, Math.min(0.42, deltaRight * 1.35));
 
-    const effectiveCornerMult = this.corneringMult * tireGripFactor * damageCornerMult;
     let vForward = prevForwardSpeed;
     let vLateral = s.vx * prevRightX + s.vz * prevRightZ;
 
@@ -600,25 +616,35 @@ export class CarPhysics {
         vLateral *= Math.exp(-16.0 * subDt);
       } else {
         const vSafe = Math.max(10.0, vForward);
-        const alphaF = Math.atan2(vLateral - FRONT_AXLE_Z * s.yawRate, vSafe) - deltaRight;
+        // 주행 보정 활성 시 차체 횡슬립각(beta)을 감지해 미세 자동 카운터스티어 및 요·횡슬립 안정화 적용
+        const beta = Math.atan2(vLateral, vSafe);
+        const assistCounterSteer =
+          assistStrength > 0 && vForward >= 12
+            ? Math.max(-0.045, Math.min(0.045, beta * 0.28 * assistStrength))
+            : 0;
+        const deltaEff = deltaRight + assistCounterSteer;
+
+        const alphaF = Math.atan2(vLateral - FRONT_AXLE_Z * s.yawRate, vSafe) - deltaEff;
         const alphaR = Math.atan2(vLateral + (-REAR_AXLE_Z) * s.yawRate, vSafe);
         if (Math.abs(alphaF) > maxFrontSlipAbs) maxFrontSlipAbs = Math.abs(alphaF);
 
         const fyF = -fyMaxF * pacejkaForceNorm(alphaF, bFront, 1.38, -0.15);
         const fyR = -fyMaxR * pacejkaForceNorm(alphaR, bRear, 1.35, -0.15);
 
-        const cosDelta = Math.cos(deltaRight);
-        const sinDelta = Math.sin(deltaRight);
+        const cosDelta = Math.cos(deltaEff);
+        const sinDelta = Math.sin(deltaEff);
         // 회전 좌표계 코리올리 항(-vLateral * yawRate)과 전륜 조향 스크럽 항을 포함해 에너지 폭주를 막는다.
         const dvFwdCoriolis = -vLateral * s.yawRate - (fyF * sinDelta * 0.45) / CAR_MASS;
         const dvLat = (fyF * cosDelta + fyR) / CAR_MASS + vForward * s.yawRate;
-        // 공력 요 댐핑(-s.yawRate * 1.4)으로 고속 순간 요 스파이크를 억제하고 정직한 선회감을 만든다.
+        // 공력 요 댐핑(보정 단계에 따라 강화)으로 고속 순간 요 스파이크와 좌우 흔들림을 억제한다.
+        const yawDampCoeff = 1.4 + 1.15 * assistStrength;
         const dYawRate =
           (-FRONT_AXLE_Z * fyF * cosDelta + (-REAR_AXLE_Z) * fyR) / effectiveIz -
-          s.yawRate * 1.4;
+          s.yawRate * yawDampCoeff;
 
         const dynVFwd = Math.max(0, vForward + dvFwdCoriolis * subDt);
-        const dynVLat = vLateral + dvLat * subDt;
+        const latStabDecay = assistStrength > 0 ? Math.exp(-1.1 * assistStrength * subDt) : 1.0;
+        const dynVLat = (vLateral + dvLat * subDt) * latStabDecay;
         const dynYawRate = s.yawRate + dYawRate * subDt;
 
         // 4~12 m/s 구간에서 기구학(아커만) -> 동역학(슬립각) 모델로 매끄럽게 전환
