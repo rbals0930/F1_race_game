@@ -1242,7 +1242,7 @@ export class HudController {
         this.lightBulbs[i].classList.toggle('lit', i < snapshot.lightsCount);
       }
       this.lightsCaptionEl.textContent = snapshot.jumpStartTriggered
-        ? 'JUMP START! +5.0s PENALTY'
+        ? `JUMP START! +${snapshot.jumpStartPenaltySec}.0s · 출력 제한`
         : snapshot.lightsCount === 5
           ? 'READY FOR LIGHTS OUT...'
           : 'HOLD FOR LIGHTS OUT';
@@ -1265,8 +1265,17 @@ export class HudController {
       this.wingStatusEl.textContent = dmgPct <= 5 ? 'WING OK' : `WING -${dmgPct}%`;
       this.wingStatusEl.className = `qt-pill${dmgPct >= 50 ? ' danger' : dmgPct > 5 ? ' warn' : ''}`;
 
-      this.penaltyPillEl.textContent = `PEN +${car.penaltySeconds}s`;
-      this.penaltyPillEl.className = `qt-pill${car.penaltySeconds > 0 ? ' danger' : ''}`;
+      const slowRem = snapshot.penaltySlowdownRemainingSec;
+      if (slowRem > 0.05) {
+        this.penaltyPillEl.textContent =
+          car.penaltySeconds > 0
+            ? `LIMIT ${slowRem.toFixed(1)}s · PEN +${car.penaltySeconds}s`
+            : `POWER LIMIT ${slowRem.toFixed(1)}s`;
+        this.penaltyPillEl.className = 'qt-pill danger';
+      } else {
+        this.penaltyPillEl.textContent = `PEN +${car.penaltySeconds}s`;
+        this.penaltyPillEl.className = `qt-pill${car.penaltySeconds > 0 ? ' danger' : ''}`;
+      }
     }
 
     // Qualifying / Race Results Summary Modal

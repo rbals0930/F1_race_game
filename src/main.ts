@@ -562,11 +562,58 @@ async function bootstrap(): Promise<void> {
   const initCar = pickRandomShowcaseTarget();
   applyPreviewCar(initCar.team, initCar.driver);
 
-  window.addEventListener('resize', () => {
-    camera.aspect = window.innerWidth / window.innerHeight;
+  const minSizeOverlayEl = document.getElementById('min-size-overlay')!;
+  const minSizeCurrentEl = document.getElementById('min-size-current')!;
+  const MIN_VIEWPORT_WIDTH = 960;
+  const MIN_VIEWPORT_HEIGHT = 560;
+  const UI_REF_WIDTH = 1440;
+  const UI_REF_HEIGHT = 840;
+  let viewportTooSmall = false;
+
+  /** 현재 창 크기에 비례해 UI 스케일과 논리 뷰포트를 갱신하고, 최소 크기 미만 시 가드 오버레이와 일시정지를 적용한다. */
+  const updateViewportAndUiScale = (): void => {
+    const rawW = window.innerWidth;
+    const rawH = window.innerHeight;
+    const effW = Math.max(MIN_VIEWPORT_WIDTH, rawW);
+    const effH = Math.max(MIN_VIEWPORT_HEIGHT, rawH);
+    const scale = Math.max(
+      0.667,
+      Math.min(1.35, Math.min(effW / UI_REF_WIDTH, effH / UI_REF_HEIGHT))
+    );
+
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty('--ui-scale', scale.toFixed(4));
+    rootStyle.setProperty('--ui-vw', `${(effW / scale).toFixed(2)}px`);
+    rootStyle.setProperty('--ui-vh', `${(effH / scale).toFixed(2)}px`);
+
+    camera.aspect = rawW / Math.max(1, rawH);
     camera.updateProjectionMatrix();
-    renderer.setSize(window.innerWidth, window.innerHeight);
-  });
+    renderer.setSize(rawW, rawH);
+
+    const tooSmall = rawW < MIN_VIEWPORT_WIDTH || rawH < MIN_VIEWPORT_HEIGHT;
+    minSizeOverlayEl.classList.toggle('hidden', !tooSmall);
+    if (tooSmall) {
+      minSizeCurrentEl.textContent = `현재 크기: ${rawW} × ${rawH} (최소 ${MIN_VIEWPORT_WIDTH} × ${MIN_VIEWPORT_HEIGHT})`;
+    }
+
+    if (tooSmall !== viewportTooSmall) {
+      viewportTooSmall = tooSmall;
+      if (lobbyController.getScreenMode() === 'race') {
+        const blockingModal =
+          raceManager.phase === 'QUALI_RESULTS' || raceManager.phase === 'RACE_RESULTS';
+        const shouldPause = tooSmall || hud.isAnyMenuOpen() || blockingModal;
+        inputManager.resetState();
+        inputManager.setInputPaused(shouldPause);
+        audioEngine.setActive(!shouldPause);
+      }
+      if (tooSmall) {
+        haptics.stop();
+      }
+    }
+  };
+
+  updateViewportAndUiScale();
+  window.addEventListener('resize', updateViewportAndUiScale);
 
   // 4. 고정 타임스텝 시뮬레이션 + 렌더링 루프
   let frameRenderCounter = 0;
@@ -589,6 +636,11 @@ async function bootstrap(): Promise<void> {
     (dt) => {
       inputManager.pollConnectionStatus();
       envVisuals.update(dt);
+
+      if (viewportTooSmall) {
+        haptics.stop();
+        return;
+      }
 
       // 설정 모달에서 패드 버튼 또는 아날로그 트리거 캘리브레이션 입력 대기 중일 때 감지
       if (hud.isCapturingGamepad()) {

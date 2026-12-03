@@ -89,6 +89,8 @@ export interface SessionSnapshot {
   raceLaps: number;
   lightsCount: number;
   jumpStartTriggered: boolean;
+  jumpStartPenaltySec: number;
+  penaltySlowdownRemainingSec: number;
   raceElapsedSec: number;
   sectorYellowFlags: [boolean, boolean, boolean];
   alert: RaceControlAlert | null;
@@ -146,6 +148,14 @@ export class RaceSessionManager {
   private collisionSoundCooldown = 0;
   private racerArmedDrsZone = new Map<string, number>();
   private drivingAssist: DrivingAssistLevel = DEFAULT_DRIVING_ASSIST;
+  private playerInitialGridCum = 0;
+  private jumpStartPenaltySec = 0;
+  private jumpStartSevere = false;
+  private penaltySlowdownTimer = 0;
+  private penaltySlowdownCapMps = 36;
+  private collisionSlowdownCooldown = 0;
+  private yellowOvertakeCooldown = 0;
+  private prevAiAheadOfPlayer = new Map<string, boolean>();
 
   // 200구간 거리 인덱스 기반 실시간 델타·예상 랩타임 추적 테이블
   private currentLapTrace = new Float32Array(DELTA_BINS).fill(-1);
@@ -350,12 +360,45 @@ export class RaceSessionManager {
     }
   }
 
-  /** HUD RESET 버튼 클릭 시 플레이어 차량을 트랙에 복귀시키고 타임 트라이얼 중이면 현재 랩을 무효 처리한다. */
+  /** 페널티·출력 제한·추월 감시 상태를 초기화한다. */
+  private resetPenaltyState(): void {
+    this.jumpStartTriggered = false;
+    this.jumpStartPenaltySec = 0;
+    this.jumpStartSevere = false;
+    this.penaltySlowdownTimer = 0;
+    this.penaltySlowdownCapMps = 36;
+    this.collisionSlowdownCooldown = 0;
+    this.yellowOvertakeCooldown = 0;
+    this.prevAiAheadOfPlayer.clear();
+  }
+
+  /** 플레이어 차량에 일정 시간 최고 속도·출력 제한(슬로우다운) 페널티를 적용한다. */
+  private applyPlayerSlowdown(durationSec: number, speedCapMps: number): void {
+    if (this.penaltySlowdownTimer > 0) {
+      this.penaltySlowdownCapMps = Math.min(this.penaltySlowdownCapMps, speedCapMps);
+      this.penaltySlowdownTimer = Math.max(this.penaltySlowdownTimer, durationSec);
+    } else {
+      this.penaltySlowdownCapMps = speedCapMps;
+      this.penaltySlowdownTimer = durationSec;
+    }
+  }
+
+  /** HUD RESET 버튼 클릭 시 플레이어 차량을 트랙에 복귀시키고 세션 규칙에 따라 무효·페널티를 적용한다. */
   public resetPlayerToTrack(): void {
     this.player.physics.resetToNearestTrackPoint();
     if (this.mode === 'TIME_TRIAL' && !this.player.physics.state.currentLapInvalid) {
       this.player.physics.state.currentLapInvalid = true;
       this.pushAlert('LAP INVALIDATED · 트랙 복귀 사용으로 현재 랩 무효', 'penalty', 3.4);
+    } else if (
+      this.mode === 'QUICK_RACE' &&
+      (this.phase === 'QUALIFYING' || this.phase === 'RACING')
+    ) {
+      this.player.physics.state.penaltySeconds += 5;
+      this.pushAlert(
+        `TRACK RESET PENALTY · 트랙 복귀 사용 +5.0s (총 +${this.player.physics.state.penaltySeconds}s)`,
+        'penalty',
+        3.2
+      );
     }
   }
 
@@ -363,10 +406,11 @@ export class RaceSessionManager {
     this.mode = 'TIME_TRIAL';
     this.phase = 'RACING';
     this.lightsCount = 0;
-    this.jumpStartTriggered = false;
+    this.playerInitialGridCum = 0;
     this.raceElapsedSec = 0;
     this.yellowPolicy = { ...QUICK_RACE_YELLOW_POLICY };
     this.resetYellowFlagState();
+    this.resetPenaltyState();
     this.alert = null;
     this.sfxEvents = [];
     this.practiceLaps = [];
@@ -407,10 +451,11 @@ export class RaceSessionManager {
     this.difficulty = difficulty;
     this.raceLaps = raceLaps;
     this.lightsCount = 0;
-    this.jumpStartTriggered = false;
+    this.playerInitialGridCum = 0;
     this.raceElapsedSec = 0;
     this.yellowPolicy = { ...QUICK_RACE_YELLOW_POLICY };
     this.resetYellowFlagState();
+    this.resetPenaltyState();
     this.sfxEvents = [];
     this.practiceLaps = [];
     this.resetSectorTracking();
@@ -539,6 +584,9 @@ export class RaceSessionManager {
       const slotDistBehind = 14 + idx * 8.5;
       const lateral = idx % 2 === 0 ? -2.7 : 2.7;
       r.physics.placeAtTrackS(total - slotDistBehind, lateral, 0, -slotDistBehind);
+      if (r.isPlayer) {
+        this.playerInitialGridCum = -slotDistBehind;
+      }
       r.prevTrackT = r.physics.state.trackProgressT;
       r.position = idx + 1;
       r.gapToLeaderSec = 0;
@@ -551,9 +599,14 @@ export class RaceSessionManager {
     this.lightsTimer = 0;
     this.lightsCount = 0;
     this.lightsHoldDuration = 0.65 + Math.random() * 1.05;
-    this.jumpStartTriggered = false;
     this.raceElapsedSec = 0;
     this.resetYellowFlagState();
+    this.resetPenaltyState();
+    for (const r of this.racers) {
+      if (!r.isPlayer) {
+        this.prevAiAheadOfPlayer.set(r.id, r.gridPosition < this.player.gridPosition);
+      }
+    }
     this.resetSectorTracking();
     this.resetDeltaTracking(true);
     this.prevPlayerDrsOpen = false;
@@ -571,6 +624,11 @@ export class RaceSessionManager {
 
   public step(dt: number, playerInput: ControlInput): void {
     this.collisionSoundCooldown = Math.max(0, this.collisionSoundCooldown - dt);
+    this.collisionSlowdownCooldown = Math.max(0, this.collisionSlowdownCooldown - dt);
+    this.yellowOvertakeCooldown = Math.max(0, this.yellowOvertakeCooldown - dt);
+    if (this.phase === 'QUALIFYING' || this.phase === 'RACING') {
+      this.penaltySlowdownTimer = Math.max(0, this.penaltySlowdownTimer - dt);
+    }
     if (this.alert) {
       this.alert.ttl -= dt;
       if (this.alert.ttl <= 0) this.alert = null;
@@ -630,15 +688,23 @@ export class RaceSessionManager {
     if (this.phase === 'QUALIFYING') {
       const ev = this.player.physics.step(dt, playerInput, {
         trackLimitsEnabled: true,
+        strictQualiTrackLimits: true,
+        speedCapMps:
+          this.penaltySlowdownTimer > 0 ? this.penaltySlowdownCapMps : undefined,
         enableTireWear: false,
         enableDamage: false,
         drivingAssist: this.drivingAssist,
       });
-      if (ev?.type === 'track_limit_warning') {
-        this.pushAlert(`TRACK LIMITS WARNING (${ev.warnings}/3)`, 'warn', 2.4);
+      if (ev?.type === 'corner_cut_penalty') {
+        this.applyPlayerSlowdown(2.5, 36.1);
+        this.pushAlert(
+          `CORNER CUTTING! +${ev.addedPenaltySec ?? 5}.0s · 2.5초 출력 제한 (총 +${ev.penaltySeconds}s)`,
+          'penalty',
+          3.2
+        );
       } else if (ev?.type === 'track_limit_penalty') {
         this.pushAlert(
-          `TRACK LIMITS PENALTY! +5.0s (총 +${ev.penaltySeconds}s)`,
+          `QUALI TRACK LIMITS! +${ev.addedPenaltySec ?? 3}.0s (총 +${ev.penaltySeconds}s)`,
           'penalty',
           3.0
         );
@@ -665,22 +731,49 @@ export class RaceSessionManager {
 
     if (this.phase === 'GRID_LIGHTS') {
       this.lightsTimer += dt;
+      const lightsTotalDuration = 5 * 0.95 + this.lightsHoldDuration;
+      const remainingToGo = Math.max(0, lightsTotalDuration - this.lightsTimer);
       const nextLights = Math.min(5, Math.floor(this.lightsTimer / 0.95));
       if (nextLights > this.lightsCount) {
         this.lightsCount = nextLights;
         this.sfxEvents.push({ type: 'light_beep', isGo: false });
       }
 
-      // 플레이어는 신호 전 부정 출발 가능(미입력 시 그리드 경사 밀림 방지)
+      // 플레이어는 신호 전 부정 출발 가능(미입력 시 그리드 경사 밀림 방지, 부정 출발 시 소등 전 65km/h 상한)
       this.player.physics.step(dt, playerInput, {
         holdOnGrid: false,
         gridStandingAssist: true,
         trackLimitsEnabled: false,
+        speedCapMps: this.jumpStartTriggered ? 18.0 : undefined,
+        drivingAssist: this.drivingAssist,
       });
-      if (!this.jumpStartTriggered && this.player.physics.state.forwardSpeed > 1.8) {
+      const pGridSt = this.player.physics.state;
+      if (
+        !this.jumpStartTriggered &&
+        (pGridSt.forwardSpeed > 0.8 || pGridSt.cumulativeDistance > this.playerInitialGridCum + 0.6)
+      ) {
         this.jumpStartTriggered = true;
-        this.player.physics.state.penaltySeconds += 5;
-        this.pushAlert('JUMP START! +5.0s 페널티 부과', 'penalty', 4.0);
+        const severe = remainingToGo >= 1.5 || pGridSt.cumulativeDistance >= 0;
+        this.jumpStartSevere = severe;
+        this.jumpStartPenaltySec = severe ? 15 : 10;
+        pGridSt.penaltySeconds += this.jumpStartPenaltySec;
+        this.pushAlert(
+          severe
+            ? 'SEVERE JUMP START! +15.0s · 출발 후 5.0초 출력 제한'
+            : 'JUMP START! +10.0s · 출발 후 3.5초 출력 제한',
+          'penalty',
+          4.5
+        );
+      } else if (
+        this.jumpStartTriggered &&
+        !this.jumpStartSevere &&
+        pGridSt.cumulativeDistance >= 0
+      ) {
+        // 경미한 점프 스타트 후에도 소등 전 스타트 라인을 먼저 넘으면 중대 위반(+15s)으로 승격
+        this.jumpStartSevere = true;
+        this.jumpStartPenaltySec = 15;
+        pGridSt.penaltySeconds += 5;
+        this.pushAlert('SEVERE JUMP START! +15.0s · 출발 후 5.0초 출력 제한', 'penalty', 4.5);
       }
 
       for (const r of this.racers) {
@@ -705,11 +798,23 @@ export class RaceSessionManager {
         );
       }
 
-      if (this.lightsTimer >= 5 * 0.95 + this.lightsHoldDuration) {
+      if (this.lightsTimer >= lightsTotalDuration) {
         this.lightsCount = 0;
         this.phase = 'RACING';
         this.sfxEvents.push({ type: 'light_beep', isGo: true });
-        this.pushAlert('LIGHTS OUT AND AWAY WE GO!', 'info', 2.5);
+        if (this.jumpStartTriggered) {
+          this.applyPlayerSlowdown(
+            this.jumpStartSevere ? 5.0 : 3.5,
+            this.jumpStartSevere ? 27.8 : 32.0
+          );
+          this.pushAlert(
+            `LIGHTS OUT · 점프 스타트 출력 제한 작동 (${this.jumpStartSevere ? '5.0' : '3.5'}s)`,
+            'penalty',
+            3.5
+          );
+        } else {
+          this.pushAlert('LIGHTS OUT AND AWAY WE GO!', 'info', 2.5);
+        }
       }
       return;
     }
@@ -776,6 +881,10 @@ export class RaceSessionManager {
         enableTireWear: true,
         enableDamage: true,
         trackLimitsEnabled: r.isPlayer,
+        speedCapMps:
+          r.isPlayer && this.penaltySlowdownTimer > 0
+            ? this.penaltySlowdownCapMps
+            : undefined,
         raceElapsedSec: this.raceElapsedSec,
         drivingAssist: r.isPlayer ? this.drivingAssist : 'off',
       });
@@ -805,12 +914,25 @@ export class RaceSessionManager {
           this.prevPlayerDrsOpen = drsNow;
         }
         if (ev?.type === 'track_limit_warning') {
-          this.pushAlert(`TRACK LIMITS WARNING (${ev.warnings}/3)`, 'warn', 2.2);
+          this.pushAlert(
+            ev.warnings === 3
+              ? 'FINAL WARNING (3/3) · 흑백기! 다음 이탈 시 +5.0s'
+              : `TRACK LIMITS WARNING (${ev.warnings}/3)`,
+            'warn',
+            2.4
+          );
         } else if (ev?.type === 'track_limit_penalty') {
           this.pushAlert(
-            `TRACK LIMITS PENALTY! +5.0s (총 +${ev.penaltySeconds}s)`,
+            `TRACK LIMITS PENALTY! +${ev.addedPenaltySec ?? 5}.0s (총 +${ev.penaltySeconds}s)`,
             'penalty',
-            3.0
+            3.2
+          );
+        } else if (ev?.type === 'corner_cut_penalty') {
+          this.applyPlayerSlowdown(2.5, 36.1);
+          this.pushAlert(
+            `CORNER CUTTING! +${ev.addedPenaltySec ?? 5}.0s · 2.5초 출력 제한 (총 +${ev.penaltySeconds}s)`,
+            'penalty',
+            3.4
           );
         }
       }
@@ -821,8 +943,11 @@ export class RaceSessionManager {
       }
     }
 
-    // 4. Car-to-car collisions (Quick Race capped front-wing damage, NO DNF)
+    // 4. Car-to-car collisions (Quick Race: 시간 페널티 대신 무리한 추돌 시 일정 시간 출력 제한)
     this.resolveCarCollisions();
+
+    // 4.5. 옐로우 플래그 구간 내 정상 AI 차량 추월 금지 체크
+    this.checkYellowFlagOvertakes();
 
     // 5. Update live 22-car standings
     this.updateStandings();
@@ -1130,9 +1255,76 @@ export class RaceSessionManager {
               this.sfxEvents.push({ type: 'collision', intensity: normImpact });
               this.collisionSoundCooldown = 0.25;
             }
+
+            // 퀵 레이스 중 플레이어의 무리한 추돌 시 시간 페널티 대신 일정 시간 출력 제한만 부과
+            if (
+              (this.racers[i].isPlayer || this.racers[j].isPlayer) &&
+              this.mode === 'QUICK_RACE' &&
+              this.phase === 'RACING' &&
+              this.collisionSlowdownCooldown <= 0 &&
+              impactSpeed > 7.0
+            ) {
+              const pRacer = this.racers[i].isPlayer ? this.racers[i] : this.racers[j];
+              const oRacer = this.racers[i].isPlayer ? this.racers[j] : this.racers[i];
+              const ps = pRacer.physics.state;
+              const os = oRacer.physics.state;
+              const pFwdX = Math.sin(ps.yaw);
+              const pFwdZ = Math.cos(ps.yaw);
+              const sepDist = Math.hypot(os.x - ps.x, os.z - ps.z) || 1;
+              const toOtherDot = ((os.x - ps.x) * pFwdX + (os.z - ps.z) * pFwdZ) / sepDist;
+              const playerCaused =
+                (toOtherDot > 0.3 && ps.speedMps > os.speedMps + 2.0) || impactSpeed > 11.5;
+
+              if (playerCaused) {
+                if (impactSpeed > 11.5) {
+                  this.applyPlayerSlowdown(3.0, 33.3);
+                  this.pushAlert('HEAVY COLLISION · 3.0초 출력 제한 적용', 'penalty', 3.4);
+                } else {
+                  this.applyPlayerSlowdown(2.0, 38.9);
+                  this.pushAlert('COLLISION PENALTY · 2.0초 출력 제한 적용', 'penalty', 3.0);
+                }
+                this.collisionSlowdownCooldown = 3.5;
+              }
+            }
           }
         }
       }
+    }
+  }
+
+  /** 옐로우 플래그가 발동된 섹터에서 정지/위험 차량이 아닌 정상 AI 차량을 추월하면 페널티를 부과한다. */
+  private checkYellowFlagOvertakes(): void {
+    if (this.mode !== 'QUICK_RACE' || this.phase !== 'RACING') return;
+    const pSt = this.player.physics.state;
+    const yellowHere = this.sectorYellowFlags[this.getSectorIndex(pSt.trackProgressT)];
+    const checkActive = this.raceElapsedSec > 8.0 && yellowHere;
+
+    for (const r of this.racers) {
+      if (r.isPlayer) continue;
+      const aiSt = r.physics.state;
+      const isAiAhead = aiSt.cumulativeDistance > pSt.cumulativeDistance;
+      const wasAiAhead = this.prevAiAheadOfPlayer.get(r.id);
+
+      if (
+        checkActive &&
+        wasAiAhead === true &&
+        !isAiAhead &&
+        this.yellowOvertakeCooldown <= 0
+      ) {
+        const isHazard = this.racerIsHazard.get(r.id) ?? false;
+        const passGap = pSt.cumulativeDistance - aiSt.cumulativeDistance;
+        if (!isHazard && aiSt.speedMps > 12 && passGap < 25) {
+          pSt.penaltySeconds += 5;
+          this.yellowOvertakeCooldown = 5.0;
+          this.pushAlert(
+            `YELLOW FLAG OVERTAKE! +5.0s 페널티 (총 +${pSt.penaltySeconds}s)`,
+            'penalty',
+            3.4
+          );
+        }
+      }
+
+      this.prevAiAheadOfPlayer.set(r.id, isAiAhead);
     }
   }
 
@@ -1216,6 +1408,8 @@ export class RaceSessionManager {
       raceLaps: this.raceLaps,
       lightsCount: this.lightsCount,
       jumpStartTriggered: this.jumpStartTriggered,
+      jumpStartPenaltySec: this.jumpStartPenaltySec,
+      penaltySlowdownRemainingSec: this.penaltySlowdownTimer,
       raceElapsedSec: this.raceElapsedSec,
       sectorYellowFlags: [...this.sectorYellowFlags] as [boolean, boolean, boolean],
       alert: this.alert ? { ...this.alert } : null,

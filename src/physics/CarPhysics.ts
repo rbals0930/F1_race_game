@@ -114,6 +114,8 @@ export interface ExternalRaceFactors {
   enableDamage?: boolean;
   trackLimitsEnabled?: boolean;
   invalidateOnOffTrack?: boolean;
+  strictQualiTrackLimits?: boolean;
+  speedCapMps?: number;
   raceElapsedSec?: number;
   drivingAssist?: DrivingAssistLevel;
 }
@@ -122,11 +124,13 @@ export interface StepEvent {
   type:
     | 'track_limit_warning'
     | 'track_limit_penalty'
+    | 'corner_cut_penalty'
     | 'sector_complete'
     | 'lap_complete'
     | 'lap_invalidated';
   warnings?: number;
   penaltySeconds?: number;
+  addedPenaltySec?: number;
   lapTime?: number;
   lapValid?: boolean;
   invalidateReason?: 'off_track' | 'reset';
@@ -531,9 +535,13 @@ export class CarPhysics {
         paceMult *
         damageSpeedMult;
       const tcsScale = (0.65 + 0.35 * surfaceMod.grip) * tireGripFactor;
+      const penaltyCap =
+        ext?.speedCapMps !== undefined && ext.speedCapMps > 0 ? ext.speedCapMps : Infinity;
+      const effGearTop = Math.min(gearTop, penaltyCap);
 
-      if (vForward >= gearTop) {
-        accelCmd -= 6.0 * (vForward - gearTop);
+      if (vForward >= effGearTop) {
+        const limiterGain = penaltyCap < gearTop ? 12.0 : 6.0;
+        accelCmd -= limiterGain * (vForward - effGearTop);
       } else {
         accelCmd += input.throttle * baseMaxAccel * gearMult * powerBand * tcsScale;
       }
@@ -581,8 +589,13 @@ export class CarPhysics {
       towBoostMult *
       paceMult *
       damageSpeedMult;
-    if (vForward > maxForward) {
-      vForward += (maxForward - vForward) * Math.min(1, dt * 3.5);
+    const effectiveMaxForward =
+      ext?.speedCapMps !== undefined && ext.speedCapMps > 0
+        ? Math.min(maxForward, ext.speedCapMps)
+        : maxForward;
+    if (vForward > effectiveMaxForward) {
+      const clampRate = effectiveMaxForward < maxForward ? 5.2 : 3.5;
+      vForward += (effectiveMaxForward - vForward) * Math.min(1, dt * clampRate);
     }
     if (vForward < -22) vForward = -22;
     if (Math.abs(vForward) < 0.08 && input.throttle < 0.05 && input.brake < 0.05) {
@@ -831,20 +844,55 @@ export class CarPhysics {
       s.cumulativeDistance > 50 &&
       this.trackLimitCooldown <= 0
     ) {
-      this.trackLimitCooldown = 3.0;
-      s.trackLimitWarnings += 1;
-      if (s.trackLimitWarnings >= 4 && s.trackLimitWarnings % 2 === 0) {
-        s.penaltySeconds += 5;
+      this.trackLimitCooldown = 2.0;
+
+      // 급코너 안쪽 고속 코너 컷팅 판정 (좌회전=+curvature -> 내측은 -lat, 우회전=-curvature -> 내측은 +lat)
+      const trueCurv = postProj.sample.curvature * 2.0;
+      const insideExcess =
+        trueCurv > 0
+          ? -postProj.lateralOffset - postProj.sample.widthLeft
+          : trueCurv < 0
+            ? postProj.lateralOffset - postProj.sample.widthRight
+            : -999;
+      const isSevereCornerCut =
+        Math.abs(trueCurv) >= 0.012 && insideExcess >= 1.2 && s.speedMps > 24;
+
+      if (ext.strictQualiTrackLimits) {
+        const added = isSevereCornerCut ? 5 : 3;
+        s.trackLimitWarnings += 1;
+        s.penaltySeconds += added;
         event = {
-          type: 'track_limit_penalty',
+          type: isSevereCornerCut ? 'corner_cut_penalty' : 'track_limit_penalty',
           warnings: s.trackLimitWarnings,
           penaltySeconds: s.penaltySeconds,
+          addedPenaltySec: added,
+        };
+      } else if (isSevereCornerCut) {
+        s.trackLimitWarnings += 1;
+        s.penaltySeconds += 5;
+        event = {
+          type: 'corner_cut_penalty',
+          warnings: s.trackLimitWarnings,
+          penaltySeconds: s.penaltySeconds,
+          addedPenaltySec: 5,
         };
       } else {
-        event = {
-          type: 'track_limit_warning',
-          warnings: s.trackLimitWarnings,
-        };
+        s.trackLimitWarnings += 1;
+        if (s.trackLimitWarnings >= 4) {
+          const added = s.trackLimitWarnings >= 6 ? 10 : 5;
+          s.penaltySeconds += added;
+          event = {
+            type: 'track_limit_penalty',
+            warnings: s.trackLimitWarnings,
+            penaltySeconds: s.penaltySeconds,
+            addedPenaltySec: added,
+          };
+        } else {
+          event = {
+            type: 'track_limit_warning',
+            warnings: s.trackLimitWarnings,
+          };
+        }
       }
     }
 
