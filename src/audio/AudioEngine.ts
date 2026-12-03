@@ -347,4 +347,22 @@ export class AudioEngine {
     osc.start(now);
     osc.stop(now + 0.26);
   }
+
+  /** F1 레이스 엔지니어 무전 수신 시작 시 짧은 듀얼 톤 비프음을 재생한다. */
+  public playRadioBeep(): void {
+    if (!this.unlocked || !this.ctx || !this.sfxBus || this.muted || !this.active) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(1420, now);
+    osc.frequency.setValueAtTime(1860, now + 0.045);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.14, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+    osc.connect(gain);
+    gain.connect(this.sfxBus);
+    osc.start(now);
+    osc.stop(now + 0.1);
+  }
 }

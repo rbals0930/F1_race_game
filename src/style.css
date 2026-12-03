@@ -2494,3 +2494,121 @@ body,
 .summary-table tr.quali-eliminated {
   opacity: 0.62;
 }
+
+/* F1 레이스 엔지니어 팀 라디오 무전 HUD 카드 (좌측 하단) */
+.team-radio-card {
+  position: absolute;
+  left: 14px;
+  bottom: 16px;
+  z-index: 14;
+  width: 288px;
+  display: flex;
+  border-radius: 10px;
+  overflow: hidden;
+  background: rgba(10, 15, 28, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+.team-radio-card.warn {
+  border-color: rgba(245, 158, 11, 0.72);
+}
+
+.team-radio-card.urgent {
+  border-color: rgba(239, 68, 68, 0.85);
+}
+
+.team-radio-accent {
+  width: 5px;
+  flex-shrink: 0;
+  background: var(--accent-orange);
+}
+
+.team-radio-body {
+  flex: 1;
+  padding: 8px 11px 9px;
+}
+
+.team-radio-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.team-radio-tag {
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #f8fafc;
+}
+
+.team-radio-speaker {
+  font-size: 10px;
+  font-weight: 800;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.team-radio-waves {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
+}
+
+.team-radio-waves i {
+  display: block;
+  width: 2.5px;
+  height: 4px;
+  border-radius: 2px;
+  background: #38bdf8;
+  animation: radio-wave 0.7s ease-in-out infinite alternate;
+}
+
+.team-radio-card.warn .team-radio-waves i {
+  background: #fbbf24;
+}
+
+.team-radio-card.urgent .team-radio-waves i {
+  background: #f87171;
+}
+
+.team-radio-waves i:nth-child(2) {
+  animation-delay: 0.12s;
+}
+.team-radio-waves i:nth-child(3) {
+  animation-delay: 0.25s;
+}
+.team-radio-waves i:nth-child(4) {
+  animation-delay: 0.08s;
+}
+.team-radio-waves i:nth-child(5) {
+  animation-delay: 0.2s;
+}
+
+@keyframes radio-wave {
+  from {
+    height: 3px;
+    opacity: 0.55;
+  }
+  to {
+    height: 11px;
+    opacity: 1;
+  }
+}
+
+.team-radio-text {
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.38;
+  color: #f1f5f9;
+}

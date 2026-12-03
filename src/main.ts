@@ -849,6 +849,8 @@ async function bootstrap(): Promise<void> {
           audioEngine.playDrsChime(ev.open);
         } else if (ev.type === 'wheel_gun') {
           audioEngine.playWheelGun();
+        } else if (ev.type === 'radio_beep') {
+          audioEngine.playRadioBeep();
         } else if (ev.type === 'collision') {
           audioEngine.playCollisionThud(ev.intensity);
           if (lastDevice === 'gamepad') {

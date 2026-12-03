@@ -87,6 +87,8 @@ export interface CarState {
   // Race & Simcade telemetry
   tireCompound: TireCompound;
   tireLife: number; // 1.0 -> 0.30 floor (Quick) / 0.15 floor (Full)
+  tireDirt: number; // 0..1 (그래블·잔디 이탈 시 일시 타이어 오염도)
+  dirtyAir: number; // 0..1 (앞차 후류로 인한 코너 다운포스 손실 강도)
   frontWingDamage: number; // 0.0 -> 0.40 cap
   chassisDamage: number; // 0.0 -> 1.0 (Full Race 치명 손상 시 DNF)
   retired: boolean;
@@ -248,6 +250,8 @@ export class CarPhysics {
       wheelSpinAngle: 0,
       tireCompound: 'medium',
       tireLife: 1.0,
+      tireDirt: 0,
+      dirtyAir: 0,
       frontWingDamage: 0,
       chassisDamage: 0,
       retired: false,
@@ -325,6 +329,8 @@ export class CarPhysics {
     this.state.kerbIntensity = 0;
     this.state.wallImpactIntensity = 0;
     this.state.tireLife = 1.0;
+    this.state.tireDirt = 0;
+    this.state.dirtyAir = 0;
     this.state.frontWingDamage = 0;
     this.state.chassisDamage = 0;
     this.state.retired = false;
@@ -393,6 +399,7 @@ export class CarPhysics {
   public servicePitStop(nextCompound: TireCompound, repairWing: boolean): void {
     this.state.tireCompound = nextCompound;
     this.state.tireLife = 1.0;
+    this.state.tireDirt = 0;
     if (repairWing) {
       this.state.frontWingDamage = 0;
       this.state.chassisDamage = Math.max(0, this.state.chassisDamage - 0.35);
@@ -598,11 +605,17 @@ export class CarPhysics {
     const surfaceMod = preFootprint;
     const paceMult = ext?.paceMultiplier ?? 1.0;
 
-    // Quick/Full Race Tire Compound & Front-Wing Damage modifiers
-    // 프론트윙 파손은 직선 최고속도를 인위적으로 제한하지 않고 전륜 그립(언더스티어)·코너링 안정성·제동력 저하로 반영한다.
+    // Quick/Full Race Tire Compound, Tire Cliff, Dirty Tires & Front-Wing Damage modifiers
+    // 프론트윙 파손은 직선 최고속도를 인위적으로 제한하지 않고 전륜 그립(언더스티어)·코너링 안정성·제동력·타이어 마모 가속으로 반영한다.
     const compoundSpec = TIRE_COMPOUND_SPECS[s.tireCompound];
+    // 타이어 절벽(Tire Cliff): 30% 이상은 완만(0.86~1.00), 30% 미만 진입 시 비선형 급감(최저 ~0.68)
+    const tireLifeGrip =
+      s.tireLife >= 0.3
+        ? 0.86 + 0.14 * ((s.tireLife - 0.3) / 0.7)
+        : 0.86 - 0.18 * Math.pow(Math.min(1, (0.3 - s.tireLife) / 0.15), 1.45);
+    const dirtGripMult = 1 - s.tireDirt * 0.14;
     const tireGripFactor =
-      (ext?.enableTireWear ? 0.8 + 0.2 * s.tireLife : 1.0) * compoundSpec.gripMult;
+      (ext?.enableTireWear ? tireLifeGrip : 1.0) * compoundSpec.gripMult * dirtGripMult;
     const frontAeroDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.55 : 1.0;
     const rearStabilityDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.22 : 1.0;
     const brakeDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.16 : 1.0;
@@ -735,8 +748,13 @@ export class CarPhysics {
     }
 
     // 3. 에너지 보존 코리올리 항이 복구된 2-DOF 동역학 자전거 모델 (+16.7% 정적 안정 여유로 스핀 방지)
+    // 더티 에어(Dirty Air): 앞차 후류 근접 시 직선 토우는 유지하되 고속 코너 공력 다운포스(-7.5%)와 전륜 밸런스(-3.5%)를 감소시킨다.
     const postSpeedRatio = Math.min(1, Math.max(0, Math.abs(vForward) / 93));
-    const downforceLatG = 40.0 + 29.0 * Math.pow(postSpeedRatio, 1.25);
+    const dirtyAirLevel = s.slipstream * Math.min(1, Math.max(0, (Math.abs(vForward) - 22) / 35));
+    s.dirtyAir = dirtyAirLevel;
+    const dirtyAirAeroMult = 1 - dirtyAirLevel * 0.075;
+    const dirtyAirFrontMult = 1 - dirtyAirLevel * 0.035;
+    const downforceLatG = 40.0 + 29.0 * Math.pow(postSpeedRatio, 1.25) * dirtyAirAeroMult;
     const aLatBase = downforceLatG * this.corneringMult * tireGripFactor;
     const fyMaxF =
       CAR_MASS *
@@ -744,7 +762,8 @@ export class CarPhysics {
       aLatBase *
       surfaceMod.frontGrip *
       0.96 *
-      frontAeroDamageMult;
+      frontAeroDamageMult *
+      dirtyAirFrontMult;
     const fyMaxR =
       CAR_MASS *
       (FRONT_AXLE_Z / WHEELBASE) *
@@ -948,14 +967,33 @@ export class CarPhysics {
     s.wheelSpinAngle = (s.wheelSpinAngle + (vForward / 0.33) * dt) % (Math.PI * 2);
     s.rpm = this.computeRpm(s.gear, vForward, input.throttle);
 
-    // Tire Wear (컴파운드별 마모 계수 및 모드별 스케일 적용)
+    // 이탈 후 타이어 오염(Dirty Tires): 그래블·잔디 주행 시 이물질이 묻고 아스팔트 복귀 후 약 2.5~3초에 걸쳐 세척된다.
+    if (s.surface === 'gravel' && s.speedMps > 2) {
+      s.tireDirt = Math.min(1.0, s.tireDirt + dt * 1.45);
+    } else if (s.surface === 'grass' && s.speedMps > 2) {
+      s.tireDirt = Math.max(s.tireDirt, Math.min(0.55, s.tireDirt + dt * 0.85));
+    } else if (s.tireDirt > 0 && s.speedMps > 3) {
+      const scrubRate = 0.25 + 0.16 * Math.min(1, s.speedMps / 50);
+      s.tireDirt = Math.max(0, s.tireDirt - scrubRate * dt);
+    }
+
+    // Tire Wear (컴파운드·윙 파손 마모 가속 최대 +50%·더티 에어 마모 +18%·모드별 스케일 적용)
     if (ext?.enableTireWear && s.speedMps > 5) {
       const loadFactor =
         0.75 +
         0.55 * Math.min(1, Math.abs(vLateral) / 3.8) +
         (s.surface === 'grass' || s.surface === 'gravel' ? 0.35 : 0);
+      const wingWearMult = ext?.enableDamage ? 1 + (s.frontWingDamage / 0.4) * 0.5 : 1.0;
+      const dirtyAirWearMult = 1 + s.dirtyAir * 0.18;
       const wearScale = ext?.tireWearScale ?? 1.0;
-      const wearRate = 0.00038 * this.tireMgmtMult * compoundSpec.wearMult * wearScale * loadFactor;
+      const wearRate =
+        0.00038 *
+        this.tireMgmtMult *
+        compoundSpec.wearMult *
+        wearScale *
+        loadFactor *
+        wingWearMult *
+        dirtyAirWearMult;
       const minFloor = ext?.allowRetirement ? 0.15 : 0.3;
       s.tireLife = Math.max(minFloor, s.tireLife - wearRate * dt);
     }

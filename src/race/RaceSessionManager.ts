@@ -137,11 +137,19 @@ export interface RaceControlAlert {
   ttl: number;
 }
 
+export interface TeamRadioMessage {
+  speaker: string;
+  text: string;
+  tone: 'info' | 'warn' | 'urgent';
+  ttl: number;
+}
+
 export type RaceSfxEvent =
   | { type: 'light_beep'; isGo: boolean }
   | { type: 'drs_chime'; open: boolean }
   | { type: 'collision'; intensity: number }
-  | { type: 'wheel_gun' };
+  | { type: 'wheel_gun' }
+  | { type: 'radio_beep' };
 
 export type SectorStatus = 'none' | 'yellow' | 'green' | 'purple';
 
@@ -182,6 +190,7 @@ export interface SessionSnapshot {
   sectorYellowFlags: [boolean, boolean, boolean];
   playerBlueFlag: boolean;
   alert: RaceControlAlert | null;
+  teamRadio: TeamRadioMessage | null;
   racers: RaceRacer[];
   player: RaceRacer;
   practiceLaps: PracticeLapRecord[];
@@ -229,6 +238,12 @@ export class RaceSessionManager {
   private activeHazardT: Array<{ id: string; t: number }> = [];
   private sectorYellowHoldTimers: [number, number, number] = [0, 0, 0];
   private alert: RaceControlAlert | null = null;
+  private teamRadio: TeamRadioMessage | null = null;
+  private radioWingWarned = false;
+  private radioCliffWarned = false;
+  private radioDirtCooldown = 0;
+  private radioDirtyAirCooldown = 0;
+  private radioDirtyAirHoldTimer = 0;
   private sfxEvents: RaceSfxEvent[] = [];
   private practiceLaps: PracticeLapRecord[] = [];
   private sessionBestSectors: [number | null, number | null, number | null] = [null, null, null];
@@ -473,6 +488,23 @@ export class RaceSessionManager {
     this.prevAiAheadOfPlayer.clear();
     this.aiStartReactionDelay.clear();
     this.aiLaunchThrottleScale.clear();
+    this.teamRadio = null;
+    this.radioWingWarned = false;
+    this.radioCliffWarned = false;
+    this.radioDirtCooldown = 0;
+    this.radioDirtyAirCooldown = 0;
+    this.radioDirtyAirHoldTimer = 0;
+  }
+
+  /** 레이스 엔지니어 팀 라디오 무전 메시지를 발행하고 수신 비프음을 큐에 추가한다. */
+  private pushTeamRadio(
+    text: string,
+    tone: TeamRadioMessage['tone'] = 'info',
+    ttl = 4.5
+  ): void {
+    const speaker = `${this.player?.team?.shortName ?? 'RACE'} ENGINEER`;
+    this.teamRadio = { speaker, text, tone, ttl };
+    this.sfxEvents.push({ type: 'radio_beep' });
   }
 
   /** 지정한 차량(플레이어·AI 공통)에 일정 시간 최고 속도·출력 제한(슬로우다운) 페널티를 적용한다. */
@@ -504,6 +536,13 @@ export class RaceSessionManager {
         : 'STAY OUT · 피트인 예약 취소',
       'info',
       2.6
+    );
+    this.pushTeamRadio(
+      this.player.pit.requested
+        ? `카피, 박스 디스 랩! 피트 크루가 ${this.player.pit.nextCompound.toUpperCase()} 타이어를 준비합니다.`
+        : '카피, 스테이 아웃. 트랙 위에서 페이스 유지하세요.',
+      'info',
+      3.8
     );
     return this.player.pit.requested;
   }
@@ -942,6 +981,12 @@ export class RaceSessionManager {
     this.collisionSoundCooldown = Math.max(0, this.collisionSoundCooldown - dt);
     this.aiPenaltyAlertCooldown = Math.max(0, this.aiPenaltyAlertCooldown - dt);
     this.yellowOvertakeCooldown = Math.max(0, this.yellowOvertakeCooldown - dt);
+    this.radioDirtCooldown = Math.max(0, this.radioDirtCooldown - dt);
+    this.radioDirtyAirCooldown = Math.max(0, this.radioDirtyAirCooldown - dt);
+    if (this.teamRadio) {
+      this.teamRadio.ttl -= dt;
+      if (this.teamRadio.ttl <= 0) this.teamRadio = null;
+    }
     if (this.phase === 'QUALIFYING' || this.phase === 'RACING') {
       for (const [rid, rem] of this.racerSlowdownTimers) {
         if (rem <= dt) {
@@ -1403,9 +1448,10 @@ export class RaceSessionManager {
     // 4. Car-to-car collisions (Quick Race: 시간 페널티 대신 무리한 추돌 시 일정 시간 출력 제한)
     this.resolveCarCollisions();
 
-    // 4.5. 옐로우 플래그 구간 내 정상 AI 차량 추월 금지 체크 + 풀 레이스 블루 플래그 / DNF 체크
+    // 4.5. 옐로우 플래그 추월 금지, 블루 플래그/DNF, 엔지니어 무전(윙 파손·절벽·오염·더티 에어) 체크
     this.checkYellowFlagOvertakes();
     this.updateBlueFlagAndDnf(dt);
+    this.updateEngineerRadio(dt);
 
     // 5. Update live 22-car standings
     this.updateStandings();
@@ -2118,6 +2164,69 @@ export class RaceSessionManager {
     this.playerBlueFlag = blue;
   }
 
+  /** 주행 중 물리 상호작용(윙 파손 마모·타이어 절벽·그래블 오염·더티 에어) 상태를 감지해 엔지니어 팀 라디오로 알린다. */
+  private updateEngineerRadio(dt: number): void {
+    if (!this.isMultiCarRace() || this.phase !== 'RACING') return;
+    const pSt = this.player.physics.state;
+    if (pSt.retired || this.player.pit.stage !== 'NONE') return;
+
+    if (pSt.frontWingDamage < 0.05) this.radioWingWarned = false;
+    if (pSt.tireLife > 0.35) this.radioCliffWarned = false;
+
+    // 1. 프론트윙 파손 + 타이어 마모 가속 경고 (우선순위 최고)
+    if (!this.radioWingWarned && pSt.frontWingDamage >= 0.16) {
+      this.radioWingWarned = true;
+      this.pushTeamRadio(
+        '프론트윙 파손 확인! 언더스티어와 타이어 마모가 빨라집니다 — 피트 수리를 권장합니다.',
+        'urgent',
+        5.0
+      );
+      return;
+    }
+
+    // 2. 타이어 절벽(<= 30%) 진입 경고
+    if (!this.radioCliffWarned && pSt.tireLife <= 0.3) {
+      this.radioCliffWarned = true;
+      this.pushTeamRadio(
+        '타이어 절벽(Tire Cliff) 진입! 그립이 급격히 떨어집니다 — 이번 랩 피트인을 권장합니다.',
+        'urgent',
+        5.0
+      );
+      return;
+    }
+
+    // 3. 그래블·잔디 이탈 직후 타이어 오염 경고
+    if (
+      pSt.tireDirt >= 0.45 &&
+      (pSt.surface === 'asphalt' || pSt.surface === 'kerb') &&
+      this.radioDirtCooldown <= 0
+    ) {
+      this.radioDirtCooldown = 18.0;
+      this.pushTeamRadio(
+        '타이어에 이물질이 묻었습니다. 2~3초간 그립이 떨어지니 코너 진입을 조심하세요.',
+        'warn',
+        3.8
+      );
+      return;
+    }
+
+    // 4. 고속 코너 더티 에어 지속 경고
+    if (pSt.dirtyAir >= 0.35) {
+      this.radioDirtyAirHoldTimer += dt;
+      if (this.radioDirtyAirHoldTimer >= 3.2 && this.radioDirtyAirCooldown <= 0) {
+        this.radioDirtyAirCooldown = 26.0;
+        this.radioDirtyAirHoldTimer = 0;
+        this.pushTeamRadio(
+          '앞차 더티 에어가 강합니다. 코너에서 라인을 살짝 비켜 다운포스와 타이어를 관리하세요.',
+          'info',
+          4.2
+        );
+      }
+    } else {
+      this.radioDirtyAirHoldTimer = Math.max(0, this.radioDirtyAirHoldTimer - dt * 1.5);
+    }
+  }
+
   /** 옐로우 플래그가 발동된 섹터에서 정지/위험 차량이 아닌 정상 AI 차량을 추월하면 페널티를 부과한다. */
   private checkYellowFlagOvertakes(): void {
     if (!this.isMultiCarRace() || this.phase !== 'RACING') return;
@@ -2317,6 +2426,7 @@ export class RaceSessionManager {
       sectorYellowFlags: [...this.sectorYellowFlags] as [boolean, boolean, boolean],
       playerBlueFlag: this.playerBlueFlag,
       alert: this.alert ? { ...this.alert } : null,
+      teamRadio: this.teamRadio ? { ...this.teamRadio } : null,
       racers: this.racers,
       player: this.player,
       practiceLaps: this.practiceLaps,

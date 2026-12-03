@@ -180,6 +180,10 @@ export class HudController {
   private readonly btnReset = document.getElementById('btn-reset')!;
   private readonly hintBanner = document.getElementById('controls-hint')!;
   private readonly hudTtAlertEl = document.getElementById('hud-tt-alert')!;
+  private readonly teamRadioEl = document.getElementById('hud-team-radio')!;
+  private readonly radioAccentEl = document.getElementById('hud-radio-accent')!;
+  private readonly radioSpeakerEl = document.getElementById('hud-radio-speaker')!;
+  private readonly radioTextEl = document.getElementById('hud-radio-text')!;
 
   // 일시정지 (ESC / Start) 메뉴 모달 요소
   private readonly pauseModal = document.getElementById('pause-modal')!;
@@ -1346,8 +1350,13 @@ export class HudController {
     if (showQuickTel) {
       const tirePct = Math.round(car.tireLife * 100);
       const compShort = TIRE_COMPOUND_SPECS[car.tireCompound].short;
-      this.tireLifeEl.textContent = isFullRace ? `[${compShort}] TIRE ${tirePct}%` : `TIRE ${tirePct}%`;
-      this.tireLifeEl.className = `qt-pill${tirePct <= 40 ? ' danger' : tirePct <= 65 ? ' warn' : ''}`;
+      const baseTireText = isFullRace ? `[${compShort}] TIRE ${tirePct}%` : `TIRE ${tirePct}%`;
+      const stateTag =
+        car.tireDirt >= 0.25 ? ' · DIRTY' : tirePct <= 30 ? ' · CLIFF' : '';
+      this.tireLifeEl.textContent = `${baseTireText}${stateTag}`;
+      this.tireLifeEl.className = `qt-pill${
+        tirePct <= 30 ? ' danger' : tirePct <= 60 || car.tireDirt >= 0.25 ? ' warn' : ''
+      }`;
 
       const dmgPct = Math.round((car.frontWingDamage / 0.4) * 100);
       this.wingStatusEl.textContent = car.retired
@@ -1412,7 +1421,25 @@ export class HudController {
 
     this.drawProximityRadar(snapshot);
     this.updateEdgeProximityIndicators(snapshot);
+    this.updateTeamRadioCard(snapshot);
     this.drawMinimap(snapshot);
+  }
+
+  /** 레이스 엔지니어 팀 라디오 무전 카드를 좌측 하단에 표시한다. */
+  private updateTeamRadioCard(snapshot: SessionSnapshot): void {
+    const radio = snapshot.teamRadio;
+    const show =
+      radio !== null &&
+      snapshot.phase !== 'QUALI_RESULTS' &&
+      snapshot.phase !== 'RACE_RESULTS';
+    if (!show || !radio) {
+      this.teamRadioEl.className = 'team-radio-card hidden';
+      return;
+    }
+    this.teamRadioEl.className = `team-radio-card ${radio.tone}`;
+    this.radioAccentEl.style.backgroundColor = snapshot.player.team.colors.primary;
+    this.radioSpeakerEl.textContent = radio.speaker;
+    this.radioTextEl.textContent = radio.text;
   }
 
   /** 측방·후측방·후방 주변 차량의 연속 방위각을 화면 테두리에 투영해 끊김 없는 반투명 글로우로 렌더링한다. */

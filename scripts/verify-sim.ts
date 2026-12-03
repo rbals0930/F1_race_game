@@ -426,9 +426,120 @@ runSuite('풀 레이스 (Q1~Q3 · S/M/H 컴파운드 · 4단계 피트스톱 애
   assert(session.player.physics.state.frontWingDamage === 0, '피트스톱 후 프론트윙 수리 실패');
 });
 
+// 7. 물리 상호작용 4종(윙 파손 마모·타이어 절벽·더티 에어·타이어 오염) & 팀 라디오 무전 검증
+runSuite('물리 상호작용 4종 & 레이스 엔지니어 팀 라디오', () => {
+  const team = teamsData.teams[0];
+  const drv = team.drivers[0];
+  const dt = 1 / 60;
+
+  // 1) 윙 파손 -> 타이어 마모 가속 및 더티 에어 마모/레벨 확인
+  const measureWear = (wingDmg: number, slipstream: number) => {
+    const c = new CarPhysics(imolaSpline);
+    c.setCarStats(team.carStats);
+    c.placeAtTrackS(100, 0, 58, 100);
+    c.state.frontWingDamage = wingDmg;
+    for (let i = 0; i < 180; i++) {
+      c.step(dt, makeNeutralInput({ throttle: 0.9 }), {
+        enableTireWear: true,
+        enableDamage: true,
+        autoHealDamage: false,
+        slipstream,
+        tireWearScale: 1.0,
+      });
+    }
+    return { wear: 1.0 - c.state.tireLife, dirtyAir: c.state.dirtyAir };
+  };
+  const cleanWear = measureWear(0, 0);
+  const wingDmgWear = measureWear(0.36, 0);
+  const dirtyAirWear = measureWear(0, 0.85);
+  assert(
+    wingDmgWear.wear > cleanWear.wear * 1.32,
+    `윙 파손 마모 가속 부족 (clean=${cleanWear.wear.toFixed(4)}, wing=${wingDmgWear.wear.toFixed(4)})`
+  );
+  assert(
+    dirtyAirWear.dirtyAir > 0.5 && dirtyAirWear.wear > cleanWear.wear * 1.1,
+    `더티 에어 마모/감지 부족 (dirtyAir=${dirtyAirWear.dirtyAir.toFixed(3)}, wear=${dirtyAirWear.wear.toFixed(4)})`
+  );
+
+  // 2) 타이어 절벽 (풀 레이스 0.18 vs 0.32 구간 아스팔트 정상 상태 선회 횡가속 차이) 검증
+  const measureCornerLatG = (life: number) => {
+    const c = new CarPhysics(imolaSpline);
+    c.setCarStats(team.carStats);
+    c.placeAtTrackS(100, -4.0, 70, 100);
+    c.state.tireLife = life;
+    let peakLatG = 0;
+    for (let i = 0; i < 40; i++) {
+      c.step(dt, makeNeutralInput({ throttle: 0.8, steer: 0.45 }), {
+        enableTireWear: true,
+        allowRetirement: true,
+        drivingAssist: 'off',
+      });
+      if (i >= 18 && c.state.surface === 'asphalt') {
+        peakLatG = Math.max(peakLatG, Math.abs(c.state.yawRate) * c.state.forwardSpeed);
+      }
+    }
+    return peakLatG;
+  };
+  const aboveCliffLat = measureCornerLatG(0.32);
+  const belowCliffLat = measureCornerLatG(0.15);
+  assert(
+    belowCliffLat < aboveCliffLat * 0.9,
+    `타이어 절벽 그립 급감 부족 (0.32=${aboveCliffLat.toFixed(2)}, 0.15=${belowCliffLat.toFixed(2)})`
+  );
+
+  // 3) 그래블 이탈 시 tireDirt 누적 및 아스팔트 복귀 후 자연 세척 검증
+  const dirtCar = new CarPhysics(imolaSpline);
+  dirtCar.setCarStats(team.carStats);
+  dirtCar.placeAtTrackS(450, 14, 18, 450); // 트랙 바깥 그래블/잔디 구역
+  for (let i = 0; i < 60; i++) {
+    dirtCar.step(dt, makeNeutralInput({ throttle: 0.5 }), {});
+  }
+  const peakDirt = dirtCar.state.tireDirt;
+  assert(peakDirt >= 0.35, `이탈 시 타이어 오염 누적 부족: ${peakDirt.toFixed(2)}`);
+
+  dirtCar.placeAtTrackS(imolaSpline.totalLength - 420, 0, 55, 500);
+  dirtCar.state.tireDirt = peakDirt;
+  for (let i = 0; i < 240; i++) {
+    const sample = imolaSpline.getSampleAt(dirtCar.state.splineIndex);
+    const desiredYaw = Math.atan2(sample.tangent.x, sample.tangent.z);
+    const yawErr = Math.atan2(
+      Math.sin(desiredYaw - dirtCar.state.yaw),
+      Math.cos(desiredYaw - dirtCar.state.yaw)
+    );
+    const steer = Math.max(-0.5, Math.min(0.5, -yawErr * 1.5 - dirtCar.state.lateralOffset * 0.04));
+    dirtCar.step(dt, makeNeutralInput({ throttle: 0.7, steer }), {});
+  }
+  assert(
+    dirtCar.state.tireDirt < 0.05,
+    `아스팔트 주행 후 타이어 오염 세척 부족: ${dirtCar.state.tireDirt.toFixed(2)}`
+  );
+
+  // 4) 팀 라디오 무전 발행 및 radio_beep SFX 확인
+  const session = new RaceSessionManager(imolaSpline, teamsData.teams);
+  session.setupFullRace(team, drv, 'normal', 12, 'medium');
+  while (session.phase === 'QUALIFYING' || session.phase === 'QUALI_RESULTS') {
+    if (session.phase === 'QUALIFYING') session.skipQualifying();
+    if (session.phase === 'QUALI_RESULTS') session.proceedFromQualiResults();
+  }
+  while (session.phase === 'GRID_LIGHTS') {
+    session.step(dt, makeNeutralInput());
+  }
+  session.player.physics.state.frontWingDamage = 0.24;
+  session.step(dt, makeNeutralInput({ throttle: 0.8 }));
+  const radioSnap = session.consumeSnapshot();
+  assert(
+    radioSnap.teamRadio !== null && radioSnap.teamRadio.tone === 'urgent',
+    '윙 파손 시 긴급 팀 라디오 무전 미발행'
+  );
+  assert(
+    radioSnap.sfxEvents.some((ev) => ev.type === 'radio_beep'),
+    '팀 라디오 수신 비프음(radio_beep) 누락'
+  );
+});
+
 if (failed > 0) {
   console.error(`\n총 ${failed}개 테스트 스위트 실패`);
   process.exitCode = 1;
 } else {
-  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (6/6 PASS)');
+  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (7/7 PASS)');
 }
