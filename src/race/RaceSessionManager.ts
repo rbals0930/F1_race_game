@@ -153,7 +153,6 @@ export class RaceSessionManager {
   private jumpStartSevere = false;
   private racerSlowdownTimers = new Map<string, number>();
   private racerSlowdownCaps = new Map<string, number>();
-  private racerCollisionCooldowns = new Map<string, number>();
   private aiPenaltyAlertCooldown = 0;
   private yellowOvertakeCooldown = 0;
   private prevAiAheadOfPlayer = new Map<string, boolean>();
@@ -368,7 +367,6 @@ export class RaceSessionManager {
     this.jumpStartSevere = false;
     this.racerSlowdownTimers.clear();
     this.racerSlowdownCaps.clear();
-    this.racerCollisionCooldowns.clear();
     this.aiPenaltyAlertCooldown = 0;
     this.yellowOvertakeCooldown = 0;
     this.prevAiAheadOfPlayer.clear();
@@ -630,13 +628,6 @@ export class RaceSessionManager {
     this.collisionSoundCooldown = Math.max(0, this.collisionSoundCooldown - dt);
     this.aiPenaltyAlertCooldown = Math.max(0, this.aiPenaltyAlertCooldown - dt);
     this.yellowOvertakeCooldown = Math.max(0, this.yellowOvertakeCooldown - dt);
-    for (const [rid, cd] of this.racerCollisionCooldowns) {
-      if (cd <= dt) {
-        this.racerCollisionCooldowns.delete(rid);
-      } else {
-        this.racerCollisionCooldowns.set(rid, cd - dt);
-      }
-    }
     if (this.phase === 'QUALIFYING' || this.phase === 'RACING') {
       for (const [rid, rem] of this.racerSlowdownTimers) {
         if (rem <= dt) {
@@ -1260,12 +1251,8 @@ export class RaceSessionManager {
         sb.x += minNx * push;
         sb.z += minNz * push;
 
-        const preVax = sa.vx;
-        const preVaz = sa.vz;
-        const preVbx = sb.vx;
-        const preVbz = sb.vz;
-        const rvx = preVbx - preVax;
-        const rvz = preVbz - preVaz;
+        const rvx = sb.vx - sa.vx;
+        const rvz = sb.vz - sa.vz;
         const velAlongNormal = rvx * minNx + rvz * minNz;
         if (velAlongNormal < 0) {
           const impulse = -velAlongNormal * 0.45;
@@ -1305,74 +1292,6 @@ export class RaceSessionManager {
             ) {
               this.sfxEvents.push({ type: 'collision', intensity: normImpact });
               this.collisionSoundCooldown = 0.25;
-            }
-
-            // 퀵 레이스 중 충돌 직전 속도와 전방 방향을 기준으로 가해 차량(플레이어·AI 공통)에게만 일정 시간 출력 제한 적용
-            if (
-              this.mode === 'QUICK_RACE' &&
-              this.phase === 'RACING' &&
-              impactSpeed > 7.0
-            ) {
-              const ra = this.racers[i];
-              const rb = this.racers[j];
-              const sepDist = Math.hypot(dx, dz) || 1;
-              const dirABx = dx / sepDist;
-              const dirABz = dz / sepDist;
-
-              const noseDotA = fax * dirABx + faz * dirABz;
-              const noseDotB = -(fbx * dirABx + fbz * dirABz);
-              const approachA = preVax * dirABx + preVaz * dirABz;
-              const approachB = -(preVbx * dirABx + preVbz * dirABz);
-
-              const clearRearEndByA = noseDotA > 0.45 && noseDotB < -0.2;
-              const clearRearEndByB = noseDotB > 0.45 && noseDotA < -0.2;
-
-              let faultA = false;
-              let faultB = false;
-              if (clearRearEndByA) {
-                faultA = true;
-              } else if (clearRearEndByB) {
-                faultB = true;
-              } else {
-                const aggA = noseDotA > 0.3 && approachA > approachB + 2.5;
-                const aggB = noseDotB > 0.3 && approachB > approachA + 2.5;
-                if (aggA && !aggB) {
-                  faultA = true;
-                } else if (aggB && !aggA) {
-                  faultB = true;
-                } else if (noseDotA > 0.3 && noseDotB > 0.3 && impactSpeed > 10.5) {
-                  faultA = true;
-                  faultB = true;
-                }
-              }
-
-              const heavy = impactSpeed > 11.5;
-              const dur = heavy ? 3.0 : 2.0;
-              const cap = heavy ? 33.3 : 38.9;
-
-              const applyFault = (culprit: RaceRacer, victim: RaceRacer): void => {
-                if ((this.racerCollisionCooldowns.get(culprit.id) ?? 0) > 0) return;
-                this.applyRacerSlowdown(culprit.id, dur, cap);
-                this.racerCollisionCooldowns.set(culprit.id, 3.5);
-                if (culprit.isPlayer) {
-                  this.pushAlert(
-                    heavy
-                      ? 'HEAVY COLLISION · 3.0초 출력 제한 적용'
-                      : 'COLLISION PENALTY · 2.0초 출력 제한 적용',
-                    'penalty',
-                    heavy ? 3.4 : 3.0
-                  );
-                } else if (victim.isPlayer) {
-                  this.pushAlert(
-                    `FIA · ${culprit.driver.code} 추돌 유발 · ${dur.toFixed(1)}초 출력 제한`,
-                    'info',
-                    2.6
-                  );
-                }
-              };
-
-              if (faultA) applyFault(ra, rb);
-              if (faultB) applyFault(rb, ra);
             }
           }
         }
