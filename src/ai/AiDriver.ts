@@ -16,6 +16,7 @@ export interface AiNeighborInfo {
   z: number;
   splineIndex: number;
   lateralOffset: number;
+  lateralSpeed?: number;
   speedMps: number;
   cumulativeDistance: number;
   trackProgressT?: number;
@@ -82,9 +83,15 @@ export class AiDriver {
   private readonly driverPaceMod: number;
   private readonly aggression: number;
 
-  // 장애물 회피 유지 및 초근접 교착 탈출용 상태
+  // 장애물 회피·레이스 크래프트(원무브 방어·공격 커밋·병주 히스테리시스)·교착 탈출 상태
   private committedAvoidLane: number | null = null;
   private avoidHoldTimer = 0;
+  private defenseCommitted = false;
+  private defenseTargetLane: number | null = null;
+  private defenseLockTimer = 0;
+  private attackCommittedLane: number | null = null;
+  private attackHoldTimer = 0;
+  private sideBySideActive = false;
   private stuckTimer = 0;
   private reverseTimer = 0;
   private reverseSteerDir = -0.75;
@@ -113,7 +120,31 @@ export class AiDriver {
   ): ControlInput {
     const n = this.track.samples.length;
     const totalLen = this.track.totalLength;
+    const ds = totalLen / n;
     const baseSample = this.track.samples[self.splineIndex];
+
+    // 현재 및 전방 코너 곡률·브레이킹 존 판별 (원무브 방어·브레이킹 잠금·코너 우선권 기준)
+    const curTrueCurv = baseSample.curvature * 2.0;
+    let upcomingCurv = 0;
+    const cornerScanSteps = Math.max(8, Math.round(90 / ds));
+    for (let k = 1; k <= cornerScanSteps; k++) {
+      const c = this.track.samples[(self.splineIndex + k) % n].curvature * 2.0;
+      if (Math.abs(c) > Math.abs(upcomingCurv)) upcomingCurv = c;
+    }
+    let defenseCurv = 0;
+    const defScanSteps = Math.max(12, Math.round(220 / ds));
+    for (let k = 1; k <= defScanSteps; k++) {
+      const c = this.track.samples[(self.splineIndex + k) % n].curvature * 2.0;
+      if (Math.abs(c) > Math.abs(defenseCurv)) defenseCurv = c;
+    }
+
+    const inCornerZone = Math.abs(curTrueCurv) >= 0.012 || Math.abs(upcomingCurv) >= 0.016;
+    const cornerSign = (Math.abs(curTrueCurv) >= 0.012 ? curTrueCurv : upcomingCurv) >= 0 ? 1 : -1;
+
+    const vCur = this.speedProfile[self.splineIndex];
+    const vMid = this.speedProfile[(self.splineIndex + 3) % n];
+    const vFar = this.speedProfile[(self.splineIndex + 6) % n];
+    const inBrakingZone = self.brake > 0.12 || vFar < self.forwardSpeed - 6.0;
 
     // 아스팔트 안전 주행 폭 및 비상 회피용 갓길 폭 계산
     const safeLeft = -(baseSample.widthLeft - 1.25);
@@ -122,10 +153,12 @@ export class AiDriver {
     const emergRight = baseSample.widthRight + 0.35;
     const baseLane = Math.max(safeLeft, Math.min(safeRight, this.preferredLane * 0.35));
 
-    // 1. 전방/측면 주변 차량 스캔 (장애물 회피 vs 경쟁 추월 구분 + 정지 장애물 여부 판별)
+    // 1. 전방/측면/후방 주변 차량 스캔 (장애물 회피, 원무브 방어 위협, 병주 히스테리시스 판별)
     let hasBlockerAhead = false;
     let hasSideBySide = false;
     let hasStoppedHazardBlocking = false;
+    let nearestRearThreat = false;
+    let anyOverlapNow = false;
     let minBlockerDist = Infinity;
     let minFrontalGap = Infinity;
     let minRearGap = Infinity;
@@ -134,6 +167,7 @@ export class AiDriver {
     const relevantNeighbors: Array<{
       dsAhead: number;
       lat: number;
+      lateralSpeed: number;
       speed: number;
       isHazard: boolean;
       isObstacle: boolean;
@@ -155,7 +189,7 @@ export class AiDriver {
         if (dsAhead > totalLen * 0.5) dsAhead -= totalLen;
       }
 
-      if (dsAhead < -7.5 || dsAhead > 68) continue;
+      if (dsAhead < -32.0 || dsAhead > 68) continue;
 
       const isHazard = Boolean(other.isHazard);
       const speedGap = self.speedMps - other.speedMps;
@@ -166,8 +200,16 @@ export class AiDriver {
         minRearGap = Math.min(minRearGap, -dsAhead);
       }
 
-      if (Math.abs(dsAhead) < 6.5 && Math.abs(other.lateralOffset - self.lateralOffset) < 2.95) {
-        hasSideBySide = true;
+      // 직선에서 뒤차가 빠르게 추월 접근(-30m ~ -4m)하면 방어 1회 판단 대상
+      if (dsAhead >= -30.0 && dsAhead <= -4.0 && other.speedMps > self.speedMps + 2.0) {
+        nearestRearThreat = true;
+      }
+
+      if (Math.abs(dsAhead) <= 6.5) {
+        anyOverlapNow = true;
+        if (Math.abs(other.lateralOffset - self.lateralOffset) < 2.95) {
+          hasSideBySide = true;
+        }
       }
 
       if (dsAhead > 1.2 && dsAhead < 65) {
@@ -194,13 +236,91 @@ export class AiDriver {
       relevantNeighbors.push({
         dsAhead,
         lat: other.lateralOffset,
+        lateralSpeed: other.lateralSpeed ?? 0,
         speed: other.speedMps,
         isHazard,
         isObstacle,
       });
     }
 
-    // 2. 후보 레인 점수화(Gap-Scoring) - 일반 추월·경쟁은 화이트라인 내부만 사용하고, 비상 갓길은 정지 장애물 회피 시에만 허용
+    // 병주 상태 히스테리시스 (6.5m 이내 진입 시 활성, 모든 차량 8.5m 이탈 시 해제)
+    if (anyOverlapNow) {
+      this.sideBySideActive = true;
+    } else {
+      let allFar = true;
+      for (let j = 0; j < relevantNeighbors.length; j++) {
+        if (Math.abs(relevantNeighbors[j].dsAhead) <= 8.5) {
+          allFar = false;
+          break;
+        }
+      }
+      if (allFar) this.sideBySideActive = false;
+    }
+
+    // 1.5 FIA 코너 우선권 판정 & 하드 주행 코리더(차 한 대 폭 비워두기) 계산
+    const spaceMargin = 2.95 + (1 - Math.min(1, Math.max(0, this.aggression))) * 0.25;
+    let corridorLeft = hasStoppedHazardBlocking ? emergLeft : safeLeft;
+    let corridorRight = hasStoppedHazardBlocking ? emergRight : safeRight;
+    let mustLeaveSpaceAny = false;
+    let mustLeaveSpaceInCorner = false;
+    let aiMustYieldCorner = false;
+    let yieldTargetSpeed = Infinity;
+
+    const overlapWindow = this.sideBySideActive ? 8.2 : 6.5;
+    for (let j = 0; j < relevantNeighbors.length; j++) {
+      const nb = relevantNeighbors[j];
+      if (Math.abs(nb.dsAhead) > overlapWindow || nb.isHazard) continue;
+
+      const predNbLat = nb.lat + nb.lateralSpeed * 0.18;
+      const rivalOnLeft = predNbLat < self.lateralOffset;
+      const rivalOnInside =
+        (cornerSign > 0 && rivalOnLeft) || (cornerSign < 0 && !rivalOnLeft);
+
+      let mustLeaveSpace = false;
+      if (!inCornerZone) {
+        if (Math.abs(nb.dsAhead) <= 5.8) {
+          mustLeaveSpace = true;
+        }
+      } else if (rivalOnInside) {
+        if (nb.dsAhead >= -1.8) {
+          mustLeaveSpace = true;
+          mustLeaveSpaceInCorner = true;
+        } else if (Math.abs(predNbLat - self.lateralOffset) < 2.65) {
+          mustLeaveSpace = true;
+        }
+        if (nb.dsAhead > 0.8 && Math.abs(predNbLat - self.lateralOffset) < 3.8) {
+          aiMustYieldCorner = true;
+          yieldTargetSpeed = Math.min(yieldTargetSpeed, nb.speed);
+        }
+      } else {
+        if (nb.dsAhead >= -0.6) {
+          mustLeaveSpace = true;
+          mustLeaveSpaceInCorner = true;
+        } else if (Math.abs(predNbLat - self.lateralOffset) < 2.65) {
+          mustLeaveSpace = true;
+        }
+        if (nb.dsAhead > 2.2 && Math.abs(predNbLat - self.lateralOffset) < 3.8) {
+          aiMustYieldCorner = true;
+          yieldTargetSpeed = Math.min(yieldTargetSpeed, nb.speed);
+        }
+      }
+
+      if (mustLeaveSpace) {
+        mustLeaveSpaceAny = true;
+        if (rivalOnLeft) {
+          corridorLeft = Math.max(corridorLeft, predNbLat + spaceMargin);
+        } else {
+          corridorRight = Math.min(corridorRight, predNbLat - spaceMargin);
+        }
+      }
+    }
+    if (corridorLeft > corridorRight) {
+      const mid = (corridorLeft + corridorRight) * 0.5;
+      corridorLeft = mid;
+      corridorRight = mid;
+    }
+
+    // 2. 후보 레인 점수화(Gap-Scoring) - 허용된 코리더 내부에서 열린 추월/회피 통로 탐색
     const candidates: Array<{ lat: number; penalty: number }> = [];
     if (hasStoppedHazardBlocking) {
       candidates.push({ lat: emergLeft, penalty: 90.0 });
@@ -208,7 +328,8 @@ export class AiDriver {
     const steps = 14;
     for (let sIdx = 0; sIdx <= steps; sIdx++) {
       const lat = safeLeft + ((safeRight - safeLeft) * sIdx) / steps;
-      candidates.push({ lat, penalty: 0 });
+      const clampedCand = Math.max(corridorLeft, Math.min(corridorRight, lat));
+      candidates.push({ lat: clampedCand, penalty: 0 });
     }
     if (hasStoppedHazardBlocking) {
       candidates.push({ lat: emergRight, penalty: 90.0 });
@@ -250,7 +371,7 @@ export class AiDriver {
         }
       }
 
-      // 급격한 횡이동 억제, 선호 레인 복귀, 직전 회피 방향 유지(진동 방지)
+      // 급격한 횡이동 억제, 선호 레인 복귀, 직전 회피/공격 방향 유지
       cost += Math.abs(cand.lat - self.lateralOffset) * 0.25;
       cost += Math.abs(cand.lat - baseLane) * 0.14;
       if (useAvoidHold && this.committedAvoidLane !== null) {
@@ -263,23 +384,74 @@ export class AiDriver {
       }
     }
 
-    // 회피 활성 여부에 따른 목표 레인 및 레인 전환 속도 결정
-    let desiredLane = baseLane;
-    let laneRate = 2.8 + this.aggression * 1.2;
+    // 2.5 FIA 원무브(One-Move) 방어·브레이킹 레인 고정·공격 커밋 상태 머신
+    this.defenseLockTimer = Math.max(0, this.defenseLockTimer - dt);
+    this.attackHoldTimer = Math.max(0, this.attackHoldTimer - dt);
+    if (this.defenseCommitted && !nearestRearThreat && !inCornerZone && this.defenseLockTimer <= 0) {
+      this.defenseCommitted = false;
+      this.defenseTargetLane = null;
+    }
 
-    if (hasBlockerAhead || hasSideBySide) {
+    if (
+      !this.defenseCommitted &&
+      !inBrakingZone &&
+      !inCornerZone &&
+      !yellowFlagInSector &&
+      !mustLeaveSpaceAny &&
+      !hasBlockerAhead &&
+      nearestRearThreat &&
+      Math.abs(defenseCurv) >= 0.014 &&
+      this.aggression >= 0.45
+    ) {
+      const defSide = defenseCurv >= 0 ? safeLeft * 0.65 : safeRight * 0.65;
+      this.defenseCommitted = true;
+      this.defenseTargetLane = defSide;
+      this.defenseLockTimer = 3.2;
+    }
+
+    // 목표 레인 결정 (브레이킹 중 변경 금지, 원무브 방어 잠금, 공격 방향 유지, 병주 시 공간 양보 우선)
+    let desiredLane = baseLane;
+    let laneRate = 2.8 + this.aggression * 1.1;
+
+    if (hasStoppedHazardBlocking) {
       desiredLane = bestLane;
       this.committedAvoidLane = bestLane;
       this.avoidHoldTimer = Math.max(this.avoidHoldTimer, 0.75);
-      laneRate = 6.5 + this.aggression * 1.5;
+      laneRate = 6.2 + this.aggression * 1.2;
+    } else if (inBrakingZone) {
+      // 브레이킹 구간에서는 진로를 변경하지 않고 현재 레인을 고정한다(병주 공간 양보 클램프는 아래에서 우선 적용)
+      desiredLane = this.currentLane;
+      laneRate = mustLeaveSpaceAny ? 5.2 : 2.2;
+    } else if (hasBlockerAhead || hasSideBySide) {
+      if (
+        hasBlockerAhead &&
+        !hasSideBySide &&
+        this.attackHoldTimer > 0 &&
+        this.attackCommittedLane !== null
+      ) {
+        desiredLane = this.attackCommittedLane;
+      } else {
+        desiredLane = bestLane;
+        if (hasBlockerAhead && !hasSideBySide) {
+          this.attackCommittedLane = bestLane;
+          this.attackHoldTimer = 1.6;
+        }
+      }
+      this.committedAvoidLane = desiredLane;
+      this.avoidHoldTimer = Math.max(this.avoidHoldTimer, 0.85);
+      laneRate = 5.4 + this.aggression * 1.2;
+    } else if (this.defenseCommitted && this.defenseTargetLane !== null) {
+      // 원무브 방어 중에는 코너 통과 전까지 반대 방향으로 따라 움직이지 않는다
+      desiredLane = this.defenseTargetLane;
+      laneRate = 4.0;
     } else {
       this.avoidHoldTimer = Math.max(0, this.avoidHoldTimer - dt);
       if (this.avoidHoldTimer > 0 && this.committedAvoidLane !== null) {
         desiredLane = this.committedAvoidLane;
-        laneRate = 4.2 + this.aggression * 1.2;
+        laneRate = 3.8 + this.aggression * 1.0;
       } else {
         this.committedAvoidLane = null;
-        // 회피 중이 아닐 때만 급커브 구간에서 서서히 중앙 레이싱 라인으로 복귀
+        this.attackCommittedLane = null;
         if (Math.abs(self.lateralOffset) > 5.0) {
           desiredLane = baseLane * 0.4;
         } else if (Math.abs(baseSample.curvature) >= 0.009) {
@@ -295,13 +467,22 @@ export class AiDriver {
       self.lateralOffset > baseSample.widthRight - 1.05;
     if (nearOrOutsideLimit && !hasStoppedHazardBlocking) {
       desiredLane = Math.max(safeLeft * 0.72, Math.min(safeRight * 0.72, desiredLane));
-      laneRate = Math.max(laneRate, 7.5);
+      laneRate = Math.max(laneRate, 7.2);
     }
 
-    const minAllowedLane = hasStoppedHazardBlocking ? emergLeft : safeLeft;
-    const maxAllowedLane = hasStoppedHazardBlocking ? emergRight : safeRight;
-    desiredLane = Math.max(minAllowedLane, Math.min(maxAllowedLane, desiredLane));
-    this.currentLane += (desiredLane - this.currentLane) * Math.min(1, dt * laneRate);
+    // 코너 우선권 기반 하드 코리더 클램프 ('항상 차 한 대 폭 비워두기')
+    desiredLane = Math.max(corridorLeft, Math.min(corridorRight, desiredLane));
+
+    // 인간적인 스티어링 횡이동 속도 상한 적용 (급격한 좌우 꺾임 방지)
+    const maxLatSpeed = hasStoppedHazardBlocking
+      ? 5.5
+      : mustLeaveSpaceAny
+        ? 4.4
+        : inBrakingZone
+          ? 1.5
+          : 3.2;
+    const rawStep = (desiredLane - this.currentLane) * Math.min(1, dt * laneRate);
+    this.currentLane += Math.max(-maxLatSpeed * dt, Math.min(maxLatSpeed * dt, rawStep));
 
     // 3. 초근접 정지 교착 감지 및 짧은 후진 우회 탈출
     if (this.reverseTimer > 0) {
@@ -438,16 +619,22 @@ export class AiDriver {
     const yawDamp = 0.08 * aiSpeedScale;
     const steer = Math.max(-1, Math.min(1, -yawErr * steerGain + self.yawRate * yawDamp));
 
-    // 6. 난이도별 목표 속도 및 부드러운 가감속 제어 (트랙 리밋 복귀 감속 포함)
+    // 6. 난이도별 목표 속도 및 2열 병주·다이브밤 양보 제어
     const diffPace = AI_DIFFICULTY_PACE[difficulty] * this.driverPaceMod;
     const yellowMult = hazardAheadSlowdown ? 0.88 : 1.0;
     // 현재 위치와 전방 브레이킹 구간 중 가장 낮은 목표 속도를 사용해 코너 에이펙스 전 조기 가속(언더스티어 이탈)을 방지한다
-    const vCur = this.speedProfile[self.splineIndex];
-    const vMid = this.speedProfile[(self.splineIndex + 3) % n];
-    const vFar = this.speedProfile[(self.splineIndex + 6) % n];
     let vTarget = Math.min(vCur, vMid, vFar) * diffPace * yellowMult;
     if (!self.inTrackLimits && !hasStoppedHazardBlocking) {
       vTarget *= 0.93;
+    }
+    if (mustLeaveSpaceInCorner) {
+      // 2열 코너 병주 시 언더스티어로 옆 차를 밀어내지 않도록 코너 속도를 소폭 양보
+      vTarget *= 0.94;
+    }
+    if (aiMustYieldCorner) {
+      // 코너 우선권 없이 뒤처진 위치에서 무리한 다이브밤을 중단하고 앞차 속도에 맞춘다
+      trafficSpeedCap = Math.min(trafficSpeedCap, Math.max(8, yieldTargetSpeed * 0.9));
+      emergencyCloseSlow = true;
     }
 
     if (trafficSpeedCap < vTarget) {

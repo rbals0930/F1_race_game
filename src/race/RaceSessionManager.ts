@@ -851,6 +851,7 @@ export class RaceSessionManager {
       z: r.physics.state.z,
       splineIndex: r.physics.state.splineIndex,
       lateralOffset: r.physics.state.lateralOffset,
+      lateralSpeed: r.physics.state.lateralSpeed,
       speedMps: r.physics.state.speedMps,
       cumulativeDistance: r.physics.state.cumulativeDistance,
       trackProgressT: r.physics.state.trackProgressT,
