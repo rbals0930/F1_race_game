@@ -74,6 +74,15 @@
               <div class="circuit-pills" id="solo-circuit-pills"></div>
             </div>
 
+            <div class="circuit-picker-box solo-weather-picker">
+              <span class="label">WEATHER CONDITION</span>
+              <div class="opt-pills weather-pills" id="solo-weather-pills">
+                <button type="button" class="opt-pill active" data-weather="dry">☀ 맑음 (고정)</button>
+                <button type="button" class="opt-pill" data-weather="wet">🌧 우천 (고정)</button>
+                <button type="button" class="opt-pill" data-weather="dynamic">🌦 동적 날씨 (랜덤)</button>
+              </div>
+            </div>
+
             <div class="solo-cards">
               <button type="button" class="menu-btn" id="btn-solo-timetrial">
                 <div class="menu-btn-head">
@@ -141,6 +150,8 @@
                       <button type="button" class="opt-pill tire-opt-s" data-tire="soft">SOFT</button>
                       <button type="button" class="opt-pill tire-opt-m active" data-tire="medium">MEDIUM</button>
                       <button type="button" class="opt-pill tire-opt-h" data-tire="hard">HARD</button>
+                      <button type="button" class="opt-pill tire-opt-i" data-tire="intermediate">INTER</button>
+                      <button type="button" class="opt-pill tire-opt-w" data-tire="wet">WET</button>
                     </div>
                   </div>
                 </div>
@@ -256,6 +267,11 @@
             <span class="label">SURFACE</span>
             <span class="surface-badge surface-asphalt" id="hud-surface">ASPHALT</span>
           </div>
+
+          <div class="tt-weather-row">
+            <span class="label">WEATHER</span>
+            <span class="weather-badge dry" id="hud-tt-weather">☀ 맑음 · 0%</span>
+          </div>
         </div>
 
         <!-- Left Timing Tower (22 Cars Live Standings in Quick Race) -->
@@ -274,6 +290,7 @@
             <span class="rc-chip" id="hud-rc-session">ONE-SHOT QUALI</span>
             <span class="rc-chip rc-pos hidden" id="hud-rc-pos">P1 / 22</span>
             <span class="rc-chip rc-flag-green" id="hud-rc-flag">GREEN</span>
+            <span class="rc-chip rc-weather dry hidden" id="hud-rc-weather">☀ 맑음 0%</span>
             <span class="rc-chip rc-flag-blue hidden" id="hud-rc-blue">BLUE FLAG</span>
             <span class="rc-chip rc-drs off" id="hud-rc-drs">DRS</span>
             <span class="rc-chip rc-tow hidden" id="hud-rc-tow">SLIPSTREAM</span>
@@ -310,6 +327,24 @@
             <div class="pit-bar-fill" id="hud-pit-bar"></div>
           </div>
           <span class="pit-overlay-desc" id="hud-pit-desc">80 km/h 피트 리미터 작동 중</span>
+
+          <!-- 미예약/페널티 피트스톱 2단계 QTE 패널 -->
+          <div class="pit-qte-box hidden" id="hud-pit-qte">
+            <div class="pit-qte-head">
+              <span class="pit-qte-title" id="hud-pit-qte-title">PIT QTE · Lv.1</span>
+              <span class="pit-qte-sub mono" id="hud-pit-qte-sub">대기 0.0s</span>
+            </div>
+            <div class="pit-qte-seq" id="hud-pit-qte-seq"></div>
+            <div class="pit-qte-timing" id="hud-pit-qte-timing">
+              <div class="pit-qte-track">
+                <div class="pit-qte-green" id="hud-pit-qte-green"></div>
+                <div class="pit-qte-perfect" id="hud-pit-qte-perfect"></div>
+                <div class="pit-qte-cursor" id="hud-pit-qte-cursor"></div>
+              </div>
+              <span class="pit-qte-hint" id="hud-pit-qte-hint">[SPACE / 패드 A] 그린 존 정시 개시!</span>
+            </div>
+            <div class="pit-qte-feedback hidden" id="hud-pit-qte-feedback"></div>
+          </div>
         </div>
 
         <!-- Top-Right: Minimap + Camera & Input Status -->
@@ -333,7 +368,15 @@
               <button type="button" class="pit-tire-btn soft" data-pit-tire="soft">S</button>
               <button type="button" class="pit-tire-btn medium" data-pit-tire="medium">M</button>
               <button type="button" class="pit-tire-btn hard active" data-pit-tire="hard">H</button>
+              <button type="button" class="pit-tire-btn intermediate" data-pit-tire="intermediate">I</button>
+              <button type="button" class="pit-tire-btn wet" data-pit-tire="wet">W</button>
             </div>
+          </div>
+          <div class="pit-strategy-box hidden" id="hud-pit-strategy">
+            <span class="pit-strat-head" id="hud-pit-strat-head">팀 전략 제안</span>
+            <span class="pit-strat-context hidden" id="hud-pit-strat-context"></span>
+            <button type="button" class="pit-strat-btn" id="btn-pit-strat-1">[1] PLAN A</button>
+            <button type="button" class="pit-strat-btn" id="btn-pit-strat-2">[2] PLAN B</button>
           </div>
         </div>
 
@@ -397,6 +440,33 @@
             <p class="team-radio-text" id="hud-radio-text"></p>
           </div>
         </div>
+
+        <!-- 완주 후 남은 차량 관전 / 즉시 종료 선택 바 -->
+        <div class="post-race-bar hidden" id="hud-post-race-bar">
+          <div class="post-race-info">
+            <span class="post-race-badge">CHECKERED FLAG</span>
+            <strong id="hud-post-race-title">P1 완주!</strong>
+            <span class="post-race-progress mono" id="hud-post-race-progress">완주 1 / 22</span>
+          </div>
+          <div class="post-race-spectate">
+            <button type="button" class="hud-btn" id="btn-spectate-prev">◀ 이전</button>
+            <span class="post-race-target" id="hud-spectate-target">관전: P2</span>
+            <button type="button" class="hud-btn" id="btn-spectate-next">다음 ▶</button>
+          </div>
+          <button type="button" class="hud-btn active post-race-finish-btn" id="btn-post-race-finish">🏁 바로 종료 &amp; 포디움</button>
+        </div>
+
+        <!-- 레이스 완료 3D 포디움 세리머니 오버레이 -->
+        <div class="podium-overlay hidden" id="hud-podium-overlay">
+          <div class="podium-header">
+            <span class="podium-tag">GRAND PRIX PODIUM CEREMONY</span>
+            <h2 id="podium-circuit-title">IMOLA CIRCUIT</h2>
+          </div>
+          <div class="podium-cards" id="hud-podium-cards"></div>
+          <div class="podium-actions">
+            <button type="button" class="hud-btn active podium-next-btn" id="btn-podium-results">📊 최종 순위표 보기 →</button>
+          </div>
+        </div>
       </div>
 
       <!-- Qualifying Grid / Final Race Classification Modal -->
@@ -426,6 +496,7 @@
           </div>
           <div class="modal-footer">
             <button type="button" class="hud-btn" id="btn-summary-lobby">로비로</button>
+            <button type="button" class="hud-btn hidden" id="btn-summary-podium">🏆 포디움 보기</button>
             <button type="button" class="hud-btn active" id="btn-summary-primary">본 레이스 출발 →</button>
           </div>
         </div>
@@ -681,6 +752,16 @@
                   <span class="mono" id="audio-sfx-val">90%</span>
                 </div>
                 <input type="range" class="gp-range" id="audio-sfx" min="0" max="1" step="0.05" value="0.90" />
+              </div>
+
+              <div class="gp-slider-row">
+                <div class="gp-slider-head">
+                  <span>팀 라디오 음성 (엔지니어 무전 TTS)</span>
+                  <div class="gp-rumble-actions">
+                    <button type="button" class="hud-btn active" id="btn-audio-radio-toggle">음성 ON</button>
+                    <button type="button" class="hud-btn" id="btn-audio-radio-test">라디오 테스트</button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

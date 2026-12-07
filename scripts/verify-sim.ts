@@ -1,13 +1,23 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { AiDriver } from '../src/ai/AiDriver';
 import { DEFAULT_AUDIO_VOLUMES, loadAudioVolumes } from '../src/audio/AudioEngine';
-import type { ControlInput } from '../src/input/InputManager';
-import { CarPhysics } from '../src/physics/CarPhysics';
+import type { ControlInput, QteDirection } from '../src/input/InputManager';
+import { DEFAULT_KEY_BINDINGS } from '../src/input/KeyBindings';
+import { CarPhysics, TIRE_COMPOUND_SPECS, computeTireLifeGrip, computeWetTireFactors } from '../src/physics/CarPhysics';
+import { computeAdaptivePitStrategy } from '../src/race/PitStrategyAdvisor';
 import { RaceSessionManager } from '../src/race/RaceSessionManager';
+import { WeatherManager } from '../src/race/WeatherManager';
 import { computeBrakingBoardSpecs } from '../src/render/EnvironmentBuilder';
 import { computeRacingLineProfile } from '../src/track/RacingLineOptimizer';
 import { TrackSpline } from '../src/track/TrackSpline';
 import type { TeamsData, TrackDefinition } from '../src/track/types';
+
+function getPitEntryLaneLat(spline: TrackSpline, sFromEnd = 245): number {
+  const s = spline.totalLength - sFromEnd;
+  const idx = Math.floor((s / spline.totalLength) * spline.samples.length) % spline.samples.length;
+  return spline.samples[idx].widthRight + 0.65;
+}
 
 function assert(cond: boolean, message: string): void {
   if (!cond) {
@@ -364,7 +374,12 @@ runSuite('풀 레이스 (Q1~Q3 · S/M/H 컴파운드 · 4단계 피트스톱 애
   const distinctBoxes = new Set(session.racers.map((r) => r.pit.pitBoxS));
   assert(distinctBoxes.size === teamsData.teams.length, `팀별 피트박스 분배 오류: ${distinctBoxes.size}`);
 
-  session.player.physics.placeAtTrackS(imolaSpline.totalLength - 245, 0, 30, 1200);
+  session.player.physics.placeAtTrackS(
+    imolaSpline.totalLength - 245,
+    getPitEntryLaneLat(imolaSpline, 245),
+    30,
+    1200
+  );
   session.player.physics.state.tireLife = 0.4;
   session.player.physics.state.frontWingDamage = 0.25;
   session.setPlayerNextCompound('hard');
@@ -574,7 +589,12 @@ runSuite('밸런스 패치 (윙 +50% · 타이어 +30% · 퀵 레이스 피트 &
   while (quickPit.phase === 'GRID_LIGHTS') {
     quickPit.step(dt, makeNeutralInput());
   }
-  quickPit.player.physics.placeAtTrackS(imolaSpline.totalLength - 245, 0, 30, 1200);
+  quickPit.player.physics.placeAtTrackS(
+    imolaSpline.totalLength - 245,
+    getPitEntryLaneLat(imolaSpline, 245),
+    30,
+    1200
+  );
   quickPit.setPlayerNextCompound('hard');
   assert(quickPit.togglePlayerPitRequest(), '퀵 레이스 피트인 요청 실패');
   for (let i = 0; i < 2000; i++) {
@@ -628,9 +648,992 @@ runSuite('밸런스 패치 (윙 +50% · 타이어 +30% · 퀵 레이스 피트 &
   );
 });
 
+// 9. 팀 피트 전략(Plan A/B) · 1/2 선택 · H/G 수동 오버라이드 · 라디오 오디오 페이로드 검증
+runSuite('팀 피트 전략(Plan A/B) · 수동 오버라이드 · 라디오 오디오 설정', () => {
+  assert(
+    DEFAULT_KEY_BINDINGS.strategy1 === 'Digit1' && DEFAULT_KEY_BINDINGS.strategy2 === 'Digit2',
+    '전략 선택 기본 키 매핑(1/2) 누락'
+  );
+  const vols = loadAudioVolumes();
+  assert(
+    vols.radioVoice === true && DEFAULT_AUDIO_VOLUMES.radioVoice === true,
+    '팀 라디오 음성 기본값(true) 누락'
+  );
+
+  const team = teamsData.teams[0];
+  const drv = team.drivers[0];
+  const dt = 1 / 60;
+  const session = new RaceSessionManager(imolaSpline, teamsData.teams);
+  session.setupQuickRace(team, drv, 'normal', 5);
+  session.skipQualifying();
+  session.startMainRace();
+  while (session.phase === 'GRID_LIGHTS') {
+    session.step(dt, makeNeutralInput());
+  }
+
+  // 레이스 시작 1.5초 이상 경과 시 팀 전략 2종 자동 제안 및 음성 텍스트 포함 라디오 이벤트 발행 확인
+  let sawRadioText = false;
+  for (let i = 0; i < 120; i++) {
+    session.step(dt, makeNeutralInput({ throttle: 0.7 }));
+    const snap = session.consumeSnapshot();
+    for (const ev of snap.sfxEvents) {
+      if (ev.type === 'radio_beep' && typeof ev.text === 'string' && ev.text.length > 0) {
+        sawRadioText = true;
+      }
+    }
+  }
+  const stratSnap = session.consumeSnapshot();
+  assert(sawRadioText, '팀 라디오 오디오 이벤트에 음성 텍스트 페이로드 누락');
+  assert(
+    stratSnap.pitStrategy.options !== null && stratSnap.pitStrategy.options.length === 2,
+    '팀 피트 전략 2종 자동 제안 실패'
+  );
+
+  // 1번 전략 선택 시 추천 타이어 반영
+  assert(session.selectPlayerStrategy(1), '전략 1 선택 실패');
+  const chosenOpt = session.consumeSnapshot().pitStrategy.options![0];
+  assert(
+    session.player.physics.state.tireCompound === 'medium' &&
+      session.player.pit.nextCompound === chosenOpt.compound,
+    '전략 1 선택 후 추천 타이어 예약 실패'
+  );
+
+  // G 키(타이어 수동 변경)로 원하는 타이어('soft')로 덮어쓴 뒤 목표 랩 도달 시 자동 피트인 예약 + 선택 타이어 유지
+  session.setPlayerNextCompound('soft');
+  session.player.physics.state.lap = chosenOpt.targetLap;
+  session.step(dt, makeNeutralInput({ throttle: 0.7 }));
+  const autoSnap = session.consumeSnapshot();
+  assert(
+    autoSnap.player.pit.requested === true &&
+      autoSnap.player.pit.nextCompound === 'soft' &&
+      autoSnap.pitStrategy.customTireOverride === true,
+    '목표 랩 도달 자동 피트인 예약 또는 수동 타이어 오버라이드 유지 실패'
+  );
+
+  // H 키(수동 피트 토글) 호출 시 수동 제어 상태 전환 확인
+  session.togglePlayerPitRequest();
+  const manualSnap = session.consumeSnapshot();
+  assert(
+    manualSnap.player.pit.requested === false && manualSnap.pitStrategy.manualOverride === true,
+    '수동 피트인 통보(H) 오버라이드 상태 전환 실패'
+  );
+});
+
+// 10. 동적 날씨 · 타이어 5종 물리 · 우천 DRS 차단 · 크로스오버 전략·AI 피트 검증
+runSuite('동적 날씨 · 타이어 5종 물리 · 우천 DRS 차단 · 크로스오버 전략·AI 피트', () => {
+  const team = teamsData.teams[0];
+  const drv = team.drivers[0];
+  const dt = 1 / 60;
+
+  // 1) WeatherManager 프리셋별 동작 및 연속 젖음도·건조 검증
+  const wm = new WeatherManager();
+  wm.reset('dry', 300);
+  for (let i = 0; i < 600; i++) wm.step(dt);
+  assert(
+    wm.getState().condition === 'DRY' && wm.getState().trackWetness === 0,
+    '맑음(고정) 프리셋에서 노면 젖음도 0 유지 실패'
+  );
+
+  wm.reset('wet', 300);
+  assert(
+    wm.getState().trackWetness >= 0.65 && wm.getState().drsDisabledByWeather,
+    '우천(고정) 프리셋 초기 젖음도 및 DRS 차단 상태 설정 실패'
+  );
+
+  wm.reset('dynamic', 240);
+  wm.setManualStateForTest('HEAVY_RAIN', 0.1, 0.95);
+  for (let i = 0; i < 600; i++) wm.step(dt);
+  const afterRainWet = wm.getState().trackWetness;
+  assert(afterRainWet > 0.25, `폭우 구간 노면 젖음도 상승 부족: ${afterRainWet.toFixed(3)}`);
+
+  wm.setManualStateForTest('DRY', 0.4, 0);
+  for (let i = 0; i < 600; i++) wm.step(dt, true);
+  assert(
+    wm.getState().trackWetness < 0.4,
+    `건조 구간 노면 젖음도 감소 실패: ${wm.getState().trackWetness.toFixed(3)}`
+  );
+
+  // 2) 타이어 5종 물리 검증 (젖은 노면 그립 우위·수막현상, 마른 노면 웨트 급속 마모)
+  assert(
+    TIRE_COMPOUND_SPECS.intermediate.short === 'I' && TIRE_COMPOUND_SPECS.wet.short === 'W',
+    '타이어 5종(I/W) 제원 등록 누락'
+  );
+  const wetSlick = computeWetTireFactors('soft', 0.85, 65);
+  const wetInter = computeWetTireFactors('intermediate', 0.85, 65);
+  const wetFull = computeWetTireFactors('wet', 0.85, 65);
+  assert(
+    wetFull.gripMult * TIRE_COMPOUND_SPECS.wet.gripMult >
+      wetInter.gripMult * TIRE_COMPOUND_SPECS.intermediate.gripMult &&
+      wetInter.gripMult * TIRE_COMPOUND_SPECS.intermediate.gripMult >
+        wetSlick.gripMult * TIRE_COMPOUND_SPECS.soft.gripMult,
+    '폭우 노면(0.85) 타이어 그립 서열(W > I > S) 불일치'
+  );
+  assert(wetSlick.aquaplaning > 0.3, `젖은 노면 고속 슬릭 수막현상 미발생: ${wetSlick.aquaplaning}`);
+
+  const wearWetOnDry = new CarPhysics(imolaSpline);
+  wearWetOnDry.setCarStats(team.carStats);
+  wearWetOnDry.setTireCompound('wet');
+  wearWetOnDry.placeAtTrackS(imolaSpline.totalLength - 420, 0, 62, 100);
+
+  const wearMedOnDry = new CarPhysics(imolaSpline);
+  wearMedOnDry.setCarStats(team.carStats);
+  wearMedOnDry.setTireCompound('medium');
+  wearMedOnDry.placeAtTrackS(imolaSpline.totalLength - 420, 0, 62, 100);
+
+  for (let i = 0; i < 300; i++) {
+    wearWetOnDry.step(dt, makeNeutralInput({ throttle: 0.9 }), {
+      enableTireWear: true,
+      trackWetness: 0,
+    });
+    wearMedOnDry.step(dt, makeNeutralInput({ throttle: 0.9 }), {
+      enableTireWear: true,
+      trackWetness: 0,
+    });
+  }
+  const wetLost = 1 - wearWetOnDry.state.tireLife;
+  const medLost = 1 - wearMedOnDry.state.tireLife;
+  assert(
+    wetLost > medLost * 2.5,
+    `마른 노면에서 WET 타이어 과열 급속 마모 부족: wet=${wetLost.toFixed(5)}, med=${medLost.toFixed(5)}`
+  );
+
+  // 3) 우천 노면 DRS 차단 규정 검증
+  const drsSession = new RaceSessionManager(imolaSpline, teamsData.teams);
+  drsSession.setupQuickRace(team, drv, 'normal', 5, 'dry');
+  drsSession.skipQualifying();
+  drsSession.startMainRace();
+  while (drsSession.phase === 'GRID_LIGHTS') {
+    drsSession.step(dt, makeNeutralInput());
+  }
+  // 모든 AI의 스탠딩 스타트 반응 지연(최대 0.5초) 경과 후 배치해 정지 AI 추돌 방지
+  for (let i = 0; i < 36; i++) {
+    drsSession.step(dt, makeNeutralInput());
+  }
+
+  const total = imolaSpline.totalLength;
+  // 다른 AI 차량들이 그리드/DRS 존에서 추돌·옐로우 플래그를 유발하지 않도록 트랙 반대편으로 이동
+  for (const r of drsSession.racers) {
+    if (!r.isPlayer) {
+      r.physics.placeAtTrackS(total * 0.45, 0, 50, total + total * 0.45);
+      r.prevTrackT = 0.45;
+    }
+  }
+  // 플레이어를 2랩 DRS 감지선(0.90) 직전, AI 1대를 25m 전방에 배치해 DRS 무장->개방 확인
+  drsSession.player.physics.placeAtTrackS(total * 0.895, 0, 72, total + total * 0.895);
+  drsSession.player.prevTrackT = 0.895;
+  const leadAi = drsSession.racers.find((r) => !r.isPlayer)!;
+  leadAi.physics.placeAtTrackS(total * 0.902, -2.2, 70, total + total * 0.902);
+  leadAi.prevTrackT = 0.902;
+
+  const drsDriver = new AiDriver(imolaSpline, team, drv, 0);
+  let sawDrsOpenDry = false;
+  for (let i = 0; i < 360; i++) {
+    const aiIn = drsDriver.computeInput(dt, drsSession.player.physics.state, [], 'normal', false, false, 0);
+    drsSession.step(dt, makeNeutralInput({ steer: aiIn.steer, throttle: 1.0, brake: aiIn.brake }));
+    if (drsSession.player.physics.state.drsActive) {
+      sawDrsOpenDry = true;
+      break;
+    }
+  }
+  assert(
+    sawDrsOpenDry,
+    `건조 노면 DRS 존 진입 시 DRS 개방 확인 실패: t=${drsSession.player.physics.state.trackProgressT.toFixed(3)}, lap=${drsSession.player.physics.state.lap}, armed=${drsSession.player.physics.state.drsArmed}, speed=${drsSession.player.physics.state.speedMps.toFixed(1)}`
+  );
+
+  drsSession.setWeatherForTest('LIGHT_RAIN', 0.35, 0.45);
+  drsSession.step(dt, makeNeutralInput({ throttle: 1.0 }));
+  assert(
+    !drsSession.player.physics.state.drsActive && !drsSession.player.physics.state.drsArmed,
+    '노면 젖음도 0.35 이상에서 DRS 자동 차단 실패'
+  );
+
+  // 4) 건조 -> 폭우 전환 시 크로스오버 Plan A/B 제안 및 AI 우천 피트인 예약 검증
+  const crossSession = new RaceSessionManager(imolaSpline, teamsData.teams);
+  crossSession.setupQuickRace(team, drv, 'normal', 5, 'dry');
+  crossSession.skipQualifying();
+  crossSession.startMainRace();
+  while (crossSession.phase === 'GRID_LIGHTS') {
+    crossSession.step(dt, makeNeutralInput());
+  }
+  for (let i = 0; i < 150; i++) {
+    crossSession.step(dt, makeNeutralInput({ throttle: 0.75 }));
+  }
+  crossSession.consumeSnapshot();
+
+  crossSession.setWeatherForTest('HEAVY_RAIN', 0.72, 0.95);
+  let sawWetStrategy = false;
+  let sawAiWetPit = false;
+  for (let i = 0; i < 60; i++) {
+    crossSession.step(dt, makeNeutralInput({ throttle: 0.6 }));
+    const snap = crossSession.consumeSnapshot();
+    if (
+      snap.pitStrategy.triggerReason === 'weather_wet' &&
+      snap.pitStrategy.options?.some((o) => o.compound === 'wet' || o.compound === 'intermediate')
+    ) {
+      sawWetStrategy = true;
+    }
+    if (
+      snap.racers.some(
+        (r) =>
+          !r.isPlayer &&
+          (r.pit.requested || r.pit.stage !== 'NONE') &&
+          (r.pit.nextCompound === 'wet' || r.pit.nextCompound === 'intermediate')
+      )
+    ) {
+      sawAiWetPit = true;
+    }
+  }
+  assert(sawWetStrategy, '폭우 전환 시 플레이어 크로스오버(Plan A/B) 전략 제안 실패');
+  assert(sawAiWetPit, '폭우 전환 시 AI 우천 타이어 피트인 예약 실패');
+});
+
+// 11. 랩 수 비례 타이어 마모 · 내구도 그립 감소 · 퀵 윙 비회복 · 라디오 우선순위 큐 검증
+runSuite('랩 수 비례 타이어 마모 · 내구도 그립 감소 · 퀵 윙 비회복 · 라디오 우선순위 큐', () => {
+  const team = teamsData.teams[0];
+  const drv = team.drivers[0];
+  const dt = 1 / 60;
+
+  // 1) 랩 수 감소 비례 마모 배율 & 퀵 레이스 > 풀 레이스 마모 속도 검증
+  const fullLong = new RaceSessionManager(imolaSpline, teamsData.teams);
+  fullLong.setupFullRace(team, drv, 'normal', 63, 'medium', 'dry');
+  const fullShort = new RaceSessionManager(imolaSpline, teamsData.teams);
+  fullShort.setupFullRace(team, drv, 'normal', 12, 'medium', 'dry');
+  const quickSame = new RaceSessionManager(imolaSpline, teamsData.teams);
+  quickSame.setupQuickRace(team, drv, 'normal', 12, 'dry');
+  const quick5 = new RaceSessionManager(imolaSpline, teamsData.teams);
+  quick5.setupQuickRace(team, drv, 'normal', 5, 'dry');
+
+  assert(
+    fullShort.getSessionTireWearScale() > fullLong.getSessionTireWearScale() * 4.5,
+    `랩 수 축소 비례 마모 배율 부족: 12L=${fullShort.getSessionTireWearScale()}, 63L=${fullLong.getSessionTireWearScale()}`
+  );
+  assert(
+    quickSame.getSessionTireWearScale() > fullShort.getSessionTireWearScale() * 1.15,
+    `동일 랩 수에서 퀵 레이스 마모 배율이 풀 레이스보다 높지 않음: quick=${quickSame.getSessionTireWearScale()}, full=${fullShort.getSessionTireWearScale()}`
+  );
+
+  // 실제 주행 시 5랩 퀵 레이스가 63랩 풀 레이스보다 훨씬 빠르게 마모되는지 확인
+  fullLong.skipQualifying();
+  fullLong.startMainRace();
+  while (fullLong.phase === 'GRID_LIGHTS') fullLong.step(dt, makeNeutralInput());
+  fullLong.player.physics.placeAtTrackS(imolaSpline.totalLength - 420, 0, 58, 100);
+
+  quick5.skipQualifying();
+  quick5.startMainRace();
+  while (quick5.phase === 'GRID_LIGHTS') quick5.step(dt, makeNeutralInput());
+  quick5.player.physics.placeAtTrackS(imolaSpline.totalLength - 420, 0, 58, 100);
+
+  for (let i = 0; i < 300; i++) {
+    fullLong.step(dt, makeNeutralInput({ throttle: 0.9 }));
+    quick5.step(dt, makeNeutralInput({ throttle: 0.9 }));
+  }
+  const fullLongWear = 1 - fullLong.player.physics.state.tireLife;
+  const quick5Wear = 1 - quick5.player.physics.state.tireLife;
+  assert(
+    quick5Wear > fullLongWear * 6,
+    `실 주행 5랩 퀵 레이스 마모가 63랩 풀 레이스 대비 충분히 빠르지 않음: quick5=${quick5Wear.toFixed(5)}, full63=${fullLongWear.toFixed(5)}`
+  );
+
+  // 2) 타이어 내구도 비례 그립 감소 및 절벽 급감 검증
+  assert(computeTireLifeGrip(1.0) === 1.0, '신품 타이어(100%) 그립 배율은 1.0이어야 함');
+  assert(
+    computeTireLifeGrip(0.65) < 0.92 &&
+      computeTireLifeGrip(0.3) <= 0.79 &&
+      computeTireLifeGrip(0.15) <= 0.59,
+    `타이어 내구도 비례 그립 감소 곡선 불일치: 65%=${computeTireLifeGrip(0.65).toFixed(3)}, 30%=${computeTireLifeGrip(0.3).toFixed(3)}, 15%=${computeTireLifeGrip(0.15).toFixed(3)}`
+  );
+
+  // 3) 퀵 레이스 프론트윙 손상 비회복(피트 수리 전까지 유지) 검증
+  quick5.player.physics.state.frontWingDamage = 0.2;
+  for (let i = 0; i < 300; i++) {
+    quick5.step(dt, makeNeutralInput({ throttle: 0.85 }));
+  }
+  assert(
+    quick5.player.physics.state.frontWingDamage >= 0.199,
+    `퀵 레이스 프론트윙 손상이 자동 회복됨: ${quick5.player.physics.state.frontWingDamage.toFixed(4)}`
+  );
+
+  // 4) 팀 라디오 우선순위 큐(LOW 폐기 · 동급 대기 순차 송출 · CRITICAL 즉시 인터럽트) 검증
+  const radioSession = new RaceSessionManager(imolaSpline, teamsData.teams);
+  radioSession.setupQuickRace(team, drv, 'normal', 5, 'dry');
+  radioSession.skipQualifying();
+  radioSession.startMainRace();
+  while (radioSession.phase === 'GRID_LIGHTS') radioSession.step(dt, makeNeutralInput());
+
+  // 초기 전략 무전이 끝난 상태(약 8초 경과)까지 진행 후 큐 테스트
+  for (let i = 0; i < 480; i++) {
+    radioSession.step(dt, makeNeutralInput({ throttle: 0.7 }));
+  }
+  radioSession.consumeSnapshot();
+
+  // HIGH(3) 송출 중 LOW(1) 주입 -> 무시(폐기), HIGH(3, weather) 주입 -> 대기 후 순차 송출
+  radioSession.pushRadioForTest('높은 우선순위 메시지 1', 'warn', 0.6, 3, 'strategy');
+  radioSession.pushRadioForTest('비중요 텔레메트리 메시지', 'info', 2.0, 1, 'telemetry');
+  radioSession.pushRadioForTest('대기 후 송출될 날씨 메시지', 'warn', 1.2, 3, 'weather');
+  assert(
+    radioSession.consumeSnapshot().teamRadio?.text === '높은 우선순위 메시지 1',
+    '첫 HIGH 무전 유지 실패'
+  );
+
+  // 0.6s(TTL) + 0.35s(간격) = 0.95s -> 약 65스텝 후 두 번째 HIGH 무전이 송출되어야 함
+  for (let i = 0; i < 70; i++) {
+    radioSession.step(dt, makeNeutralInput({ throttle: 0.7 }));
+  }
+  const queuedSnap = radioSession.consumeSnapshot();
+  assert(
+    queuedSnap.teamRadio?.text === '대기 후 송출될 날씨 메시지',
+    `대기 중인 HIGH 무전 순차 송출 실패: ${queuedSnap.teamRadio?.text ?? 'null'}`
+  );
+
+  // 현재 무전이 끝날 때까지 진행한 뒤 LOW가 폐기되었는지 확인
+  for (let i = 0; i < 110; i++) {
+    radioSession.step(dt, makeNeutralInput({ throttle: 0.7 }));
+    const s = radioSession.consumeSnapshot();
+    assert(
+      s.teamRadio?.text !== '비중요 텔레메트리 메시지',
+      'LOW(1) 비중요 메시지가 폐기되지 않고 송출됨'
+    );
+  }
+
+  // NORMAL(2) 송출 중 CRITICAL(4) 주입 -> 즉시 인터럽트 확인
+  radioSession.pushRadioForTest('일반 예보 메시지', 'info', 3.0, 2, 'weather');
+  radioSession.pushRadioForTest('긴급 인터럽트 메시지', 'urgent', 3.0, 4, 'damage');
+  assert(
+    radioSession.consumeSnapshot().teamRadio?.text === '긴급 인터럽트 메시지',
+    'CRITICAL(4) 무전의 즉시 인터럽트 실패'
+  );
+});
+
+// 12. 능동 피트 전략 · 마지막 랩 피트 차단 · 완주 후 관전/종료 · 포디움 전환 검증
+runSuite('능동 피트 전략 · 마지막 랩 피트 차단 · 완주 후 관전/종료 · 포디움 전환', () => {
+  const team = teamsData.teams[0];
+  const drv = team.drivers[0];
+  const dt = 1 / 60;
+
+  // 1) 차량 특성 · 포지션 · 기상 예보별 능동 전략 분화 검증
+  const baseWeather = {
+    preset: 'dynamic' as const,
+    condition: 'DRY' as const,
+    rainIntensity: 0,
+    cloudCover: 0,
+    trackWetness: 0,
+    drsDisabledByWeather: false,
+    forecast: {
+      nextCondition: null,
+      etaSec: null,
+      trend: 'stable' as const,
+      upcoming: [],
+      outlook: {
+        phase: 'steady_dry' as const,
+        etaSec: null,
+        peakCondition: 'DRY' as const,
+        rainDurationSec: null,
+        summary: '맑음 지속',
+      },
+    },
+  };
+  const saverPlan = computeAdaptivePitStrategy({
+    carStats: { topSpeed: 87, acceleration: 88, cornering: 91, braking: 90, tireManagement: 94 },
+    weather: baseWeather,
+    position: 5,
+    totalRacers: 22,
+    gapAheadSec: 3.5,
+    gapBehindSec: 3.5,
+    currentLap: 2,
+    raceLaps: 21,
+    currentCompound: 'medium',
+    tireLife: 0.9,
+    frontWingDamage: 0,
+    pitStopsCompleted: 0,
+    reason: 'initial',
+  })!;
+  const eaterPlan = computeAdaptivePitStrategy({
+    carStats: { topSpeed: 94, acceleration: 94, cornering: 84, braking: 91, tireManagement: 87 },
+    weather: baseWeather,
+    position: 5,
+    totalRacers: 22,
+    gapAheadSec: 3.5,
+    gapBehindSec: 3.5,
+    currentLap: 2,
+    raceLaps: 21,
+    currentCompound: 'medium',
+    tireLife: 0.9,
+    frontWingDamage: 0,
+    pitStopsCompleted: 0,
+    reason: 'initial',
+  })!;
+  assert(
+    saverPlan.options[0].targetLap > eaterPlan.options[0].targetLap,
+    `차량 특성(타이어 절약 vs 소모형) 피트 랩 차등 실패: saver=${saverPlan.options[0].targetLap}, eater=${eaterPlan.options[0].targetLap}`
+  );
+
+  const frontCover = computeAdaptivePitStrategy({
+    carStats: team.carStats,
+    weather: baseWeather,
+    position: 1,
+    totalRacers: 22,
+    gapAheadSec: null,
+    gapBehindSec: 1.2,
+    currentLap: 2,
+    raceLaps: 21,
+    currentCompound: 'medium',
+    tireLife: 0.9,
+    frontWingDamage: 0,
+    pitStopsCompleted: 0,
+    reason: 'position_shift',
+  })!;
+  const midUndercut = computeAdaptivePitStrategy({
+    carStats: team.carStats,
+    weather: baseWeather,
+    position: 6,
+    totalRacers: 22,
+    gapAheadSec: 1.1,
+    gapBehindSec: 3.8,
+    currentLap: 2,
+    raceLaps: 21,
+    currentCompound: 'medium',
+    tireLife: 0.9,
+    frontWingDamage: 0,
+    pitStopsCompleted: 0,
+    reason: 'position_shift',
+  })!;
+  assert(
+    frontCover.contextSummary.includes('방어') && midUndercut.contextSummary.includes('언더컷'),
+    `포지션 상황 요약 불일치: front=${frontCover.contextSummary}, mid=${midUndercut.contextSummary}`
+  );
+
+  const forecastPlan = computeAdaptivePitStrategy({
+    carStats: team.carStats,
+    weather: {
+      ...baseWeather,
+      condition: 'CLOUDY',
+      cloudCover: 0.6,
+      forecast: {
+        nextCondition: 'LIGHT_RAIN',
+        etaSec: 25,
+        trend: 'worsening',
+        upcoming: [{ condition: 'LIGHT_RAIN', etaSec: 25, durationSec: 120 }],
+        outlook: {
+          phase: 'rain_approaching',
+          etaSec: 25,
+          peakCondition: 'LIGHT_RAIN',
+          rainDurationSec: 120,
+          summary: '비 접근 예보',
+        },
+      },
+    },
+    position: 4,
+    totalRacers: 22,
+    gapAheadSec: 2.5,
+    gapBehindSec: 2.5,
+    currentLap: 5,
+    raceLaps: 21,
+    currentCompound: 'medium',
+    tireLife: 0.8,
+    frontWingDamage: 0,
+    pitStopsCompleted: 0,
+    reason: 'weather_forecast',
+  })!;
+  assert(
+    forecastPlan.options.some((o) => o.compound === 'intermediate'),
+    '우천 예보 시 INTER 대기 전략 미제안'
+  );
+
+  // 2) 마지막 랩 피트 전략·알림 완전 차단 검증
+  assert(
+    computeAdaptivePitStrategy({
+      carStats: team.carStats,
+      weather: baseWeather,
+      position: 3,
+      totalRacers: 22,
+      gapAheadSec: 1.5,
+      gapBehindSec: 1.5,
+      currentLap: 5,
+      raceLaps: 5,
+      currentCompound: 'medium',
+      tireLife: 0.2,
+      frontWingDamage: 0.25,
+      pitStopsCompleted: 0,
+      reason: 'tire_cliff',
+    }) === null,
+    '마지막 랩에서 computeAdaptivePitStrategy가 null을 반환하지 않음'
+  );
+
+  const lastLapSession = new RaceSessionManager(imolaSpline, teamsData.teams);
+  lastLapSession.setupQuickRace(team, drv, 'normal', 5, 'dry');
+  lastLapSession.skipQualifying();
+  lastLapSession.startMainRace();
+  while (lastLapSession.phase === 'GRID_LIGHTS') lastLapSession.step(dt, makeNeutralInput());
+
+  // 5랩(마지막 랩) 진입 직후 타이어 절벽/윙 파손/폭우가 겹쳐도 피트 전략/라디오가 생성되지 않아야 함
+  lastLapSession.player.physics.placeAtTrackS(
+    imolaSpline.totalLength * 0.25,
+    0,
+    55,
+    imolaSpline.totalLength * 4.25
+  );
+  lastLapSession.player.physics.state.tireLife = 0.22;
+  lastLapSession.player.physics.state.frontWingDamage = 0.26;
+  lastLapSession.consumeSnapshot();
+
+  for (let i = 0; i < 60; i++) {
+    lastLapSession.step(dt, makeNeutralInput({ throttle: 0.7 }));
+  }
+  const lastSnap = lastLapSession.consumeSnapshot();
+  assert(
+    lastSnap.player.physics.state.lap === 5 &&
+      lastSnap.pitStrategy.options === null &&
+      lastSnap.teamRadio === null,
+    `마지막 랩 피트 전략/라디오 차단 실패: lap=${lastSnap.player.physics.state.lap}, strat=${Boolean(lastSnap.pitStrategy.options)}, radio=${lastSnap.teamRadio?.text ?? 'null'}`
+  );
+
+  // 3) 완주 후 관전(POST_RACE_SPECTATE) -> 즉시 종료(PODIUM) -> 결과표(RACE_RESULTS) 흐름 검증
+  const postSession = new RaceSessionManager(imolaSpline, teamsData.teams);
+  postSession.setupQuickRace(team, drv, 'normal', 2, 'dry');
+  postSession.skipQualifying();
+  postSession.startMainRace();
+  while (postSession.phase === 'GRID_LIGHTS') postSession.step(dt, makeNeutralInput());
+
+  postSession.player.physics.placeAtTrackS(
+    imolaSpline.totalLength - 20,
+    0,
+    62,
+    imolaSpline.totalLength * 2 - 20
+  );
+  for (let i = 0; i < 120; i++) {
+    postSession.step(dt, makeNeutralInput({ throttle: 1 }));
+    if (postSession.phase === 'POST_RACE_SPECTATE') break;
+  }
+  assert(
+    postSession.phase === 'POST_RACE_SPECTATE' && postSession.player.physics.state.finished,
+    `플레이어 완주 후 POST_RACE_SPECTATE 진입 실패: phase=${postSession.phase}`
+  );
+
+  const aiSample = postSession.racers.find((r) => !r.isPlayer && !r.physics.state.finished)!;
+  const distBefore = aiSample.physics.state.cumulativeDistance;
+  const specBefore = postSession.consumeSnapshot().spectateRacerId;
+  postSession.cycleSpectateTarget(1);
+  const specAfter = postSession.consumeSnapshot().spectateRacerId;
+  assert(
+    specAfter !== null && (postSession.racers.length <= 1 || specAfter !== specBefore),
+    '관전 대상 차량 전환 실패'
+  );
+
+  for (let i = 0; i < 90; i++) {
+    postSession.step(dt, makeNeutralInput());
+  }
+  assert(
+    aiSample.physics.state.cumulativeDistance > distBefore + 5,
+    `POST_RACE_SPECTATE 중 미완주 AI 차량 주행 지속 실패: before=${distBefore.toFixed(2)}, after=${aiSample.physics.state.cumulativeDistance.toFixed(2)}`
+  );
+
+  postSession.finishRaceToPodium();
+  const podSnap = postSession.consumeSnapshot();
+  assert(
+    postSession.phase === 'PODIUM' &&
+      podSnap.podiumEntries.length === 3 &&
+      podSnap.sfxEvents.some((e) => e.type === 'podium_fanfare'),
+    '포디움 세리머니 전환 및 팡파레 이벤트 발행 실패'
+  );
+
+  postSession.openRaceResultsFromPodium();
+  assert(postSession.phase === 'RACE_RESULTS', '포디움 -> 최종 순위표 전환 실패');
+  postSession.reopenPodiumFromResults();
+  assert(postSession.phase === 'PODIUM', '최종 순위표 -> 포디움 재관람 전환 실패');
+});
+
+// 13. 피트 수동 진입 · 예약 무시 통과 · 미예약 크루 지연 · 2단계 페널티 QTE · 관전 사운드 포커스 검증
+runSuite('피트 수동 진입 · 미예약 지연 · 2단계 페널티 QTE · 관전 사운드 포커스', () => {
+  const team = teamsData.teams[0];
+  const drv = team.drivers[0];
+  const dt = 1 / 60;
+  const pitEntryLat = getPitEntryLaneLat(imolaSpline, 245);
+
+  const startQuickRacing = (laps = 3): RaceSessionManager => {
+    const s = new RaceSessionManager(imolaSpline, teamsData.teams);
+    s.setupQuickRace(team, drv, 'normal', laps, 'dry');
+    s.skipQualifying();
+    s.startMainRace();
+    while (s.phase === 'GRID_LIGHTS') s.step(dt, makeNeutralInput());
+    return s;
+  };
+
+  // 1) 피트 예약(requested=true) 후 본선 중앙 유지 통과 -> 피트인 미발동 + 예약 자동 해제(Stay Out)
+  const stayOutSess = startQuickRacing(3);
+  for (const r of stayOutSess.racers) {
+    if (!r.isPlayer) {
+      r.physics.placeAtTrackS(imolaSpline.totalLength * 0.35, 0, 50, 1800);
+    }
+  }
+  stayOutSess.togglePlayerPitRequest();
+  assert(stayOutSess.player.pit.requested, 'Stay Out 테스트 사전 예약 실패');
+  stayOutSess.player.physics.placeAtTrackS(imolaSpline.totalLength - 256, 0, 50, 1180);
+  for (let i = 0; i < 150; i++) {
+    stayOutSess.step(dt, makeNeutralInput({ throttle: 0.9 }));
+  }
+  assert(
+    stayOutSess.player.pit.stage === 'NONE',
+    `본선 주행 중 피트 진입 오발동: stage=${stayOutSess.player.pit.stage}`
+  );
+  assert(
+    !stayOutSess.player.pit.requested,
+    `피트 입구 본선 통과 후 피트 예약 자동 해제(Stay Out) 실패: s=${(stayOutSess.player.physics.state.trackProgressT * imolaSpline.totalLength).toFixed(1)}, end=${(imolaSpline.totalLength - 185).toFixed(1)}`
+  );
+
+  // 2) 피트 예약 후 우측 피트 진입로 이탈 -> 정상 피트스톱(지연=0, QTE 미발동, 트랙 리미트 경고 0)
+  const normalPitSess = startQuickRacing(3);
+  normalPitSess.togglePlayerPitRequest();
+  normalPitSess.setPlayerNextCompound('hard');
+  normalPitSess.player.physics.placeAtTrackS(imolaSpline.totalLength - 245, pitEntryLat, 30, 1200);
+  const tlBefore = normalPitSess.player.physics.state.trackLimitWarnings;
+  normalPitSess.step(dt, makeNeutralInput({ throttle: 0.7 }));
+  assert(
+    normalPitSess.player.pit.stage === 'ENTERING' &&
+      !normalPitSess.player.pit.unscheduled &&
+      normalPitSess.player.pit.crewDelaySec === 0,
+    `예약 우측 진입 정상 판정 실패: stage=${normalPitSess.player.pit.stage}, unscheduled=${normalPitSess.player.pit.unscheduled}`
+  );
+  assert(
+    normalPitSess.player.physics.state.trackLimitWarnings === tlBefore,
+    '피트 진입 램프 주행 중 트랙 리미트 경고 오발동'
+  );
+  for (let i = 0; i < 600; i++) {
+    normalPitSess.step(dt, makeNeutralInput());
+    if (normalPitSess.player.pit.stage === 'SERVICING') {
+      assert(!normalPitSess.player.pit.qte.active, '정상 예약 무페널티 시 QTE가 활성화되면 안 됨');
+      break;
+    }
+  }
+
+  // 3) 미예약 우측 진입 -> 랜덤 지연 범위[2.5, 6.0] 확인 + 결정론 오버라이드 QTE 시퀀스/타이밍 단축
+  const rndUnsched = startQuickRacing(3);
+  rndUnsched.player.physics.placeAtTrackS(imolaSpline.totalLength - 245, pitEntryLat, 28, 1200);
+  rndUnsched.step(dt, makeNeutralInput());
+  assert(
+    rndUnsched.player.pit.stage === 'ENTERING' &&
+      rndUnsched.player.pit.unscheduled &&
+      rndUnsched.player.pit.crewDelaySec >= 2.5 &&
+      rndUnsched.player.pit.crewDelaySec <= 6.0,
+    `미예약 랜덤 지연 범위 오류: ${rndUnsched.player.pit.crewDelaySec}`
+  );
+
+  const unschedSess = startQuickRacing(3);
+  unschedSess.setUnscheduledPitDelayOverrideForTest(4.0);
+  const fixedSeq: QteDirection[] = ['UP', 'RIGHT', 'DOWN'];
+  unschedSess.setPitQteSequenceOverrideForTest(fixedSeq);
+  unschedSess.setPlayerNextCompound('soft');
+  unschedSess.player.physics.placeAtTrackS(imolaSpline.totalLength - 245, pitEntryLat, 28, 1200);
+  unschedSess.step(dt, makeNeutralInput());
+  const radioAfterEntry = unschedSess.consumeSnapshot().teamRadio;
+  assert(
+    radioAfterEntry !== null && radioAfterEntry.tone === 'urgent',
+    '미예약 피트 진입 시 긴급 팀 라디오 미발행'
+  );
+
+  // STOPPING 동안 crewScramble01 === 0 유지 확인 후 SERVICING 진입
+  let enteredServicing = false;
+  for (let i = 0; i < 800; i++) {
+    unschedSess.step(dt, makeNeutralInput());
+    if (unschedSess.player.pit.stage === 'STOPPING') {
+      assert(
+        unschedSess.player.pit.crewScramble01 === 0,
+        '미예약 피트 정차 전 크루가 미리 나와 있으면 안 됨'
+      );
+    }
+    if (unschedSess.player.pit.stage === 'SERVICING') {
+      enteredServicing = true;
+      break;
+    }
+  }
+  assert(enteredServicing, '미예약 피트 SERVICING 진입 실패');
+  assert(
+    unschedSess.player.pit.qte.active &&
+      unschedSess.player.pit.qte.reason === 'UNSCHEDULED' &&
+      unschedSess.player.pit.qte.sequence.length === 3,
+    '미예약 QTE 초기화 실패'
+  );
+
+  const preBeforeQte = unschedSess.player.pit.preWorkDuration;
+  const durBeforeQte = unschedSess.player.pit.serviceDuration;
+  // 1단계 시퀀스 3연속 정답 입력
+  for (const dir of fixedSeq) {
+    unschedSess.step(dt, makeNeutralInput({ qteDirPressed: dir }));
+  }
+  assert(
+    unschedSess.player.pit.qte.seqCompleted &&
+      unschedSess.player.pit.qte.stage === 'TIMING' &&
+      unschedSess.player.pit.preWorkDuration < preBeforeQte &&
+      unschedSess.player.pit.serviceDuration < durBeforeQte - 0.5,
+    '미예약 QTE 시퀀스 완료 단축 효과 미적용'
+  );
+
+  // 2단계 타이밍 바 퍼펙트 존 진입 시점에 Space/A 입력 -> PERFECT 판정
+  let sawPerfect = false;
+  for (let i = 0; i < 400; i++) {
+    const qte = unschedSess.player.pit.qte;
+    const inPerf =
+      qte.stage === 'TIMING' &&
+      qte.timingCursor01 >= qte.perfectStart01 &&
+      qte.timingCursor01 <= qte.perfectEnd01;
+    unschedSess.step(dt, makeNeutralInput({ qteActionPressed: inPerf }));
+    if (inPerf && unschedSess.player.pit.qte.timingResult === 'PERFECT') {
+      sawPerfect = true;
+      break;
+    }
+  }
+  assert(sawPerfect, 'QTE 2단계 타이밍 바 PERFECT 판정 실패');
+
+  for (let i = 0; i < 600; i++) {
+    unschedSess.step(dt, makeNeutralInput());
+    if (unschedSess.player.pit.stage === 'EXITING' || unschedSess.player.pit.stage === 'NONE') break;
+  }
+  assert(
+    unschedSess.player.pit.pitStopsCompleted === 1 &&
+      unschedSess.player.physics.state.tireCompound === 'soft',
+    '미예약 피트 QTE 완료 후 타이어 교체 실패'
+  );
+
+  // 4) 누적 페널티(3s vs 10s) 난이도 상승 + 조기 접촉(EARLY +2s) + 완료 후 페널티 차감 검증
+  const lowPenSess = startQuickRacing(3);
+  lowPenSess.togglePlayerPitRequest();
+  lowPenSess.player.physics.placeAtTrackS(imolaSpline.totalLength - 245, pitEntryLat, 28, 1200);
+  lowPenSess.player.physics.state.penaltySeconds = 3;
+  while (lowPenSess.player.pit.stage !== 'SERVICING') lowPenSess.step(dt, makeNeutralInput());
+  assert(
+    lowPenSess.player.pit.qte.difficultyTier === 1 &&
+      lowPenSess.player.pit.qte.sequence.length === 3,
+    `3초 페널티 QTE 난이도 오류: tier=${lowPenSess.player.pit.qte.difficultyTier}, len=${lowPenSess.player.pit.qte.sequence.length}`
+  );
+
+  const highPenSess = startQuickRacing(3);
+  highPenSess.togglePlayerPitRequest();
+  highPenSess.setPitQteSequenceOverrideForTest(['UP', 'DOWN', 'LEFT', 'RIGHT', 'UP']);
+  highPenSess.player.physics.placeAtTrackS(imolaSpline.totalLength - 245, pitEntryLat, 28, 1200);
+  highPenSess.player.physics.state.penaltySeconds = 10;
+  while (highPenSess.player.pit.stage !== 'SERVICING') highPenSess.step(dt, makeNeutralInput());
+  assert(
+    highPenSess.player.pit.qte.difficultyTier === 3 &&
+      highPenSess.player.pit.qte.sequence.length === 5 &&
+      highPenSess.player.pit.servedPenaltySec === 10,
+    `10초 페널티 QTE Lv.3 스케일링 오류: tier=${highPenSess.player.pit.qte.difficultyTier}`
+  );
+
+  // 시퀀스 완료 후 즉시 조기 입력(EARLY) -> +2.0s FIA 조기 접촉 위반 추가 확인
+  for (const dir of ['UP', 'DOWN', 'LEFT', 'RIGHT', 'UP'] as QteDirection[]) {
+    highPenSess.step(dt, makeNeutralInput({ qteDirPressed: dir }));
+  }
+  const preBeforeEarly = highPenSess.player.pit.preWorkDuration;
+  highPenSess.step(dt, makeNeutralInput({ qteActionPressed: true }));
+  assert(
+    highPenSess.player.pit.qte.timingResult === 'EARLY' &&
+      highPenSess.player.pit.preWorkDuration >= preBeforeEarly + 1.9,
+    `조기 접촉 위반(EARLY) +2.0s 지연 미적용: result=${highPenSess.player.pit.qte.timingResult}`
+  );
+
+  for (let i = 0; i < 1200; i++) {
+    highPenSess.step(dt, makeNeutralInput());
+    if (highPenSess.player.pit.penaltyApplied) break;
+  }
+  assert(
+    highPenSess.player.pit.penaltyApplied && highPenSess.player.physics.state.penaltySeconds === 0,
+    `피트 정차 페널티 차감 실패: rem=${highPenSess.player.physics.state.penaltySeconds}`
+  );
+
+  // 5) 관전(POST_RACE_SPECTATE) 중 관전 대상 AI의 피트 휠건 이산 사운드 포커스 검증
+  const specSfx = startQuickRacing(2);
+  const targetAi = specSfx.racers.find((r) => !r.isPlayer)!;
+  targetAi.physics.placeAtTrackS(imolaSpline.totalLength - 245, pitEntryLat, 28, 1200);
+  targetAi.pit.requested = true;
+  targetAi.pit.nextCompound = 'hard';
+  specSfx.player.physics.placeAtTrackS(
+    imolaSpline.totalLength - 20,
+    0,
+    62,
+    imolaSpline.totalLength * 2 - 20
+  );
+  for (let i = 0; i < 100; i++) {
+    specSfx.step(dt, makeNeutralInput({ throttle: 1 }));
+    if (specSfx.phase === 'POST_RACE_SPECTATE') break;
+  }
+  assert(specSfx.phase === 'POST_RACE_SPECTATE', '관전 사운드 테스트 진입 실패');
+  // 관전 대상을 targetAi로 맞춤
+  for (let c = 0; c < specSfx.racers.length; c++) {
+    if (specSfx.consumeSnapshot().spectateRacerId === targetAi.id) break;
+    specSfx.cycleSpectateTarget(1);
+  }
+  assert(specSfx.consumeSnapshot().spectateRacerId === targetAi.id, '관전 타겟 지정 실패');
+  let heardSpecWheelGun = false;
+  for (let i = 0; i < 900; i++) {
+    specSfx.step(dt, makeNeutralInput());
+    const snap = specSfx.consumeSnapshot();
+    if (snap.sfxEvents.some((e) => e.type === 'wheel_gun')) {
+      heardSpecWheelGun = true;
+      break;
+    }
+  }
+  assert(heardSpecWheelGun, '관전 대상 AI 차량의 피트 휠건 효과음이 포커싱되지 않음');
+});
+
+// 14. 예측형 기상 피트 전략 · 중기 전망 · 강도 변화 선제 대응 검증
+runSuite('예측형 기상 피트 전략 · 중기 전망 · 강도 변화 선제 대응', () => {
+  const team = teamsData.teams[0];
+  const drv = team.drivers[0];
+  const dt = 1 / 60;
+
+  // 1) 맑음 -> 흐림 -> 약한 비 2단계 예보 시 DRY 구간부터 rain_approaching 포착 및 강우 랩 원스톱 제안
+  const wm = new WeatherManager();
+  wm.setManualForecastForTest('DRY', 0, [
+    { condition: 'CLOUDY', afterSec: 30, durationSec: 40 },
+    { condition: 'LIGHT_RAIN', afterSec: 70, durationSec: 140 },
+  ]);
+  const wDryToRain = wm.getState();
+  assert(
+    wDryToRain.forecast.outlook.phase === 'rain_approaching' &&
+      wDryToRain.forecast.outlook.etaSec === 70,
+    `다단계(맑음->흐림->비) 중기 전망 포착 실패: phase=${wDryToRain.forecast.outlook.phase}, eta=${wDryToRain.forecast.outlook.etaSec}`
+  );
+  const preRainPlan = computeAdaptivePitStrategy({
+    carStats: team.carStats,
+    weather: wDryToRain,
+    position: 5,
+    totalRacers: 22,
+    gapAheadSec: 2.5,
+    gapBehindSec: 2.5,
+    currentLap: 3,
+    raceLaps: 15,
+    currentCompound: 'medium',
+    tireLife: 0.85,
+    frontWingDamage: 0,
+    pitStopsCompleted: 0,
+    reason: 'weather_forecast',
+    estLapSec: 70,
+  })!;
+  assert(
+    preRainPlan.options[0].compound === 'intermediate' && preRainPlan.options[0].targetLap === 4,
+    `강우 도달 예상 랩(L4) 원스톱 전략 계산 실패: lap=${preRainPlan.options[0].targetLap}, comp=${preRainPlan.options[0].compound}`
+  );
+
+  // 2) 약한 비 -> 폭우 악화 예보 시 WET 선제 대응 제안
+  wm.setManualForecastForTest('LIGHT_RAIN', 0.42, [
+    { condition: 'HEAVY_RAIN', afterSec: 30, durationSec: 150 },
+  ]);
+  const wIntensify = wm.getState();
+  assert(
+    wIntensify.forecast.outlook.phase === 'intensifying_heavy',
+    `폭우 악화 전망 인식 실패: ${wIntensify.forecast.outlook.phase}`
+  );
+  const heavyPlan = computeAdaptivePitStrategy({
+    carStats: team.carStats,
+    weather: wIntensify,
+    position: 6,
+    totalRacers: 22,
+    gapAheadSec: 2.0,
+    gapBehindSec: 3.0,
+    currentLap: 4,
+    raceLaps: 15,
+    currentCompound: 'intermediate',
+    tireLife: 0.82,
+    frontWingDamage: 0,
+    pitStopsCompleted: 0,
+    reason: 'weather_worsening',
+    estLapSec: 78,
+  })!;
+  assert(
+    heavyPlan.options[0].compound === 'wet',
+    `폭우 악화 예보 시 WET 선제 전략 미제안: ${heavyPlan.options[0].compound}`
+  );
+
+  // 3) 폭우 -> 곧 그침 예보 시 무작정 WET 대신 슬릭 직행(버티기) 전략 제안
+  wm.setManualForecastForTest('HEAVY_RAIN', 0.72, [
+    { condition: 'DRY', afterSec: 25, durationSec: 200 },
+  ]);
+  const wDrying = wm.getState();
+  assert(
+    wDrying.forecast.outlook.phase === 'drying_soon',
+    `곧 건조 전망 인식 실패: ${wDrying.forecast.outlook.phase}`
+  );
+  const dryingPlan = computeAdaptivePitStrategy({
+    carStats: team.carStats,
+    weather: wDrying,
+    position: 4,
+    totalRacers: 22,
+    gapAheadSec: 2.0,
+    gapBehindSec: 2.0,
+    currentLap: 6,
+    raceLaps: 15,
+    currentCompound: 'wet',
+    tireLife: 0.75,
+    frontWingDamage: 0,
+    pitStopsCompleted: 0,
+    reason: 'weather_easing',
+    estLapSec: 80,
+  })!;
+  assert(
+    dryingPlan.options[0].compound === 'soft' ||
+      dryingPlan.options[0].compound === 'medium' ||
+      dryingPlan.options[0].compound === 'hard',
+    `곧 비 그침 예보 시 슬릭 직행 전략 미제안: ${dryingPlan.options[0].compound}`
+  );
+
+  // 4) 긴급 피트(wing_damage) + 강우 임박 시 INTER 선제 옵션 반영
+  wm.setManualForecastForTest('CLOUDY', 0.05, [
+    { condition: 'LIGHT_RAIN', afterSec: 35, durationSec: 120 },
+  ]);
+  const dmgRainPlan = computeAdaptivePitStrategy({
+    carStats: team.carStats,
+    weather: wm.getState(),
+    position: 7,
+    totalRacers: 22,
+    gapAheadSec: 2.0,
+    gapBehindSec: 2.0,
+    currentLap: 4,
+    raceLaps: 15,
+    currentCompound: 'medium',
+    tireLife: 0.8,
+    frontWingDamage: 0.25,
+    pitStopsCompleted: 0,
+    reason: 'wing_damage',
+    estLapSec: 80,
+  })!;
+  assert(
+    dmgRainPlan.options.some((o) => o.compound === 'intermediate'),
+    '윙 파손 긴급 피트 시 임박한 강우 예보(INTER 선제) 미반영'
+  );
+
+  // 5) 기존 PLAN A 선택 상태에서 급격한 기상 예보 전환 시 전략 자동 재제안 확인
+  const reevalSess = new RaceSessionManager(imolaSpline, teamsData.teams);
+  reevalSess.setupQuickRace(team, drv, 'normal', 10, 'dry');
+  reevalSess.skipQualifying();
+  reevalSess.startMainRace();
+  while (reevalSess.phase === 'GRID_LIGHTS') reevalSess.step(dt, makeNeutralInput());
+
+  // 초기 전략 제안 유도
+  for (let i = 0; i < 120; i++) {
+    reevalSess.step(dt, makeNeutralInput({ throttle: 0.7 }));
+  }
+  assert(reevalSess.consumeSnapshot().pitStrategy.options !== null, '초기 전략 제안 실패');
+  assert(reevalSess.selectPlayerStrategy(1), '초기 PLAN A 선택 실패');
+  assert(reevalSess.consumeSnapshot().pitStrategy.selectedId === 1, 'PLAN A 선택 반영 실패');
+
+  // 35초 뒤 폭우 예보 투입 -> 기존 선택이 해제되고 폭우 선제 전략으로 재제안되어야 함
+  reevalSess.setWeatherForecastForTest('LIGHT_RAIN', 0.35, [
+    { condition: 'HEAVY_RAIN', afterSec: 35, durationSec: 160 },
+  ]);
+  for (let i = 0; i < 10; i++) {
+    reevalSess.step(dt, makeNeutralInput({ throttle: 0.6 }));
+  }
+  const reSnap = reevalSess.consumeSnapshot();
+  assert(
+    reSnap.pitStrategy.selectedId === null &&
+      reSnap.pitStrategy.triggerReason === 'weather_worsening' &&
+      Boolean(reSnap.pitStrategy.options?.some((o) => o.compound === 'wet')),
+    `기존 PLAN 선택 중 기상 예보 급변 시 재제안 실패: selected=${reSnap.pitStrategy.selectedId}, reason=${reSnap.pitStrategy.triggerReason}`
+  );
+});
+
 if (failed > 0) {
   console.error(`\n총 ${failed}개 테스트 스위트 실패`);
   process.exitCode = 1;
 } else {
-  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (8/8 PASS)');
+  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (14/14 PASS)');
 }

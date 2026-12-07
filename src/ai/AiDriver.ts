@@ -1,5 +1,10 @@
 import type { ControlInput } from '../input/InputManager';
-import type { CarState } from '../physics/CarPhysics';
+import {
+  TIRE_COMPOUND_SPECS,
+  computeTireLifeGrip,
+  computeWetTireFactors,
+  type CarState,
+} from '../physics/CarPhysics';
 import { TrackSpline } from '../track/TrackSpline';
 import type { TeamDef, TeamDriverDef } from '../track/types';
 
@@ -116,7 +121,8 @@ export class AiDriver {
     neighbors: AiNeighborInfo[],
     difficulty: AiDifficulty,
     yellowFlagInSector: boolean,
-    hazardAheadSlowdown = false
+    hazardAheadSlowdown = false,
+    trackWetness = 0
   ): ControlInput {
     const n = this.track.samples.length;
     const totalLen = this.track.totalLength;
@@ -144,7 +150,16 @@ export class AiDriver {
     const vCur = this.speedProfile[self.splineIndex];
     const vMid = this.speedProfile[(self.splineIndex + 3) % n];
     const vFar = this.speedProfile[(self.splineIndex + 6) % n];
-    const inBrakingZone = self.brake > 0.12 || vFar < self.forwardSpeed - 6.0;
+    const vFarWet =
+      trackWetness > 0.25 ? this.speedProfile[(self.splineIndex + 10) % n] : vFar;
+    const inBrakingZone =
+      self.brake > 0.12 || Math.min(vFar, vFarWet) < self.forwardSpeed - 6.0;
+
+    // 젖은 노면 및 현재 타이어 컴파운드 조합에 따른 유효 그립·제동 보정 계산
+    const wetFactors =
+      trackWetness > 0.02
+        ? computeWetTireFactors(self.tireCompound, trackWetness, self.speedMps)
+        : null;
 
     // 아스팔트 안전 주행 폭 및 비상 회피용 갓길 폭 계산
     const safeLeft = -(baseSample.widthLeft - 1.25);
@@ -560,7 +575,8 @@ export class AiDriver {
       if (!stillBlockingPath) continue;
 
       const safeGap = Math.max(0.5, nb.dsAhead - 6.8);
-      const vMatchMax = Math.sqrt(Math.max(0, nb.speed * nb.speed + 2 * 24.0 * safeGap));
+      const effBrakeDecel = 24.0 * (wetFactors ? Math.max(0.55, wetFactors.brakeMult) : 1.0);
+      const vMatchMax = Math.sqrt(Math.max(0, nb.speed * nb.speed + 2 * effBrakeDecel * safeGap));
       if (self.speedMps > vMatchMax - 1.0) {
         trafficSpeedCap = Math.min(trafficSpeedCap, vMatchMax);
         if (self.speedMps > vMatchMax + 1.8 || nb.dsAhead < 8.5) {
@@ -619,11 +635,25 @@ export class AiDriver {
     const yawDamp = 0.08 * aiSpeedScale;
     const steer = Math.max(-1, Math.min(1, -yawErr * steerGain + self.yawRate * yawDamp));
 
-    // 6. 난이도별 목표 속도 및 2열 병주·다이브밤 양보 제어
+    // 6. 난이도별 목표 속도 및 2열 병주·다이브밤 양보·우천 노면 감속 제어
     const diffPace = AI_DIFFICULTY_PACE[difficulty] * this.driverPaceMod;
     const yellowMult = hazardAheadSlowdown ? 0.88 : 1.0;
+    const wetPaceScale = wetFactors
+      ? Math.max(
+          0.56,
+          Math.min(
+            1.0,
+            Math.sqrt(wetFactors.gripMult * Math.min(1.0, TIRE_COMPOUND_SPECS[self.tireCompound].gripMult))
+          )
+        )
+      : 1.0;
+    const tireLifeScale =
+      self.tireLife < 0.995
+        ? Math.max(0.76, Math.min(1.0, Math.sqrt(computeTireLifeGrip(self.tireLife))))
+        : 1.0;
     // 현재 위치와 전방 브레이킹 구간 중 가장 낮은 목표 속도를 사용해 코너 에이펙스 전 조기 가속(언더스티어 이탈)을 방지한다
-    let vTarget = Math.min(vCur, vMid, vFar) * diffPace * yellowMult;
+    let vTarget =
+      Math.min(vCur, vMid, vFar, vFarWet) * diffPace * yellowMult * wetPaceScale * tireLifeScale;
     if (!self.inTrackLimits && !hasStoppedHazardBlocking) {
       vTarget *= 0.93;
     }

@@ -8,6 +8,8 @@ export type GamepadButtonAction =
   | 'reset'
   | 'pitTire'
   | 'pitBox'
+  | 'strategy1'
+  | 'strategy2'
   | 'pause';
 
 /** 액션별 표준 게임패드 버튼 인덱스 매핑 */
@@ -42,6 +44,8 @@ export const DEFAULT_GAMEPAD_BINDINGS: GamepadButtonBindings = {
   reset: 1, // B / ○
   pitTire: 14, // D-Pad Left
   pitBox: 15, // D-Pad Right
+  strategy1: 12, // D-Pad Up
+  strategy2: 13, // D-Pad Down
   pause: 9, // Start / Options
 };
 
@@ -55,6 +59,8 @@ export const GAMEPAD_ACTION_ORDER: GamepadButtonAction[] = [
   'reset',
   'pitTire',
   'pitBox',
+  'strategy1',
+  'strategy2',
   'pause',
 ];
 
@@ -68,6 +74,8 @@ export const GAMEPAD_ACTION_LABELS: Record<GamepadButtonAction, string> = {
   reset: '트랙 복귀 (Reset)',
   pitTire: '다음 타이어 선택 (Pit Tire)',
   pitBox: '피트인 요청 (BOX)',
+  strategy1: '전략 1 선택 (Plan A)',
+  strategy2: '전략 2 선택 (Plan B)',
   pause: '일시정지 메뉴 (Pause)',
 };
 

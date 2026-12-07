@@ -302,6 +302,23 @@ export class TrackSpline {
     };
   }
 
+  /**
+   * 피트 진입 램프 구간(S/F 기준 -255m ~ -185m)에서 본선 우측 경계 바깥쪽으로
+   * 확장된 피트 진입로 아스팔트 폭(m)을 반환한다. 구간 밖이면 0을 반환한다.
+   */
+  public getPitEntryExtraWidth(s: number): number {
+    const ENTRY_START_S = -255;
+    const WALL_START_S = -185;
+    const OUTER_EXTRA = 15.8;
+    const sSigned = s - this.totalLength;
+    if (sSigned < ENTRY_START_S || sSigned > WALL_START_S) {
+      return 0;
+    }
+    const u = Math.max(0, Math.min(1, (sSigned - ENTRY_START_S) / (WALL_START_S - ENTRY_START_S)));
+    const rampBlend = u * u * (3 - 2 * u);
+    return 0.35 + (OUTER_EXTRA - 0.35) * rampBlend;
+  }
+
   public classifySurface(sample: TrackSample, lateralOffset: number): SurfaceType {
     const kerbWidth = 1.45;
     if (lateralOffset < 0) {
@@ -312,6 +329,8 @@ export class TrackSpline {
     } else {
       const dist = lateralOffset;
       if (dist <= sample.widthRight) return 'asphalt';
+      const pitExtra = this.getPitEntryExtraWidth(sample.s);
+      if (pitExtra > 0 && dist <= sample.widthRight + pitExtra) return 'asphalt';
       if (sample.kerbRight && dist <= sample.widthRight + kerbWidth) return 'kerb';
       return sample.runoffRight;
     }

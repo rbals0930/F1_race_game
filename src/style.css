@@ -301,6 +301,44 @@ body,
   color: #fcd34d;
 }
 
+.tt-weather-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 6px;
+  gap: 6px;
+}
+
+.weather-badge {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.18);
+  color: #e2e8f0;
+  white-space: nowrap;
+}
+
+.weather-badge.dry {
+  background: rgba(250, 204, 21, 0.14);
+  color: #fef08a;
+}
+
+.weather-badge.cloudy {
+  background: rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+}
+
+.weather-badge.light-rain {
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
+}
+
+.weather-badge.heavy-rain {
+  background: rgba(37, 99, 235, 0.32);
+  color: #93c5fd;
+}
+
 /* Top Right */
 .hud-top-right {
   top: 16px;
@@ -1584,6 +1622,40 @@ body,
   box-shadow: 0 0 10px rgba(34, 197, 94, 0.55);
 }
 
+.rc-drs.wet-off {
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+}
+
+.rc-chip.rc-weather {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.rc-chip.rc-weather.dry {
+  background: rgba(250, 204, 21, 0.14);
+  color: #fef08a;
+  border-color: rgba(250, 204, 21, 0.36);
+}
+
+.rc-chip.rc-weather.cloudy {
+  background: rgba(148, 163, 184, 0.2);
+  color: #e2e8f0;
+  border-color: rgba(148, 163, 184, 0.45);
+}
+
+.rc-chip.rc-weather.light-rain {
+  background: rgba(14, 165, 233, 0.24);
+  color: #bae6fd;
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.rc-chip.rc-weather.heavy-rain {
+  background: rgba(37, 99, 235, 0.34);
+  color: #bfdbfe;
+  border-color: rgba(96, 165, 250, 0.72);
+}
+
 .rc-tow {
   background: rgba(56, 189, 248, 0.24);
   color: #7dd3fc;
@@ -1757,7 +1829,64 @@ body,
 .pit-tire-group {
   display: flex;
   align-items: center;
+  gap: 4px;
+}
+
+/* 팀 자동 피트 전략 제안(Plan A / Plan B) UI */
+.pit-strategy-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.pit-strat-head {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.pit-strat-head.manual {
+  color: #fbbf24;
+}
+
+.pit-strat-btn {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 6px;
+  width: 100%;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+  font-size: 10px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+}
+
+.pit-strat-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.pit-strat-btn.selected {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.9);
+  color: #f0f9ff;
+}
+
+.pit-strat-btn.urgent {
+  border-color: rgba(248, 113, 113, 0.65);
+}
+
+.pit-strat-btn.selected.urgent {
+  background: rgba(239, 68, 68, 0.26);
+  border-color: rgba(248, 113, 113, 0.95);
 }
 
 /* ESC 일시정지 메뉴 내 주행 빠른 토글 바 (하단 바에서 이동된 항목) */
@@ -2280,6 +2409,33 @@ body,
   color: #ffffff;
 }
 
+.opt-pill.tire-opt-i.active {
+  background: rgba(34, 197, 94, 0.28);
+  border-color: rgba(34, 197, 94, 0.88);
+  color: #bbf7d0;
+}
+
+.opt-pill.tire-opt-w.active {
+  background: rgba(59, 130, 246, 0.3);
+  border-color: rgba(96, 165, 250, 0.9);
+  color: #bfdbfe;
+}
+
+.solo-weather-picker {
+  margin-top: -2px;
+}
+
+.weather-pills {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.weather-pills .opt-pill {
+  text-align: center;
+  padding: 6px 8px;
+}
+
 .rc-chip.rc-flag-blue {
   background: rgba(37, 99, 235, 0.35);
   border-color: rgba(96, 165, 250, 0.85);
@@ -2325,6 +2481,16 @@ body,
 .tower-tire.hard {
   color: #f8fafc;
   background: rgba(248, 250, 252, 0.14);
+}
+
+.tower-tire.intermediate {
+  color: #4ade80;
+  background: rgba(34, 197, 94, 0.18);
+}
+
+.tower-tire.wet {
+  color: #60a5fa;
+  background: rgba(59, 130, 246, 0.2);
 }
 
 .tower-status-tag {
@@ -2395,12 +2561,12 @@ body,
 
 .pit-tire-btn {
   appearance: none;
-  width: 22px;
-  height: 22px;
+  width: 21px;
+  height: 21px;
   border-radius: 50%;
   border: 1.5px solid rgba(255, 255, 255, 0.25);
   background: rgba(255, 255, 255, 0.06);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 900;
   cursor: pointer;
   transition: transform 0.1s ease, border-color 0.12s ease, background 0.12s ease;
@@ -2416,6 +2582,14 @@ body,
 
 .pit-tire-btn.hard {
   color: #f8fafc;
+}
+
+.pit-tire-btn.intermediate {
+  color: #4ade80;
+}
+
+.pit-tire-btn.wet {
+  color: #60a5fa;
 }
 
 .pit-tire-btn.active {
@@ -2510,6 +2684,156 @@ body,
   font-weight: 700;
   color: #cbd5e1;
   text-align: center;
+}
+
+/* 2단계 피트 페널티/미예약 QTE 패널 */
+.pit-qte-box {
+  margin-top: 4px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pit-qte-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pit-qte-title {
+  font-size: 10.5px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  color: #7dd3fc;
+}
+
+.pit-qte-sub {
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #fde047;
+}
+
+.pit-qte-seq {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.pit-qte-key {
+  min-width: 44px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 900;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1.5px solid rgba(148, 163, 184, 0.45);
+  color: #cbd5e1;
+  transition: transform 0.08s ease, border-color 0.1s ease, background 0.1s ease;
+}
+
+.pit-qte-key.current {
+  transform: scale(1.08);
+  background: rgba(56, 189, 248, 0.25);
+  border-color: #38bdf8;
+  color: #ffffff;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.45);
+}
+
+.pit-qte-key.done {
+  background: rgba(34, 197, 94, 0.26);
+  border-color: #4ade80;
+  color: #bbf7d0;
+}
+
+.pit-qte-key.error {
+  background: rgba(239, 68, 68, 0.32);
+  border-color: #f87171;
+  color: #fecaca;
+}
+
+.pit-qte-timing {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pit-qte-track {
+  position: relative;
+  width: 100%;
+  height: 16px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  overflow: hidden;
+}
+
+.pit-qte-green {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(34, 197, 94, 0.48);
+  border-left: 1px solid rgba(74, 222, 128, 0.85);
+  border-right: 1px solid rgba(74, 222, 128, 0.85);
+}
+
+.pit-qte-perfect {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(250, 204, 21, 0.82);
+}
+
+.pit-qte-cursor {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  width: 4px;
+  margin-left: -2px;
+  border-radius: 2px;
+  background: #ffffff;
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.95);
+}
+
+.pit-qte-hint {
+  font-size: 10px;
+  font-weight: 800;
+  text-align: center;
+  color: #e2e8f0;
+}
+
+.pit-qte-feedback {
+  font-size: 10.5px;
+  font-weight: 900;
+  text-align: center;
+  padding: 3px 6px;
+  border-radius: 5px;
+}
+
+.pit-qte-feedback.neutral {
+  background: rgba(148, 163, 184, 0.16);
+  color: #e2e8f0;
+}
+
+.pit-qte-feedback.good {
+  background: rgba(34, 197, 94, 0.22);
+  color: #bbf7d0;
+}
+
+.pit-qte-feedback.perfect {
+  background: rgba(250, 204, 21, 0.26);
+  color: #fef08a;
+}
+
+.pit-qte-feedback.bad {
+  background: rgba(239, 68, 68, 0.28);
+  color: #fecaca;
 }
 
 /* Q1/Q2 녹아웃 탈락 구분선 */
@@ -2637,4 +2961,206 @@ body,
   font-weight: 700;
   line-height: 1.38;
   color: #f1f5f9;
+}
+
+.pit-strat-context {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #7dd3fc;
+  background: rgba(14, 165, 233, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  border-radius: 4px;
+  padding: 2px 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 완주 후 관전 / 즉시 종료 선택 바 */
+.post-race-bar {
+  position: absolute;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 26;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: rgba(10, 15, 28, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+  white-space: nowrap;
+}
+
+.post-race-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.post-race-badge {
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: rgba(34, 197, 94, 0.24);
+  border: 1px solid rgba(74, 222, 128, 0.7);
+  color: #86efac;
+}
+
+.post-race-info strong {
+  font-size: 14px;
+  font-weight: 900;
+  color: #f8fafc;
+}
+
+.post-race-progress {
+  font-size: 11px;
+  font-weight: 700;
+  color: #94a3b8;
+}
+
+.post-race-spectate {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+  border-right: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.post-race-target {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #e2e8f0;
+  min-width: 112px;
+  text-align: center;
+}
+
+.post-race-finish-btn {
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 900;
+}
+
+/* 3D 포디움 세리머니 오버레이 */
+.podium-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  padding: 24px 28px 26px;
+  pointer-events: none;
+}
+
+.podium-header {
+  text-align: center;
+  padding: 10px 24px;
+  border-radius: 12px;
+  background: rgba(9, 13, 24, 0.78);
+  border: 1px solid rgba(250, 204, 21, 0.45);
+  backdrop-filter: blur(6px);
+}
+
+.podium-tag {
+  display: block;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.14em;
+  color: #facc15;
+}
+
+.podium-header h2 {
+  margin-top: 2px;
+  font-size: 20px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  color: #f8fafc;
+}
+
+.podium-cards {
+  margin-top: auto;
+  margin-bottom: 14px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 14px;
+}
+
+.podium-card {
+  width: 196px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(10, 15, 28, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  backdrop-filter: blur(8px);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.podium-card.pos-1 {
+  transform: translateY(-12px);
+  border-color: rgba(250, 204, 21, 0.9);
+  box-shadow: 0 0 24px rgba(250, 204, 21, 0.28);
+}
+
+.podium-card.pos-2 {
+  border-color: rgba(203, 213, 225, 0.7);
+}
+
+.podium-card.pos-3 {
+  border-color: rgba(217, 119, 6, 0.75);
+}
+
+.podium-card.is-player {
+  background: rgba(22, 32, 54, 0.92);
+}
+
+.podium-card-rank {
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: #facc15;
+}
+
+.podium-card.pos-2 .podium-card-rank {
+  color: #cbd5e1;
+}
+
+.podium-card.pos-3 .podium-card-rank {
+  color: #f59e0b;
+}
+
+.podium-card-driver {
+  font-size: 14px;
+  font-weight: 900;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.podium-card-team {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #94a3b8;
+}
+
+.podium-actions {
+  pointer-events: auto;
+}
+
+.podium-next-btn {
+  padding: 9px 22px;
+  font-size: 13px;
+  font-weight: 900;
 }

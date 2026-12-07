@@ -10,7 +10,9 @@ export type KeyAction =
   | 'gearMode'
   | 'reset'
   | 'pitTire'
-  | 'pitBox';
+  | 'pitBox'
+  | 'strategy1'
+  | 'strategy2';
 
 export type KeyBindings = Record<KeyAction, string>;
 
@@ -27,6 +29,8 @@ export const DEFAULT_KEY_BINDINGS: KeyBindings = {
   reset: 'KeyR',
   pitTire: 'KeyG',
   pitBox: 'KeyH',
+  strategy1: 'Digit1',
+  strategy2: 'Digit2',
 };
 
 export const KEY_ACTION_ORDER: KeyAction[] = [
@@ -42,6 +46,8 @@ export const KEY_ACTION_ORDER: KeyAction[] = [
   'reset',
   'pitTire',
   'pitBox',
+  'strategy1',
+  'strategy2',
 ];
 
 export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
@@ -57,6 +63,8 @@ export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
   reset: '트랙 복귀 (Reset)',
   pitTire: '다음 타이어 선택 (Pit Tire)',
   pitBox: '피트인 요청 (BOX)',
+  strategy1: '전략 1 선택 (Plan A)',
+  strategy2: '전략 2 선택 (Plan B)',
 };
 
 const STORAGE_KEY = 'imola_simcade_keybindings_v1';

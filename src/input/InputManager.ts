@@ -13,6 +13,8 @@ import {
 } from './GamepadConfig';
 import { loadKeyBindings, type KeyAction, type KeyBindings } from './KeyBindings';
 
+export type QteDirection = 'UP' | 'DOWN' | 'LEFT' | 'RIGHT';
+
 export interface ControlInput {
   steer: number; // -1 (left) to +1 (right)
   throttle: number; // 0 to 1
@@ -25,6 +27,12 @@ export interface ControlInput {
   resetPressed: boolean;
   pitTirePressed?: boolean;
   pitBoxPressed?: boolean;
+  strategy1Pressed?: boolean;
+  strategy2Pressed?: boolean;
+  /** 피트 페널티/미예약 QTE 1단계 방향 단발 입력 */
+  qteDirPressed?: QteDirection | null;
+  /** 피트 페널티/미예약 QTE 2단계 타이밍 바 액션 입력 */
+  qteActionPressed?: boolean;
   pausePressed: boolean;
   activeDevice: 'keyboard' | 'gamepad';
   anyInputTriggered: boolean;
@@ -79,6 +87,10 @@ export class InputManager {
     reset: false,
     pitTire: false,
     pitBox: false,
+    strategy1: false,
+    strategy2: false,
+    qteDir: null as QteDirection | null,
+    qteAction: false,
     pause: false,
     anyKey: false,
   };
@@ -425,6 +437,12 @@ export class InputManager {
     this.queuedActions.lineToggle = false;
     this.queuedActions.gearModeToggle = false;
     this.queuedActions.reset = false;
+    this.queuedActions.pitTire = false;
+    this.queuedActions.pitBox = false;
+    this.queuedActions.strategy1 = false;
+    this.queuedActions.strategy2 = false;
+    this.queuedActions.qteDir = null;
+    this.queuedActions.qteAction = false;
     this.queuedActions.pause = false;
   }
 
@@ -465,8 +483,20 @@ export class InputManager {
       if (code === this.bindings.reset) this.queuedActions.reset = true;
       if (code === this.bindings.pitTire) this.queuedActions.pitTire = true;
       if (code === this.bindings.pitBox) this.queuedActions.pitBox = true;
+      if (code === this.bindings.strategy1) this.queuedActions.strategy1 = true;
+      if (code === this.bindings.strategy2) this.queuedActions.strategy2 = true;
       if (code === this.bindings.shiftUp) this.queuedActions.shiftUp = true;
       if (code === this.bindings.shiftDown) this.queuedActions.shiftDown = true;
+
+      // 피트 QTE 단발 입력 캡처 (WASD / 화살표 / Space / Enter)
+      if (code === 'KeyW' || code === 'ArrowUp') this.queuedActions.qteDir = 'UP';
+      else if (code === 'KeyS' || code === 'ArrowDown') this.queuedActions.qteDir = 'DOWN';
+      else if (code === 'KeyA' || code === 'ArrowLeft') this.queuedActions.qteDir = 'LEFT';
+      else if (code === 'KeyD' || code === 'ArrowRight') this.queuedActions.qteDir = 'RIGHT';
+      if (code === 'Space' || code === 'Enter') {
+        if (code === 'Enter') e.preventDefault();
+        this.queuedActions.qteAction = true;
+      }
     }
 
     this.keysDown.add(code);
@@ -533,23 +563,36 @@ export class InputManager {
       gpThrottle = this.readTriggerValue(gp, this.gamepadSettings.throttleTrigger, 'throttle');
       gpBrake = this.readTriggerValue(gp, this.gamepadSettings.brakeTrigger, 'brake');
 
-      const pressedJustNow = (btnIdx: number): boolean => {
-        const isDown = Boolean(gp.buttons[btnIdx]?.pressed);
-        const wasDown = this.prevGamepadButtons.get(btnIdx) ?? false;
-        this.prevGamepadButtons.set(btnIdx, isDown);
-        return isDown && !wasDown;
-      };
+      // 모든 버튼의 에지(이번 프레임 새로 눌림) 상태를 1회만 계산해 중복 소비를 방지한다.
+      const gpJustPressed = new Set<number>();
+      for (let i = 0; i < gp.buttons.length; i++) {
+        const isDown = Boolean(gp.buttons[i]?.pressed);
+        const wasDown = this.prevGamepadButtons.get(i) ?? false;
+        this.prevGamepadButtons.set(i, isDown);
+        if (isDown && !wasDown) {
+          gpJustPressed.add(i);
+        }
+      }
 
       const gb = this.gamepadSettings.buttonBindings;
-      if (pressedJustNow(gb.camera)) this.queuedActions.cameraToggle = true;
-      if (pressedJustNow(gb.brakingLine)) this.queuedActions.lineToggle = true;
-      if (pressedJustNow(gb.reset)) this.queuedActions.reset = true;
-      if (pressedJustNow(gb.pitTire)) this.queuedActions.pitTire = true;
-      if (pressedJustNow(gb.pitBox)) this.queuedActions.pitBox = true;
-      if (pressedJustNow(gb.shiftUp)) this.queuedActions.shiftUp = true;
-      if (pressedJustNow(gb.shiftDown)) this.queuedActions.shiftDown = true;
-      if (pressedJustNow(gb.gearMode)) this.queuedActions.gearModeToggle = true;
-      if (pressedJustNow(gb.pause)) this.queuedActions.pause = true;
+      if (gpJustPressed.has(gb.camera)) this.queuedActions.cameraToggle = true;
+      if (gpJustPressed.has(gb.brakingLine)) this.queuedActions.lineToggle = true;
+      if (gpJustPressed.has(gb.reset)) this.queuedActions.reset = true;
+      if (gpJustPressed.has(gb.pitTire)) this.queuedActions.pitTire = true;
+      if (gpJustPressed.has(gb.pitBox)) this.queuedActions.pitBox = true;
+      if (gpJustPressed.has(gb.strategy1)) this.queuedActions.strategy1 = true;
+      if (gpJustPressed.has(gb.strategy2)) this.queuedActions.strategy2 = true;
+      if (gpJustPressed.has(gb.shiftUp)) this.queuedActions.shiftUp = true;
+      if (gpJustPressed.has(gb.shiftDown)) this.queuedActions.shiftDown = true;
+      if (gpJustPressed.has(gb.gearMode)) this.queuedActions.gearModeToggle = true;
+      if (gpJustPressed.has(gb.pause)) this.queuedActions.pause = true;
+
+      // 게임패드 QTE 입력 (D-Pad 12/13/14/15 + A/Cross 버튼 0)
+      if (gpJustPressed.has(12)) this.queuedActions.qteDir = 'UP';
+      else if (gpJustPressed.has(13)) this.queuedActions.qteDir = 'DOWN';
+      else if (gpJustPressed.has(14)) this.queuedActions.qteDir = 'LEFT';
+      else if (gpJustPressed.has(15)) this.queuedActions.qteDir = 'RIGHT';
+      if (gpJustPressed.has(0)) this.queuedActions.qteAction = true;
 
       let gpAnyButtonPressed = false;
       for (let i = 0; i < Math.min(gp.buttons.length, 16); i++) {
@@ -655,6 +698,10 @@ export class InputManager {
       resetPressed: this.queuedActions.reset,
       pitTirePressed: this.queuedActions.pitTire,
       pitBoxPressed: this.queuedActions.pitBox,
+      strategy1Pressed: this.queuedActions.strategy1,
+      strategy2Pressed: this.queuedActions.strategy2,
+      qteDirPressed: this.queuedActions.qteDir,
+      qteActionPressed: this.queuedActions.qteAction,
       pausePressed: this.queuedActions.pause,
       activeDevice: this.activeDevice,
       anyInputTriggered: this.queuedActions.anyKey,
@@ -668,6 +715,10 @@ export class InputManager {
     this.queuedActions.reset = false;
     this.queuedActions.pitTire = false;
     this.queuedActions.pitBox = false;
+    this.queuedActions.strategy1 = false;
+    this.queuedActions.strategy2 = false;
+    this.queuedActions.qteDir = null;
+    this.queuedActions.qteAction = false;
     this.queuedActions.pause = false;
     this.queuedActions.anyKey = false;
 

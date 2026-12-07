@@ -41,6 +41,8 @@ import type {
   SectorStatus,
   SessionPhase,
   SessionSnapshot,
+  WeatherCondition,
+  WeatherState,
 } from '../race/RaceSessionManager';
 import type { CameraMode } from '../render/CameraController';
 import { TrackSpline } from '../track/TrackSpline';
@@ -71,6 +73,37 @@ const SURFACE_LABEL: Record<SurfaceType, { text: string; cls: string }> = {
   gravel: { text: 'GRAVEL', cls: 'surface-gravel' },
 };
 
+const WEATHER_LABELS: Record<WeatherCondition, { text: string; short: string; cls: string }> = {
+  DRY: { text: '☀ 맑음', short: '맑음', cls: 'dry' },
+  CLOUDY: { text: '☁ 흐림', short: '흐림', cls: 'cloudy' },
+  LIGHT_RAIN: { text: '🌦 약한 비', short: '비', cls: 'light-rain' },
+  HEAVY_RAIN: { text: '⛈ 폭우', short: '폭우', cls: 'heavy-rain' },
+};
+
+function formatWeatherBadge(weather: WeatherState): { label: string; cls: string } {
+  const meta = WEATHER_LABELS[weather.condition];
+  const wetPct = Math.round(weather.trackWetness * 100);
+  let label = `${meta.text} · ${wetPct}%`;
+  const outlook = weather.forecast.outlook;
+  if (
+    outlook &&
+    outlook.phase !== 'steady_dry' &&
+    outlook.phase !== 'steady_wet' &&
+    outlook.etaSec !== null &&
+    outlook.etaSec <= 120
+  ) {
+    label += ` (${Math.max(1, Math.ceil(outlook.etaSec))}s 후 ${outlook.summary.replace(' 예보', '')})`;
+  } else if (
+    weather.forecast.nextCondition &&
+    weather.forecast.etaSec !== null &&
+    weather.forecast.etaSec <= 45
+  ) {
+    const nextShort = WEATHER_LABELS[weather.forecast.nextCondition].short;
+    label += ` (${Math.max(1, Math.ceil(weather.forecast.etaSec))}s 후 ${nextShort})`;
+  }
+  return { label, cls: meta.cls };
+}
+
 export interface HudCallbacks {
   onToggleCamera: () => void;
   onToggleLine: () => void;
@@ -84,11 +117,17 @@ export interface HudCallbacks {
   onReplayQuickRace: () => void;
   onTogglePitRequest: () => void;
   onSelectNextPitCompound: (compound: TireCompound) => void;
+  onSelectPitStrategy: (choice: 1 | 2) => void;
+  onSpectateCycle: (dir: -1 | 1) => void;
+  onFinishToPodium: () => void;
+  onOpenResultsFromPodium: () => void;
+  onReopenPodium: () => void;
   onBindingsChanged: (bindings: KeyBindings) => void;
   onGamepadSettingsChanged: (settings: GamepadSettings) => void;
   onDrivingAssistChanged: (level: DrivingAssistLevel) => void;
   onAudioVolumesChanged: (volumes: AudioVolumeSettings) => void;
   onTestAudio: () => void;
+  onTestRadioAudio: () => void;
   onTestRumble: () => void;
   onPauseStateChanged: (paused: boolean) => void;
   isSettingsShortcutAllowed: () => boolean;
@@ -96,6 +135,9 @@ export interface HudCallbacks {
 
 export class HudController {
   private readonly hudRoot = document.getElementById('hud')!;
+  private readonly hudTopLeftEl = this.hudRoot.querySelector('.hud-top-left') as HTMLElement;
+  private readonly hudTopRightEl = this.hudRoot.querySelector('.hud-top-right') as HTMLElement;
+  private readonly hudBottomCenterEl = this.hudRoot.querySelector('.hud-bottom-center') as HTMLElement;
   private readonly lapEl = document.getElementById('hud-lap')!;
   private readonly currentLapEl = document.getElementById('hud-current-lap')!;
   private readonly hudLapInvalidEl = document.getElementById('hud-lap-invalid')!;
@@ -106,6 +148,7 @@ export class HudController {
   private readonly s2El = document.getElementById('hud-s2')!;
   private readonly s3El = document.getElementById('hud-s3')!;
   private readonly surfaceEl = document.getElementById('hud-surface')!;
+  private readonly ttWeatherEl = document.getElementById('hud-tt-weather')!;
   private readonly circuitTitleEl = document.getElementById('hud-circuit-title')!;
   private readonly teamPillEl = document.getElementById('hud-team-pill')!;
 
@@ -125,6 +168,7 @@ export class HudController {
   private readonly rcSessionEl = document.getElementById('hud-rc-session')!;
   private readonly rcPosEl = document.getElementById('hud-rc-pos')!;
   private readonly rcFlagEl = document.getElementById('hud-rc-flag')!;
+  private readonly rcWeatherEl = document.getElementById('hud-rc-weather')!;
   private readonly rcBlueFlagEl = document.getElementById('hud-rc-blue')!;
   private readonly rcDrsEl = document.getElementById('hud-rc-drs')!;
   private readonly rcTowEl = document.getElementById('hud-rc-tow')!;
@@ -156,6 +200,16 @@ export class HudController {
   private readonly pitStepEls: HTMLElement[] = [1, 2, 3, 4].map(
     (n) => document.getElementById(`pit-step-${n}`)!
   );
+  private readonly pitQteEl = document.getElementById('hud-pit-qte')!;
+  private readonly pitQteTitleEl = document.getElementById('hud-pit-qte-title')!;
+  private readonly pitQteSubEl = document.getElementById('hud-pit-qte-sub')!;
+  private readonly pitQteSeqEl = document.getElementById('hud-pit-qte-seq')!;
+  private readonly pitQteTimingEl = document.getElementById('hud-pit-qte-timing')!;
+  private readonly pitQteGreenEl = document.getElementById('hud-pit-qte-green')!;
+  private readonly pitQtePerfectEl = document.getElementById('hud-pit-qte-perfect')!;
+  private readonly pitQteCursorEl = document.getElementById('hud-pit-qte-cursor')!;
+  private readonly pitQteHintEl = document.getElementById('hud-pit-qte-hint')!;
+  private readonly pitQteFeedbackEl = document.getElementById('hud-pit-qte-feedback')!;
   private readonly pitControlsEl = document.getElementById('hud-pit-controls')!;
   private readonly pitMandatoryEl = document.getElementById('hud-pit-mandatory')!;
   private readonly btnPitBox = document.getElementById('btn-pit-box')!;
@@ -163,6 +217,25 @@ export class HudController {
   private readonly pitTireBtns = Array.from(
     document.querySelectorAll<HTMLButtonElement>('#hud-pit-controls .pit-tire-btn')
   );
+  private readonly pitStrategyEl = document.getElementById('hud-pit-strategy')!;
+  private readonly pitStratHeadEl = document.getElementById('hud-pit-strat-head')!;
+  private readonly pitStratContextEl = document.getElementById('hud-pit-strat-context')!;
+  private readonly btnPitStrat1 = document.getElementById('btn-pit-strat-1') as HTMLButtonElement;
+  private readonly btnPitStrat2 = document.getElementById('btn-pit-strat-2') as HTMLButtonElement;
+
+  // 완주 후 관전 선택 바 & 3D 포디움 오버레이
+  private readonly postRaceBarEl = document.getElementById('hud-post-race-bar')!;
+  private readonly postRaceTitleEl = document.getElementById('hud-post-race-title')!;
+  private readonly postRaceProgressEl = document.getElementById('hud-post-race-progress')!;
+  private readonly spectateTargetEl = document.getElementById('hud-spectate-target')!;
+  private readonly btnSpectatePrev = document.getElementById('btn-spectate-prev')!;
+  private readonly btnSpectateNext = document.getElementById('btn-spectate-next')!;
+  private readonly btnPostRaceFinish = document.getElementById('btn-post-race-finish')!;
+
+  private readonly podiumOverlayEl = document.getElementById('hud-podium-overlay')!;
+  private readonly podiumCircuitTitleEl = document.getElementById('podium-circuit-title')!;
+  private readonly podiumCardsEl = document.getElementById('hud-podium-cards')!;
+  private readonly btnPodiumResults = document.getElementById('btn-podium-results')!;
 
   // Qualifying / Race Summary Modal
   private readonly summaryModal = document.getElementById('race-summary-modal')!;
@@ -173,6 +246,7 @@ export class HudController {
   private readonly summaryFlChipEl = document.getElementById('summary-fl-chip')!;
   private readonly summaryTbodyEl = document.getElementById('summary-tbody')!;
   private readonly btnSummaryLobby = document.getElementById('btn-summary-lobby')!;
+  private readonly btnSummaryPodium = document.getElementById('btn-summary-podium')!;
   private readonly btnSummaryPrimary = document.getElementById('btn-summary-primary')!;
 
   private readonly btnCam = document.getElementById('btn-cam')!;
@@ -219,6 +293,8 @@ export class HudController {
   private readonly panelAudio = document.getElementById('settings-panel-audio')!;
   private readonly btnAudioMuteToggle = document.getElementById('btn-audio-mute-toggle')!;
   private readonly btnAudioTest = document.getElementById('btn-audio-test')!;
+  private readonly btnAudioRadioToggle = document.getElementById('btn-audio-radio-toggle')!;
+  private readonly btnAudioRadioTest = document.getElementById('btn-audio-radio-test')!;
   private readonly audioMasterInput = document.getElementById('audio-master') as HTMLInputElement;
   private readonly audioMasterValEl = document.getElementById('audio-master-val')!;
   private readonly audioEngineInput = document.getElementById('audio-engine') as HTMLInputElement;
@@ -332,10 +408,18 @@ export class HudController {
     });
     this.btnSkipQuali.addEventListener('click', callbacks.onSkipQualifying);
     this.btnPitBox.addEventListener('click', callbacks.onTogglePitRequest);
+    this.btnPitStrat1.addEventListener('click', () => callbacks.onSelectPitStrategy(1));
+    this.btnPitStrat2.addEventListener('click', () => callbacks.onSelectPitStrategy(2));
     for (const btn of this.pitTireBtns) {
       btn.addEventListener('click', () => {
         const tire = btn.dataset.pitTire as TireCompound | undefined;
-        if (tire === 'soft' || tire === 'medium' || tire === 'hard') {
+        if (
+          tire === 'soft' ||
+          tire === 'medium' ||
+          tire === 'hard' ||
+          tire === 'intermediate' ||
+          tire === 'wet'
+        ) {
           callbacks.onSelectNextPitCompound(tire);
         }
       });
@@ -344,6 +428,14 @@ export class HudController {
       this.hideSummaryModal();
       callbacks.onReturnToLobby();
     });
+    this.btnSummaryPodium.addEventListener('click', () => {
+      this.hideSummaryModal();
+      callbacks.onReopenPodium();
+    });
+    this.btnSpectatePrev.addEventListener('click', () => callbacks.onSpectateCycle(-1));
+    this.btnSpectateNext.addEventListener('click', () => callbacks.onSpectateCycle(1));
+    this.btnPostRaceFinish.addEventListener('click', () => callbacks.onFinishToPodium());
+    this.btnPodiumResults.addEventListener('click', () => callbacks.onOpenResultsFromPodium());
     this.btnSummaryPrimary.addEventListener('click', () => {
       const phase = this.lastSummaryPhase;
       this.hideSummaryModal();
@@ -394,9 +486,17 @@ export class HudController {
     this.btnAudioTest.addEventListener('click', () => {
       this.callbacks.onTestAudio();
     });
+    this.btnAudioRadioToggle.addEventListener('click', () => {
+      this.audioVolumes.radioVoice = !this.audioVolumes.radioVoice;
+      this.refreshAudioControlsDisplay();
+      this.callbacks.onAudioVolumesChanged({ ...this.audioVolumes });
+    });
+    this.btnAudioRadioTest.addEventListener('click', () => {
+      this.callbacks.onTestRadioAudio();
+    });
     const bindAudioSlider = (
       inputEl: HTMLInputElement,
-      key: keyof AudioVolumeSettings
+      key: 'master' | 'engine' | 'sfx'
     ): void => {
       inputEl.addEventListener('input', () => {
         this.audioVolumes[key] = Number(inputEl.value);
@@ -698,7 +798,7 @@ export class HudController {
     this.setSettingsTab(next);
   }
 
-  /** 오디오 탭 내 슬라이더 값 및 퍼센트 표시를 최신 상태로 동기화한다. */
+  /** 오디오 탭 내 슬라이더 값 및 라디오 음성 토글 표시를 최신 상태로 동기화한다. */
   private refreshAudioControlsDisplay(): void {
     this.audioMasterInput.value = this.audioVolumes.master.toFixed(2);
     this.audioMasterValEl.textContent = `${Math.round(this.audioVolumes.master * 100)}%`;
@@ -708,6 +808,9 @@ export class HudController {
 
     this.audioSfxInput.value = this.audioVolumes.sfx.toFixed(2);
     this.audioSfxValEl.textContent = `${Math.round(this.audioVolumes.sfx * 100)}%`;
+
+    this.btnAudioRadioToggle.textContent = this.audioVolumes.radioVoice ? '음성 ON' : '음성 OFF';
+    this.btnAudioRadioToggle.classList.toggle('active', this.audioVolumes.radioVoice);
   }
 
   /** 설정 모달 내 연결된 컨트롤러 상태 배지를 갱신한다. */
@@ -1274,6 +1377,10 @@ export class HudController {
     this.surfaceEl.textContent = surf.text;
     this.surfaceEl.className = `surface-badge ${surf.cls}`;
 
+    const wBadge = formatWeatherBadge(snapshot.weather);
+    this.ttWeatherEl.textContent = wBadge.label;
+    this.ttWeatherEl.className = `weather-badge ${wBadge.cls}`;
+
     this.cameraBadgeEl.textContent = `CAM: ${cameraMode === 'TOP' ? 'TOP VIEW' : cameraMode === 'TCAM' ? 'T-CAM' : 'CHASE'}`;
     this.inputBadgeEl.textContent = activeDevice === 'gamepad' ? 'GAMEPAD' : 'KEYBOARD';
     this.inputBadgeEl.classList.toggle('gamepad-active', activeDevice === 'gamepad');
@@ -1312,12 +1419,23 @@ export class HudController {
     } else {
       this.hudTtAlertEl.className = 'tt-alert hidden';
     }
+    const isPodium = snapshot.phase === 'PODIUM';
+    const isSpectate = snapshot.phase === 'POST_RACE_SPECTATE';
+    this.hudTopLeftEl.classList.toggle('hidden', isPodium);
+    this.hudTopRightEl.classList.toggle('hidden', isPodium);
+    this.hudBottomCenterEl.classList.toggle('hidden', isPodium || isSpectate);
+
     this.raceControlEl.classList.toggle(
       'hidden',
-      !isQuick || snapshot.phase === 'QUALI_RESULTS' || snapshot.phase === 'RACE_RESULTS'
+      !isQuick ||
+        snapshot.phase === 'QUALI_RESULTS' ||
+        snapshot.phase === 'PODIUM' ||
+        snapshot.phase === 'RACE_RESULTS'
     );
 
-    const showTower = isQuick && (snapshot.phase === 'GRID_LIGHTS' || snapshot.phase === 'RACING');
+    const showTower =
+      isQuick &&
+      (snapshot.phase === 'GRID_LIGHTS' || snapshot.phase === 'RACING' || isSpectate);
     this.timingTowerEl.classList.toggle('hidden', !showTower);
     if (showTower) {
       if (this.towerTick % 6 === 0) {
@@ -1353,10 +1471,20 @@ export class HudController {
       const compShort = TIRE_COMPOUND_SPECS[car.tireCompound].short;
       const baseTireText = `[${compShort}] TIRE ${tirePct}%`;
       const stateTag =
-        car.tireDirt >= 0.25 ? ' · DIRTY' : tirePct <= 30 ? ' · CLIFF' : '';
+        car.aquaplaning >= 0.25
+          ? ' · AQUA'
+          : car.tireDirt >= 0.25
+            ? ' · DIRTY'
+            : tirePct <= 30
+              ? ' · CLIFF'
+              : '';
       this.tireLifeEl.textContent = `${baseTireText}${stateTag}`;
       this.tireLifeEl.className = `qt-pill${
-        tirePct <= 30 ? ' danger' : tirePct <= 60 || car.tireDirt >= 0.25 ? ' warn' : ''
+        tirePct <= 30 || car.aquaplaning >= 0.25
+          ? ' danger'
+          : tirePct <= 60 || car.tireDirt >= 0.25
+            ? ' warn'
+            : ''
       }`;
 
       const dmgPct = Math.round((car.frontWingDamage / 0.4) * 100);
@@ -1420,8 +1548,58 @@ export class HudController {
       for (const btn of this.pitTireBtns) {
         btn.classList.toggle('active', btn.dataset.pitTire === pit.nextCompound);
       }
+
+      const strat = snapshot.pitStrategy;
+      const showStrat = Boolean(strat.options && !inPit && snapshot.raceLaps >= 2);
+      this.pitStrategyEl.classList.toggle('hidden', !showStrat);
+      if (showStrat && strat.options) {
+        const [opt1, opt2] = strat.options;
+        const k1 = formatKeyCode(this.bindings.strategy1);
+        const k2 = formatKeyCode(this.bindings.strategy2);
+        const s1 = TIRE_COMPOUND_SPECS[opt1.compound].short;
+        const s2 = TIRE_COMPOUND_SPECS[opt2.compound].short;
+        const isUrgent = strat.triggerReason !== 'initial';
+
+        this.pitStratHeadEl.textContent = strat.manualOverride
+          ? '수동 제어 (MANUAL)'
+          : strat.selectedId !== null
+            ? `PLAN ${strat.selectedId === 1 ? 'A' : 'B'} 예약됨${strat.customTireOverride ? ' · 타이어 변경' : ''}`
+            : isUrgent
+              ? '긴급 전략 제안'
+              : '팀 전략 제안';
+        this.pitStratHeadEl.className = `pit-strat-head${strat.manualOverride ? ' manual' : ''}`;
+
+        if (strat.contextSummary) {
+          this.pitStratContextEl.textContent = strat.contextSummary;
+          this.pitStratContextEl.classList.remove('hidden');
+        } else {
+          this.pitStratContextEl.classList.add('hidden');
+        }
+
+        this.btnPitStrat1.textContent = `[${k1}] A · L${opt1.targetLap} ${s1} (${opt1.label})`;
+        this.btnPitStrat1.className = `pit-strat-btn${strat.selectedId === 1 ? ' selected' : ''}${isUrgent ? ' urgent' : ''}`;
+
+        this.btnPitStrat2.textContent = `[${k2}] B · L${opt2.targetLap} ${s2} (${opt2.label})`;
+        this.btnPitStrat2.className = `pit-strat-btn${strat.selectedId === 2 ? ' selected' : ''}${isUrgent ? ' urgent' : ''}`;
+      }
     }
     this.updatePitOverlay(snapshot);
+
+    // 완주 후 관전/종료 선택 바 & 3D 포디움 오버레이 갱신
+    this.postRaceBarEl.classList.toggle('hidden', !isSpectate);
+    if (isSpectate) {
+      this.postRaceTitleEl.textContent = `P${snapshot.player.position} 완주!`;
+      this.postRaceProgressEl.textContent = `완주 ${snapshot.finishedCount} / ${snapshot.activeRacersCount}`;
+      const targetRacer =
+        snapshot.racers.find((r) => r.id === snapshot.spectateRacerId) ?? snapshot.player;
+      this.spectateTargetEl.textContent = `관전: P${targetRacer.position} ${targetRacer.driver.code}`;
+    }
+
+    this.podiumOverlayEl.classList.toggle('hidden', !isPodium);
+    if (isPodium) {
+      this.podiumCircuitTitleEl.textContent = this.circuitShortName;
+      this.renderPodiumCards(snapshot);
+    }
 
     // Qualifying / Race Results Summary Modal
     if (snapshot.phase === 'QUALI_RESULTS' || snapshot.phase === 'RACE_RESULTS') {
@@ -1444,6 +1622,7 @@ export class HudController {
     const show =
       radio !== null &&
       snapshot.phase !== 'QUALI_RESULTS' &&
+      snapshot.phase !== 'PODIUM' &&
       snapshot.phase !== 'RACE_RESULTS';
     if (!show || !radio) {
       this.teamRadioEl.className = 'team-radio-card hidden';
@@ -1576,25 +1755,31 @@ export class HudController {
     });
 
     if (pit.stage === 'ENTERING') {
-      this.pitStageEl.textContent =
-        pit.trafficHoldReason === 'AHEAD_CAR'
+      this.pitQteEl.classList.add('hidden');
+      this.pitStageEl.textContent = pit.unscheduled
+        ? 'UNSCHEDULED PIT ENTRY!'
+        : pit.trafficHoldReason === 'AHEAD_CAR'
           ? 'PIT ENTRY · TRAFFIC HOLD'
           : 'PIT LANE ENTRY · 80 KM/H';
       this.pitTimerEl.textContent = `${Math.round(pit.speedMps * 3.6)} KM/H`;
       const pct = Math.max(5, Math.min(25, ((pit.sPos + 255) / 70) * 25));
       this.pitBarEl.style.width = `${pct.toFixed(0)}%`;
-      this.pitDescEl.textContent =
-        pit.trafficHoldReason === 'AHEAD_CAR'
+      this.pitDescEl.textContent = pit.unscheduled
+        ? `미예약 피트 진입! 크루 긴급 출동 지연 (+${pit.crewDelaySec.toFixed(1)}s)`
+        : pit.trafficHoldReason === 'AHEAD_CAR'
           ? '앞차 피트 진입 대기 · 안전 간격 유지 중'
           : '피트레인 진입 중 · 80 km/h 속도 리미터 자동 제어';
     } else if (pit.stage === 'STOPPING') {
+      this.pitQteEl.classList.add('hidden');
       const remToBox = Math.max(0, pit.pitBoxS - pit.sPos);
       this.pitStageEl.textContent =
         pit.trafficHoldReason === 'DOUBLE_STACK'
           ? 'DOUBLE STACK · BOX WAIT'
           : pit.trafficHoldReason === 'AHEAD_CAR'
             ? 'PIT LANE · TRAFFIC WAIT'
-            : 'APPROACHING TEAM PIT BOX';
+            : pit.unscheduled
+              ? 'UNSCHEDULED · BOX APPROACH'
+              : 'APPROACHING TEAM PIT BOX';
       this.pitTimerEl.textContent = `${remToBox.toFixed(0)}m`;
       const span = Math.max(15, pit.pitBoxS + 185);
       const pct = 25 + Math.max(0, Math.min(25, ((pit.sPos + 185) / span) * 25));
@@ -1604,27 +1789,53 @@ export class HudController {
           ? '동료 차량 피트박스 작업 중 · 더블 스택 대기'
           : pit.trafficHoldReason === 'AHEAD_CAR'
             ? '전방 피트 차량 정체 · 감속 대기 중'
-            : '소속 팀 피트박스 정차 위치로 진입 중...';
+            : pit.unscheduled
+              ? '팀원 미배치 상태 · 정차 후 긴급 출동 QTE 시작!'
+              : '소속 팀 피트박스 정차 위치로 진입 중...';
     } else if (pit.stage === 'SERVICING') {
       const holdRelease = pit.trafficHoldReason === 'RELEASE_TRAFFIC';
+      const inPreWait = pit.serviceTimer < pit.preWorkDuration;
+      const remPre = Math.max(0, pit.preWorkDuration - pit.serviceTimer);
+
       this.pitStageEl.textContent = holdRelease
         ? 'HOLD FOR TRAFFIC · 출발 대기'
-        : pit.repairWing
-          ? 'SERVICING · 타이어 교체 + 윙 수리'
-          : `SERVICING · ${pit.nextCompound.toUpperCase()} 타이어 교체`;
-      this.pitTimerEl.textContent = `${pit.serviceTimer.toFixed(1)}s`;
-      const u = Math.min(1, pit.serviceTimer / Math.max(0.5, pit.serviceDuration));
-      this.pitBarEl.style.width = `${(50 + u * 35).toFixed(0)}%`;
-      this.pitDescEl.textContent = holdRelease
-        ? '패스트 레인 통과 차량 감지 · 안전 릴리즈 대기 중!'
-        : u < 0.2
-          ? '잭업(Jack-up) · 크루 작업 위치 정렬'
-          : u < 0.5
-            ? '휠건 작동 · 기존 타이어 탈거 중'
-            : u < 0.85
-              ? `신규 ${pit.nextCompound.toUpperCase()} 타이어 장착 완료`
-              : '잭 다운 · 출발 신호 대기 (GREEN LIGHT!)';
+        : inPreWait
+          ? pit.servedPenaltySec > 0
+            ? `PENALTY SERVE · ${pit.servedPenaltySec.toFixed(0)}s 정차 소화`
+            : 'UNSCHEDULED PIT · 크루 지각 출동'
+          : pit.repairWing
+            ? 'SERVICING · 타이어 교체 + 윙 수리'
+            : `SERVICING · ${pit.nextCompound.toUpperCase()} 타이어 교체`;
+      this.pitTimerEl.textContent = inPreWait
+        ? `-${remPre.toFixed(1)}s`
+        : `${pit.serviceTimer.toFixed(1)}s`;
+      const totalBar = Math.max(0.5, pit.serviceDuration);
+      const uAll = Math.min(1, pit.serviceTimer / totalBar);
+      this.pitBarEl.style.width = `${(50 + uAll * 35).toFixed(0)}%`;
+
+      if (holdRelease) {
+        this.pitDescEl.textContent = '패스트 레인 통과 차량 감지 · 안전 릴리즈 대기 중!';
+      } else if (inPreWait) {
+        this.pitDescEl.textContent =
+          pit.servedPenaltySec > 0
+            ? `FIA 규정: 카운트다운 종료 전 차체 접촉 금지 (QTE로 작업 대비)`
+            : `팀원 개러지 출동 중 (+${remPre.toFixed(1)}s) · QTE 입력으로 가속!`;
+      } else {
+        const workDur = Math.max(0.5, pit.serviceDuration - pit.preWorkDuration);
+        const uWork = Math.min(1, Math.max(0, pit.serviceTimer - pit.preWorkDuration) / workDur);
+        this.pitDescEl.textContent =
+          uWork < 0.2
+            ? '잭업(Jack-up) · 크루 작업 위치 정렬'
+            : uWork < 0.5
+              ? '휠건 작동 · 기존 타이어 탈거 중'
+              : uWork < 0.85
+                ? `신규 ${pit.nextCompound.toUpperCase()} 타이어 장착 완료`
+                : '잭 다운 · 출발 신호 대기 (GREEN LIGHT!)';
+      }
+
+      this.renderPitQtePanel(snapshot);
     } else {
+      this.pitQteEl.classList.add('hidden');
       this.pitStageEl.textContent =
         pit.trafficHoldReason === 'AHEAD_CAR'
           ? 'PIT EXIT · TRAFFIC WAIT'
@@ -1637,6 +1848,72 @@ export class HudController {
         pit.trafficHoldReason === 'AHEAD_CAR'
           ? '전방 피트 탈출 차량 대기 · 간격 조절 중'
           : '패스트 레인 합류 후 본선 트랙 복귀 중';
+    }
+  }
+
+  /** 피트스톱 2단계 QTE(1단계 방향 시퀀스 + 2단계 타이밍 바) UI를 갱신한다. */
+  private renderPitQtePanel(snapshot: SessionSnapshot): void {
+    const pit = snapshot.player.pit;
+    const qte = pit.qte;
+    if (!qte.active) {
+      this.pitQteEl.classList.add('hidden');
+      return;
+    }
+
+    this.pitQteEl.classList.remove('hidden');
+    const reasonLabel =
+      qte.reason === 'BOTH'
+        ? '미예약 + 페널티 QTE'
+        : qte.reason === 'PENALTY'
+          ? '페널티 정차 QTE'
+          : '미예약 긴급 QTE';
+    this.pitQteTitleEl.textContent = `${reasonLabel} · Lv.${qte.difficultyTier}`;
+    const remPre = Math.max(0, pit.preWorkDuration - pit.serviceTimer);
+    this.pitQteSubEl.textContent =
+      remPre > 0.05 ? `대기 -${remPre.toFixed(1)}s` : '작업 개시!';
+
+    const dirLabelMap: Record<'UP' | 'DOWN' | 'LEFT' | 'RIGHT', string> = {
+      UP: '↑ W',
+      DOWN: '↓ S',
+      LEFT: '← A',
+      RIGHT: '→ D',
+    };
+    this.pitQteSeqEl.replaceChildren();
+    qte.sequence.forEach((dir, idx) => {
+      const chip = document.createElement('span');
+      const isDone = qte.seqCompleted || idx < qte.seqIndex;
+      const isCur = qte.stage === 'SEQUENCE' && idx === qte.seqIndex;
+      const isErr = isCur && qte.seqLockoutTimer > 0;
+      chip.className = `pit-qte-key${isDone ? ' done' : isErr ? ' error' : isCur ? ' current' : ''}`;
+      chip.textContent = dirLabelMap[dir];
+      this.pitQteSeqEl.appendChild(chip);
+    });
+
+    const showTiming = qte.stage === 'TIMING' || qte.timingResult !== 'NONE';
+    this.pitQteTimingEl.classList.toggle('hidden', !showTiming);
+    if (showTiming) {
+      const gLeft = Math.max(0, qte.greenStart01 * 100);
+      const gWidth = Math.max(2, (qte.greenEnd01 - qte.greenStart01) * 100);
+      const pLeft = Math.max(0, qte.perfectStart01 * 100);
+      const pWidth = Math.max(1, (qte.perfectEnd01 - qte.perfectStart01) * 100);
+      const cursorPct = Math.max(0, Math.min(100, qte.timingCursor01 * 100));
+
+      this.pitQteGreenEl.style.left = `${gLeft.toFixed(1)}%`;
+      this.pitQteGreenEl.style.width = `${gWidth.toFixed(1)}%`;
+      this.pitQtePerfectEl.style.left = `${pLeft.toFixed(1)}%`;
+      this.pitQtePerfectEl.style.width = `${pWidth.toFixed(1)}%`;
+      this.pitQteCursorEl.style.left = `${cursorPct.toFixed(1)}%`;
+      this.pitQteHintEl.textContent =
+        remPre > 1.55
+          ? `카운트다운 대기 (-${remPre.toFixed(1)}s) · 미리 누르면 반칙!`
+          : '[SPACE / 패드 A] 그린 존에 맞춰 작업 개시!';
+    }
+
+    if (qte.feedbackText) {
+      this.pitQteFeedbackEl.className = `pit-qte-feedback ${qte.feedbackTone}`;
+      this.pitQteFeedbackEl.textContent = qte.feedbackText;
+    } else {
+      this.pitQteFeedbackEl.className = 'pit-qte-feedback hidden';
     }
   }
 
@@ -1742,6 +2019,35 @@ export class HudController {
     }
   }
 
+  /** 3D 포디움 화면 상에 2위-1위-3위 시상대 카드를 렌더링한다. */
+  private renderPodiumCards(snapshot: SessionSnapshot): void {
+    const entries = snapshot.podiumEntries;
+    const ordered = [entries[1], entries[0], entries[2]].filter(
+      (e): e is NonNullable<typeof e> => Boolean(e)
+    );
+    this.podiumCardsEl.innerHTML = '';
+    for (const e of ordered) {
+      const card = document.createElement('div');
+      card.className = `podium-card pos-${e.position}${e.isPlayer ? ' is-player' : ''}`;
+      card.style.borderTop = `3px solid ${e.primaryColor}`;
+
+      const rank = document.createElement('span');
+      rank.className = 'podium-card-rank';
+      rank.textContent = e.position === 1 ? '🥇 P1 WINNER' : e.position === 2 ? '🥈 P2' : '🥉 P3';
+
+      const drv = document.createElement('strong');
+      drv.className = 'podium-card-driver';
+      drv.textContent = `#${e.driverNumber} ${e.driverName}`;
+
+      const tm = document.createElement('span');
+      tm.className = 'podium-card-team';
+      tm.textContent = e.teamShortName;
+
+      card.append(rank, drv, tm);
+      this.podiumCardsEl.appendChild(card);
+    }
+  }
+
   private updateRaceControlBanner(snapshot: SessionSnapshot): void {
     const car = snapshot.player.physics.state;
     const isQuali = snapshot.phase === 'QUALIFYING';
@@ -1757,6 +2063,10 @@ export class HudController {
     }
     this.btnSkipQuali.classList.toggle('hidden', !isQuali);
     this.rcBlueFlagEl.classList.toggle('hidden', !snapshot.playerBlueFlag);
+
+    const wInfo = formatWeatherBadge(snapshot.weather);
+    this.rcWeatherEl.textContent = wInfo.label;
+    this.rcWeatherEl.className = `rc-chip rc-weather ${wInfo.cls}`;
 
     this.rcPosEl.classList.toggle('hidden', isQuali);
     if (!isQuali) {
@@ -1775,7 +2085,10 @@ export class HudController {
       this.rcFlagEl.className = 'rc-chip rc-flag-green';
     }
 
-    if (car.drsActive) {
+    if (snapshot.weather.drsDisabledByWeather) {
+      this.rcDrsEl.textContent = 'DRS WET';
+      this.rcDrsEl.className = 'rc-chip rc-drs wet-off';
+    } else if (car.drsActive) {
       this.rcDrsEl.textContent = 'DRS OPEN';
       this.rcDrsEl.className = 'rc-chip rc-drs open';
     } else if (car.drsArmed) {
@@ -1900,6 +2213,7 @@ export class HudController {
     }
     this.summaryColTimeEl.textContent = isQuali ? 'QUALI TIME' : 'GAP / TIME';
     this.summaryColBestEl.classList.toggle('hidden', isQuali);
+    this.btnSummaryPodium.classList.toggle('hidden', isQuali);
     if (isQuali) {
       this.btnSummaryPrimary.textContent =
         isFull && snapshot.playerCanAdvanceQuali && snapshot.qualiRound < 3

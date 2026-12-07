@@ -6,6 +6,8 @@ import type { TrackEnvironmentTheme, TrackSample } from '../track/types';
 export interface EnvironmentVisuals {
   group: THREE.Group;
   update: (dt: number) => void;
+  /** 운량(0~1)과 강우 강도(0~1)에 맞춰 하늘·태양·구름 색조 및 이동 속도를 갱신한다. */
+  setWeather: (cloudCover: number, rainIntensity: number) => void;
   dispose: () => void;
 }
 
@@ -145,8 +147,29 @@ export function buildTrackEnvironment(track: TrackSpline): EnvironmentVisuals {
   const cloudSpan = Math.max(1950, bounds.boundRadius * 1.55);
 
   // 1. 그라데이션 스카이 돔, 태양, 이동하는 구름 (서킷 크기에 비례 확장)
-  addSkyDomeAndSun(group, bounds.centerX, bounds.centerZ, bounds.minY, skyRadius, theme);
-  const clouds = addDriftingClouds(group, bounds.centerX, bounds.centerZ, cloudSpan, bounds.maxY);
+  const { skyMat, sunMesh } = addSkyDomeAndSun(
+    group,
+    bounds.centerX,
+    bounds.centerZ,
+    bounds.minY,
+    skyRadius,
+    theme
+  );
+  const { clouds, cloudMat } = addDriftingClouds(
+    group,
+    bounds.centerX,
+    bounds.centerZ,
+    cloudSpan,
+    bounds.maxY
+  );
+  let cloudSpeedMult = 1.0;
+
+  const skyDryTint = new THREE.Color(0xffffff);
+  const skyCloudyTint = new THREE.Color(0x94a3b8);
+  const skyStormTint = new THREE.Color(0x475569);
+  const cloudDryColor = new THREE.Color(0xf8fafc);
+  const cloudOvercastColor = new THREE.Color(0x64748b);
+  const cloudStormColor = new THREE.Color(0x283548);
 
   // 2. 테마별 지형(산/언덕/강), 섹터 관중석, 스폰서 브리지, 수목 배치
   if (theme === 'spa') {
@@ -172,12 +195,29 @@ export function buildTrackEnvironment(track: TrackSpline): EnvironmentVisuals {
     group,
     update: (dt: number) => {
       for (const c of clouds) {
-        c.mesh.position.x += c.speed * dt;
+        c.mesh.position.x += c.speed * cloudSpeedMult * dt;
         if (c.mesh.position.x > bounds.centerX + cloudSpan) {
           c.mesh.position.x = bounds.centerX - cloudSpan;
           c.mesh.position.z = c.baseZ;
         }
       }
+    },
+    setWeather: (cloudCover: number, rainIntensity: number) => {
+      const c = Math.max(0, Math.min(1, cloudCover));
+      const r = Math.max(0, Math.min(1, rainIntensity));
+      if (r > 0.05) {
+        skyMat.color.copy(skyCloudyTint).lerp(skyStormTint, r);
+      } else {
+        skyMat.color.copy(skyDryTint).lerp(skyCloudyTint, c);
+      }
+      sunMesh.visible = c < 0.72;
+      if (r > 0.05) {
+        cloudMat.color.copy(cloudOvercastColor).lerp(cloudStormColor, r);
+      } else {
+        cloudMat.color.copy(cloudDryColor).lerp(cloudOvercastColor, c);
+      }
+      cloudMat.emissiveIntensity = 0.35 * (1 - c * 0.88);
+      cloudSpeedMult = 1 + r * 1.45;
     },
     dispose: () => {
       disposeEnvGroup(group);
@@ -194,7 +234,7 @@ function addSkyDomeAndSun(
   minY: number,
   skyRadius: number,
   theme: TrackEnvironmentTheme
-): void {
+): { skyMat: THREE.MeshBasicMaterial; sunMesh: THREE.Mesh } {
   const skyGeo = new THREE.SphereGeometry(skyRadius, 24, 16);
   const posAttr = skyGeo.getAttribute('position') as THREE.BufferAttribute;
   const colors = new Float32Array(posAttr.count * 3);
@@ -239,6 +279,7 @@ function addSkyDomeAndSun(
   );
   sunMesh.position.set(centerX, minY, centerZ).addScaledVector(sunDir, skyRadius * 0.83);
   group.add(sunMesh);
+  return { skyMat, sunMesh };
 }
 
 function addDriftingClouds(
@@ -247,7 +288,7 @@ function addDriftingClouds(
   centerZ: number,
   cloudSpan: number,
   maxY: number
-): CloudEntry[] {
+): { clouds: CloudEntry[]; cloudMat: THREE.MeshLambertMaterial } {
   const clouds: CloudEntry[] = [];
   const cloudMat = new THREE.MeshLambertMaterial({
     color: 0xf8fafc,
@@ -282,7 +323,7 @@ function addDriftingClouds(
     clouds.push({ mesh: cGroup, speed: 4.5 + (i % 5) * 1.3, baseZ: z });
   }
 
-  return clouds;
+  return { clouds, cloudMat };
 }
 
 function addSanternoRiver(group: THREE.Group): void {

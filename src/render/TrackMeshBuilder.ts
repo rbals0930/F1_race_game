@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { computeTireLifeGrip } from '../physics/CarPhysics';
 import type { RacingLineProfile } from '../track/RacingLineOptimizer';
 import { TrackSpline } from '../track/TrackSpline';
 import type { TeamDef, TrackSample } from '../track/types';
@@ -6,6 +7,7 @@ import type { TeamDef, TrackSample } from '../track/types';
 export interface TeamPitCrewState {
   approach01: number;
   greenLight: boolean;
+  scrambling01?: number;
 }
 
 export interface TrackVisuals {
@@ -15,12 +17,15 @@ export interface TrackVisuals {
   updateBrakingLineColors: (
     carSpeedMps: number,
     tireLife?: number,
-    wingDamage?: number
+    wingDamage?: number,
+    wetGripMult?: number
   ) => void;
   setBrakingLineVisible: (visible: boolean) => void;
   setGantryLights: (litCount: number) => void;
   /** 11개 팀별 피트박스 크루 접근 비율(0=대기, 1=밀착) 및 출발 신호등(초록/빨강)을 갱신한다. */
   setTeamPitCrewStates: (states: readonly TeamPitCrewState[]) => void;
+  /** 노면 젖음도(0.0~1.0)에 맞춰 아스팔트 어두움 및 물기 반사광(Specular)을 보간한다. */
+  setWeather: (wetness: number) => void;
   dispose: () => void;
 }
 
@@ -299,15 +304,21 @@ export function buildTrackVisuals(track: TrackSpline, teams: TeamDef[] = []): Tr
   };
   group.add(buildEmbankment(-1), buildEmbankment(1));
 
-  // 3. Main Asphalt Strip
+  // 3. Main Asphalt Strip (젖은 노면 반사광 표현을 위해 MeshPhongMaterial 사용)
   const asphaltGeo = buildStripGeometry(
     samples,
     (s) => -s.widthLeft,
     (s) => s.widthRight,
     0.04
   );
-  const asphaltMat = new THREE.MeshLambertMaterial({
-    color: 0x262930,
+  const dryAsphaltColor = new THREE.Color(0x262930);
+  const wetAsphaltColor = new THREE.Color(0x11161f);
+  const dryAsphaltSpec = new THREE.Color(0x101318);
+  const wetAsphaltSpec = new THREE.Color(0x7b93ad);
+  const asphaltMat = new THREE.MeshPhongMaterial({
+    color: dryAsphaltColor.clone(),
+    specular: dryAsphaltSpec.clone(),
+    shininess: 6,
     side: THREE.DoubleSide,
   });
   const asphaltMesh = new THREE.Mesh(asphaltGeo, asphaltMat);
@@ -489,15 +500,18 @@ export function buildTrackVisuals(track: TrackSpline, teams: TeamDef[] = []): Tr
   const updateBrakingLineColors = (
     carSpeedMps: number,
     tireLife = 1.0,
-    wingDamage = 0
+    wingDamage = 0,
+    wetGripMult = 1.0
   ): void => {
     const colorAttr = brakingGeo.getAttribute('color') as THREE.BufferAttribute;
     const arr = colorAttr.array as Float32Array;
-    // 퀵 레이스 중 타이어 마모와 프론트윙 손상에 따른 제동·선회 한계 저하를 라인 색상에 실시간 반영
+    // 퀵·풀 레이스 중 타이어 마모·프론트윙 손상·노면 젖음도에 따른 제동 한계 저하를 라인 색상에 실시간 반영
+    const wetScale = Math.max(0.42, Math.min(1.0, wetGripMult));
     const gripScale = Math.max(
-      0.72,
-      (0.8 + 0.2 * Math.max(0, Math.min(1, tireLife))) *
-        (1 - Math.max(0, Math.min(1, wingDamage)) * 0.24)
+      0.42,
+      computeTireLifeGrip(tireLife) *
+        (1 - Math.max(0, Math.min(1, wingDamage)) * 0.24) *
+        wetScale
     );
     const speedLimitScale = Math.sqrt(gripScale);
 
@@ -550,6 +564,12 @@ export function buildTrackVisuals(track: TrackSpline, teams: TeamDef[] = []): Tr
       }
     },
     setTeamPitCrewStates: pitCrewCtrl.setStates,
+    setWeather: (wetness: number) => {
+      const w = Math.max(0, Math.min(1, wetness));
+      asphaltMat.color.copy(dryAsphaltColor).lerp(wetAsphaltColor, w);
+      asphaltMat.specular.copy(dryAsphaltSpec).lerp(wetAsphaltSpec, w);
+      asphaltMat.shininess = 6 + w * 72;
+    },
     dispose: () => {
       disposeGroupResources(group);
     },
@@ -881,7 +901,7 @@ function addPitLaneAndGarages(
     new THREE.Mesh(divGeo, new THREE.MeshBasicMaterial({ color: 0xf8fafc, side: THREE.DoubleSide }))
   );
 
-  // 3. 피트 속도 제한(80 km/h) 시작선(-185m) 및 해제선(+25m) 바닥 마킹
+  // 3. 피트 속도 제한(80 km/h) 시작선(-185m) 및 해제선(+25m) 바닥 마킹 + 진입 유도 화살표
   const limitMat = new THREE.MeshBasicMaterial({ color: 0xfacc15, side: THREE.DoubleSide });
   for (const sLine of [WALL_START_S, WALL_END_S]) {
     const p = sampleTrackPoseAtS(track, total + sLine);
@@ -893,6 +913,54 @@ function addPitLaneAndGarages(
     m.rotation.y = p.yaw;
     m.rotation.x = -Math.PI / 2 - p.pitch;
     pitGroup.add(m);
+  }
+
+  // 피트 진입로 바닥 "PIT IN >>>" 유도 화살표 마킹 (브라우저 환경)
+  if (typeof document !== 'undefined') {
+    const arrowCanvas = document.createElement('canvas');
+    arrowCanvas.width = 256;
+    arrowCanvas.height = 128;
+    const actx = arrowCanvas.getContext('2d');
+    if (actx) {
+      actx.clearRect(0, 0, 256, 128);
+      actx.fillStyle = 'rgba(250, 204, 21, 0.92)';
+      actx.font = '900 44px Inter, system-ui, sans-serif';
+      actx.textAlign = 'center';
+      actx.textBaseline = 'middle';
+      actx.fillText('PIT IN', 128, 38);
+      actx.strokeStyle = 'rgba(250, 204, 21, 0.95)';
+      actx.lineWidth = 10;
+      actx.lineCap = 'round';
+      actx.lineJoin = 'round';
+      for (const cx of [74, 128, 182]) {
+        actx.beginPath();
+        actx.moveTo(cx - 18, 78);
+        actx.lineTo(cx + 4, 96);
+        actx.lineTo(cx - 18, 114);
+        actx.stroke();
+      }
+    }
+    const arrowTex = new THREE.CanvasTexture(arrowCanvas);
+    const arrowMat = new THREE.MeshBasicMaterial({
+      map: arrowTex,
+      transparent: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      side: THREE.DoubleSide,
+    });
+    const arrowGeo = new THREE.PlaneGeometry(3.2, 1.8);
+    for (const [idx, sMark] of [-242, -222, -202].entries()) {
+      const p = sampleTrackPoseAtS(track, total + sMark);
+      const latOff = p.widthRight + 1.2 + idx * 1.15;
+      const m = new THREE.Mesh(arrowGeo, arrowMat);
+      m.rotation.order = 'YXZ';
+      m.position.set(p.x + p.rx * latOff, p.y + 0.068, p.z + p.rz * latOff);
+      m.rotation.y = p.yaw;
+      m.rotation.x = -Math.PI / 2 - p.pitch;
+      m.rotation.z = Math.PI;
+      pitGroup.add(m);
+    }
   }
 
   // 4. 본선과 피트레인을 구분하는 콘크리트 피트월 (s = -185m ~ +25m)
@@ -1076,10 +1144,22 @@ function addPitLaneAndGarages(
       for (let i = 0; i < teamControllers.length; i++) {
         const ctrl = teamControllers[i];
         const st = states[i];
+        const sc =
+          st?.scrambling01 !== undefined ? Math.max(0, Math.min(1, st.scrambling01)) : 1;
         const t = st ? Math.max(0, Math.min(1, st.approach01)) : 0;
         for (const cr of ctrl.crews) {
-          cr.mesh.position.x = cr.idleX + (cr.workX - cr.idleX) * t;
-          cr.mesh.position.z = cr.idleZ + (cr.workZ - cr.idleZ) * t;
+          if (sc < 1) {
+            const garageX = -4.15;
+            const garageZ = cr.idleZ * 0.6;
+            cr.mesh.position.x = garageX + (cr.idleX - garageX) * sc;
+            cr.mesh.position.z = garageZ + (cr.idleZ - garageZ) * sc;
+            cr.mesh.position.y =
+              sc > 0.02 && sc < 0.98 ? Math.abs(Math.sin(sc * Math.PI * 7)) * 0.18 : 0;
+          } else {
+            cr.mesh.position.x = cr.idleX + (cr.workX - cr.idleX) * t;
+            cr.mesh.position.z = cr.idleZ + (cr.workZ - cr.idleZ) * t;
+            cr.mesh.position.y = 0;
+          }
         }
         ctrl.lightMat.color.setHex(st?.greenLight ? 0x22c55e : 0xef4444);
       }

@@ -44,7 +44,7 @@ const SURFACE_PRIORITY: Record<SurfaceType, number> = {
   gravel: 3,
 };
 
-export type TireCompound = 'soft' | 'medium' | 'hard';
+export type TireCompound = 'soft' | 'medium' | 'hard' | 'intermediate' | 'wet';
 
 export const TIRE_COMPOUND_SPECS: Record<
   TireCompound,
@@ -53,7 +53,147 @@ export const TIRE_COMPOUND_SPECS: Record<
   soft: { gripMult: 1.045, wearMult: 1.65, label: 'SOFT', short: 'S', color: '#ef4444' },
   medium: { gripMult: 1.0, wearMult: 1.0, label: 'MEDIUM', short: 'M', color: '#facc15' },
   hard: { gripMult: 0.965, wearMult: 0.62, label: 'HARD', short: 'H', color: '#f8fafc' },
+  intermediate: {
+    gripMult: 0.955,
+    wearMult: 1.05,
+    label: 'INTER',
+    short: 'I',
+    color: '#22c55e',
+  },
+  wet: { gripMult: 0.905, wearMult: 0.95, label: 'WET', short: 'W', color: '#3b82f6' },
 };
+
+/** 타이어 내구도(1.0 -> 0.15)에 비례한 그립 배율을 계산한다(30% 미만 절벽 급감 포함). */
+export function computeTireLifeGrip(tireLife: number): number {
+  const life = Math.max(0.15, Math.min(1.0, tireLife));
+  return life >= 0.3
+    ? 0.78 + 0.22 * ((life - 0.3) / 0.7)
+    : 0.78 - 0.2 * Math.pow(Math.min(1, (0.3 - life) / 0.15), 1.4);
+}
+
+/** 노면 젖음도와 타이어 컴파운드 조합에 따른 그립·제동·마모·수막현상 보정 계수 */
+export interface WetTireFactors {
+  gripMult: number;
+  brakeMult: number;
+  tcsMult: number;
+  wearMult: number;
+  aquaplaning: number; // 0..1
+  mismatch: boolean;
+}
+
+/**
+ * 현재 노면 젖음도(0.0~1.0)와 차속에 맞춰 5종 타이어(S/M/H/I/W)의
+ * 실제 접지력·제동력·과열 마모 배율·수막현상 강도를 계산한다.
+ */
+export function computeWetTireFactors(
+  compound: TireCompound,
+  wetness: number,
+  speedMps: number
+): WetTireFactors {
+  const w = Math.max(0, Math.min(1, wetness));
+  const v = Math.max(0, speedMps);
+
+  if (compound === 'soft' || compound === 'medium' || compound === 'hard') {
+    if (w <= 0.001) {
+      return {
+        gripMult: 1.0,
+        brakeMult: 1.0,
+        tcsMult: 1.0,
+        wearMult: 1.0,
+        aquaplaning: 0,
+        mismatch: false,
+      };
+    }
+
+    let gripMult: number;
+    let brakeMult: number;
+    let tcsMult: number;
+    if (w <= 0.18) {
+      gripMult = 1 - w * 0.35;
+      brakeMult = 1 - w * 0.3;
+      tcsMult = 1 - w * 0.28;
+    } else {
+      const u = (w - 0.18) / 0.82;
+      gripMult = Math.max(0.36, 0.937 - 0.577 * Math.pow(u, 0.82));
+      brakeMult = Math.max(0.42, 0.946 - 0.52 * u);
+      tcsMult = Math.max(0.45, 0.95 - 0.5 * u);
+    }
+
+    let aquaplaning = 0;
+    if (w > 0.3 && v > 32) {
+      aquaplaning = Math.min(1, ((w - 0.3) / 0.55) * ((v - 32) / 42));
+      gripMult *= 1 - aquaplaning * 0.22;
+      brakeMult *= 1 - aquaplaning * 0.14;
+    }
+
+    return {
+      gripMult,
+      brakeMult,
+      tcsMult,
+      wearMult: 1.0,
+      aquaplaning,
+      mismatch: w >= 0.25,
+    };
+  }
+
+  if (compound === 'intermediate') {
+    if (w < 0.2) {
+      const dryU = (0.2 - w) / 0.2;
+      return {
+        gripMult: 0.95 - dryU * 0.11,
+        brakeMult: 0.94 - dryU * 0.06,
+        tcsMult: 0.94 - dryU * 0.06,
+        wearMult: 1.0 + dryU * 1.65,
+        aquaplaning: 0,
+        mismatch: w < 0.12,
+      };
+    }
+    if (w <= 0.65) {
+      const midDist = Math.abs(w - 0.42) / 0.23;
+      const grip = 0.97 - midDist * 0.025;
+      return {
+        gripMult: grip,
+        brakeMult: 0.935 - midDist * 0.015,
+        tcsMult: 0.94 - midDist * 0.015,
+        wearMult: 1.0,
+        aquaplaning: 0,
+        mismatch: false,
+      };
+    }
+    const heavyU = (w - 0.65) / 0.35;
+    const aquaplaning = v > 42 ? Math.min(0.65, heavyU * ((v - 42) / 40)) : 0;
+    return {
+      gripMult: Math.max(0.62, (0.94 - heavyU * 0.2) * (1 - aquaplaning * 0.16)),
+      brakeMult: Math.max(0.68, 0.92 - heavyU * 0.16),
+      tcsMult: Math.max(0.7, 0.92 - heavyU * 0.15),
+      wearMult: 1.0,
+      aquaplaning,
+      mismatch: w >= 0.72,
+    };
+  }
+
+  // 풀 웨트(wet) 타이어
+  if (w < 0.6) {
+    const dryU = (0.6 - w) / 0.6;
+    return {
+      gripMult: 0.93 - dryU * 0.17,
+      brakeMult: 0.91 - dryU * 0.12,
+      tcsMult: 0.92 - dryU * 0.1,
+      wearMult: 1.0 + Math.pow(dryU, 1.35) * 2.5,
+      aquaplaning: 0,
+      mismatch: w < 0.3,
+    };
+  }
+  const wetOver = w - 0.6;
+  return {
+    gripMult: 0.93 - wetOver * 0.1,
+    brakeMult: 0.9 - wetOver * 0.08,
+    tcsMult: 0.92 - wetOver * 0.06,
+    wearMult: 1.0,
+    aquaplaning: 0,
+    mismatch: false,
+  };
+}
 
 export interface CarState {
   x: number;
@@ -91,6 +231,8 @@ export interface CarState {
   tireLife: number; // 1.0 -> 0.30 floor (Quick) / 0.15 floor (Full)
   tireDirt: number; // 0..1 (그래블·잔디 이탈 시 일시 타이어 오염도)
   dirtyAir: number; // 0..1 (앞차 후류로 인한 코너 다운포스 손실 강도)
+  trackWetness: number; // 0..1 (현재 노면 젖음도)
+  aquaplaning: number; // 0..1 (수막현상 강도)
   frontWingDamage: number; // 0.0 -> 0.40 cap
   chassisDamage: number; // 0.0 -> 1.0 (Full Race 치명 손상 시 DNF)
   retired: boolean;
@@ -140,6 +282,9 @@ export interface ExternalRaceFactors {
   speedCapMps?: number;
   raceElapsedSec?: number;
   drivingAssist?: DrivingAssistLevel;
+  trackWetness?: number;
+  /** 퀵/풀 레이스에서 피트 진입 램프 우측 차로를 아스팔트·트랙 내로 허용할지 여부 */
+  allowPitEntryLane?: boolean;
 }
 
 export interface StepEvent {
@@ -255,6 +400,8 @@ export class CarPhysics {
       tireLife: 1.0,
       tireDirt: 0,
       dirtyAir: 0,
+      trackWetness: 0,
+      aquaplaning: 0,
       frontWingDamage: 0,
       chassisDamage: 0,
       retired: false,
@@ -334,6 +481,8 @@ export class CarPhysics {
     this.state.tireLife = 1.0;
     this.state.tireDirt = 0;
     this.state.dirtyAir = 0;
+    this.state.trackWetness = 0;
+    this.state.aquaplaning = 0;
     this.state.frontWingDamage = 0;
     this.state.chassisDamage = 0;
     this.state.retired = false;
@@ -448,6 +597,7 @@ export class CarPhysics {
     s.kerbIntensity = 0;
     s.wallImpactIntensity = 0;
     s.drsActive = false;
+    s.aquaplaning = 0;
     s.gear = speedMps < 0.5 ? 1 : speedMps < 18 ? 1 : 2;
     s.throttle = speedMps > 0.5 ? 0.35 : 0;
     s.brake = speedMps < 0.5 ? 0.6 : 0;
@@ -578,6 +728,7 @@ export class CarPhysics {
     const prevRightZ = Math.sin(s.yaw);
     const prevForwardSpeed = s.vx * prevForwardX + s.vz * prevForwardZ;
 
+    const allowPitEntryLane = Boolean(ext?.allowPitEntryLane);
     const preFootprint = this.evaluateFootprint(
       s.x,
       s.z,
@@ -585,7 +736,8 @@ export class CarPhysics {
       prevForwardZ,
       prevRightX,
       prevRightZ,
-      proj
+      proj,
+      allowPitEntryLane
     );
     s.surface = preFootprint.dominantSurface;
     s.inTrackLimits = preFootprint.inTrackLimits;
@@ -612,17 +764,22 @@ export class CarPhysics {
     const surfaceMod = preFootprint;
     const paceMult = ext?.paceMultiplier ?? 1.0;
 
-    // Quick/Full Race Tire Compound, Tire Cliff, Dirty Tires & Front-Wing Damage modifiers
+    // Quick/Full Race Tire Compound, Tire Cliff, Dirty Tires, Wet Track & Front-Wing Damage modifiers
     // 프론트윙 파손은 직선 최고속도를 인위적으로 제한하지 않고 전륜 그립(언더스티어)·코너링 안정성·제동력·타이어 마모 가속으로 반영한다.
+    const wetness = Math.max(0, Math.min(1, ext?.trackWetness ?? 0));
+    s.trackWetness = wetness;
+    const wetFactors = computeWetTireFactors(s.tireCompound, wetness, Math.abs(prevForwardSpeed));
+    s.aquaplaning = wetFactors.aquaplaning;
+
     const compoundSpec = TIRE_COMPOUND_SPECS[s.tireCompound];
-    // 타이어 절벽(Tire Cliff): 30% 이상은 완만(0.86~1.00), 30% 미만 진입 시 비선형 급감(최저 ~0.68)
-    const tireLifeGrip =
-      s.tireLife >= 0.3
-        ? 0.86 + 0.14 * ((s.tireLife - 0.3) / 0.7)
-        : 0.86 - 0.18 * Math.pow(Math.min(1, (0.3 - s.tireLife) / 0.15), 1.45);
+    // 타이어 내구도 비례 그립 감소(100%->30%: 1.00->0.78) + 절벽(30% 미만: 0.78->0.58)
+    const tireLifeGrip = computeTireLifeGrip(s.tireLife);
     const dirtGripMult = 1 - s.tireDirt * 0.14;
     const tireGripFactor =
-      (ext?.enableTireWear ? tireLifeGrip : 1.0) * compoundSpec.gripMult * dirtGripMult;
+      (ext?.enableTireWear ? tireLifeGrip : 1.0) *
+      compoundSpec.gripMult *
+      dirtGripMult *
+      wetFactors.gripMult;
     const frontAeroDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.55 : 1.0;
     const rearStabilityDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.22 : 1.0;
     const brakeDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.16 : 1.0;
@@ -683,7 +840,7 @@ export class CarPhysics {
         this.getGearTopSpeed(s.gear) *
         (s.gear >= 6 ? drsBoostMult * towBoostMult : 1.0) *
         paceMult;
-      const tcsScale = (0.65 + 0.35 * surfaceMod.grip) * tireGripFactor;
+      const tcsScale = (0.65 + 0.35 * surfaceMod.grip) * tireGripFactor * wetFactors.tcsMult;
       const penaltyCap =
         ext?.speedCapMps !== undefined && ext.speedCapMps > 0 ? ext.speedCapMps : Infinity;
       const effGearTop = Math.min(gearTop, penaltyCap);
@@ -707,7 +864,8 @@ export class CarPhysics {
             (0.55 + 0.45 * surfaceMod.grip) *
             this.brakingMult *
             tireGripFactor *
-            brakeDamageMult;
+            brakeDamageMult *
+            wetFactors.brakeMult;
           accelCmd -= input.brake * brakeDecel;
         } else {
           vForward = Math.max(0, vForward);
@@ -724,7 +882,8 @@ export class CarPhysics {
       surfaceMod.dragMult *
       this.aeroDragMult *
       aeroReduction;
-    const rollingDrag = (0.35 + 0.015 * Math.abs(vForward)) * surfaceMod.dragMult;
+    const rollingDrag =
+      (0.35 + (0.015 + wetness * 0.004) * Math.abs(vForward)) * surfaceMod.dragMult;
     const slopeGravity =
       -9.81 *
       proj.slope *
@@ -779,8 +938,9 @@ export class CarPhysics {
       1.12 *
       rearStabilityDamageMult;
     const effectiveIz = CAR_IZ / this.corneringAgility;
-    const bFront = 8.0;
-    const bRear = 9.2;
+    const aquaStiffMult = wetFactors.aquaplaning > 0.15 ? 1 - wetFactors.aquaplaning * 0.24 : 1.0;
+    const bFront = 8.0 * aquaStiffMult;
+    const bRear = 9.2 * aquaStiffMult;
 
     const SUB_STEPS = 8;
     const subDt = dt / SUB_STEPS;
@@ -954,7 +1114,8 @@ export class CarPhysics {
       nForwardZ,
       nRightX,
       nRightZ,
-      postProj
+      postProj,
+      allowPitEntryLane
     );
     s.splineIndex = postProj.sampleIndex;
     s.y = postProj.groundY;
@@ -980,11 +1141,11 @@ export class CarPhysics {
     } else if (s.surface === 'grass' && s.speedMps > 2) {
       s.tireDirt = Math.max(s.tireDirt, Math.min(0.55, s.tireDirt + dt * 0.85));
     } else if (s.tireDirt > 0 && s.speedMps > 3) {
-      const scrubRate = 0.25 + 0.16 * Math.min(1, s.speedMps / 50);
+      const scrubRate = (0.25 + 0.16 * Math.min(1, s.speedMps / 50)) * (1 + wetness * 0.85);
       s.tireDirt = Math.max(0, s.tireDirt - scrubRate * dt);
     }
 
-    // Tire Wear (컴파운드·윙 파손 마모 가속 최대 +50%·더티 에어 마모 +18%·모드별 스케일 적용)
+    // Tire Wear (컴파운드·윙 파손 마모 가속 최대 +50%·더티 에어 마모 +18%·우천 미스매치 과열·모드별 스케일 적용)
     if (ext?.enableTireWear && s.speedMps > 5) {
       const loadFactor =
         0.75 +
@@ -997,6 +1158,7 @@ export class CarPhysics {
         BASE_TIRE_WEAR_RATE *
         this.tireMgmtMult *
         compoundSpec.wearMult *
+        wetFactors.wearMult *
         wearScale *
         loadFactor *
         wingWearMult *
@@ -1192,7 +1354,8 @@ export class CarPhysics {
     fwdZ: number,
     rightX: number,
     rightZ: number,
-    centerProj: TrackProjection
+    centerProj: TrackProjection,
+    allowPitEntryLane = false
   ): {
     grip: number;
     frontGrip: number;
@@ -1237,9 +1400,11 @@ export class CarPhysics {
         Math.abs(fwdX * wp.sample.right.x + fwdZ * wp.sample.right.z) * 0.22;
 
       // FIA 흰선 기준: 타이어 접지면의 안쪽 끝이 트랙 폭(흰선 포함, +0.03m 스플라인 보정)에 걸쳐 있으면 정상
+      // 피트 진입 램프 구간 우측 이탈은 트랙 리미트 위반으로 간주하지 않는다.
+      const pitEntryExtra = allowPitEntryLane ? this.track.getPitEntryExtraWidth(wp.s) : 0;
       const wheelInLimits =
         wp.lateralOffset + wheelLatExtent >= -(wp.sample.widthLeft + 0.03) &&
-        wp.lateralOffset - wheelLatExtent <= wp.sample.widthRight + 0.03;
+        wp.lateralOffset - wheelLatExtent <= wp.sample.widthRight + 0.03 + pitEntryExtra;
       if (wheelInLimits) anyWheelInLimits = true;
     }
 

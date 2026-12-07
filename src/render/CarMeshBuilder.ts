@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 
-export type VisualTireCompound = 'soft' | 'medium' | 'hard';
+export type VisualTireCompound = 'soft' | 'medium' | 'hard' | 'intermediate' | 'wet';
 
 const TIRE_COMPOUND_HEX: Record<VisualTireCompound, number> = {
   soft: 0xef4444,
   medium: 0xfacc15,
   hard: 0xf8fafc,
+  intermediate: 0x22c55e,
+  wet: 0x3b82f6,
 };
 
 export interface CarVisuals {
@@ -16,7 +18,7 @@ export interface CarVisuals {
   setLivery: (primaryHex: string, secondaryHex: string) => void;
   setDrsOpen: (open: boolean) => void;
   setDamage: (level: number) => void;
-  /** 타이어 컴파운드(S/M/H)에 맞춰 4바퀴 사이드월 컬러 링을 갱신한다. */
+  /** 타이어 컴파운드(S/M/H/I/W)에 맞춰 4바퀴 사이드월 컬러 링을 갱신한다. */
   setTireCompound: (compound: VisualTireCompound) => void;
   /** 피트스톱 정차 중 차체 잭업(m) 및 4바퀴 탈거·장착 슬라이드 오프셋(m)을 적용한다. */
   setPitAnimation: (jackLiftM: number, wheelDetachM: number) => void;

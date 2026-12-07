@@ -9,12 +9,14 @@ import { GamepadHaptics } from './input/GamepadHaptics';
 import { GamepadMenuNavigator } from './input/GamepadMenuNavigator';
 import { InputManager } from './input/InputManager';
 import { loadKeyBindings } from './input/KeyBindings';
-import type { TireCompound } from './physics/CarPhysics';
-import { RaceSessionManager } from './race/RaceSessionManager';
+import { computeWetTireFactors, type TireCompound } from './physics/CarPhysics';
+import { RaceSessionManager, type WeatherPreset } from './race/RaceSessionManager';
 import { CameraController, type CameraTargetPose } from './render/CameraController';
 import { buildCarVisuals, type CarVisuals } from './render/CarMeshBuilder';
 import { buildTrackEnvironment } from './render/EnvironmentBuilder';
+import { buildPodiumCeremony } from './render/PodiumCeremony';
 import { buildTrackVisuals } from './render/TrackMeshBuilder';
+import { buildWeatherEffects, type WeatherSprayCarPose } from './render/WeatherEffects';
 import { computeRacingLineProfile } from './track/RacingLineOptimizer';
 import { TrackSpline } from './track/TrackSpline';
 import {
@@ -118,6 +120,14 @@ async function bootstrap(): Promise<void> {
   scene.add(trackVisuals.group);
   trackVisuals.setGantryLights(0);
 
+  const weatherEffects = buildWeatherEffects();
+  scene.add(weatherEffects.group);
+
+  const podiumCeremony = buildPodiumCeremony();
+  podiumCeremony.setTrackAnchor(trackSpline);
+  scene.add(podiumCeremony.group);
+  let podiumStartedForSession = false;
+
   // 22대 로우폴리 F1 차량 메시 풀 (타임 트라이얼 및 22대 퀵 레이스 공용)
   const defaultTeam = teamsData.teams[0];
   trackVisuals.setRacingLineProfile(computeRacingLineProfile(trackSpline, defaultTeam.carStats));
@@ -139,6 +149,14 @@ async function bootstrap(): Promise<void> {
   );
   const cameraController = new CameraController();
 
+  let baseFogColor = new THREE.Color(0xcbe4f7);
+  let baseFogNear = 420;
+  let baseFogFar = 2000;
+  const weatherCloudFogColor = new THREE.Color(0x94a3b8);
+  const weatherStormFogColor = new THREE.Color(0x3b495c);
+  const workingFogColor = new THREE.Color();
+  const workingBgColor = new THREE.Color();
+
   /** 서킷 크기 및 테마에 맞춰 카메라 원거리 클리핑과 씬 안개 범위를 동적으로 조정한다. */
   const applySceneBoundsForTrack = (spline: TrackSpline): void => {
     let minX = Infinity;
@@ -155,15 +173,45 @@ async function bootstrap(): Promise<void> {
     camera.far = Math.max(3200, boundRadius * 4.2);
     camera.updateProjectionMatrix();
 
-    const fogColor = spline.definition.environmentTheme === 'spa' ? 0xcce0f0 : 0xcbe4f7;
-    scene.background = new THREE.Color(fogColor);
-    scene.fog = new THREE.Fog(
-      fogColor,
-      Math.max(420, boundRadius * 0.55),
-      Math.max(2000, boundRadius * 2.55)
-    );
+    const fogHex = spline.definition.environmentTheme === 'spa' ? 0xcce0f0 : 0xcbe4f7;
+    baseFogColor = new THREE.Color(fogHex);
+    baseFogNear = Math.max(420, boundRadius * 0.55);
+    baseFogFar = Math.max(2000, boundRadius * 2.55);
+    scene.background = baseFogColor.clone();
+    scene.fog = new THREE.Fog(fogHex, baseFogNear, baseFogFar);
   };
   applySceneBoundsForTrack(trackSpline);
+
+  /** 운량·강우량·노면 젖음도에 맞춰 3D 조명·안개·하늘·아스팔트 반사광을 실시간 보간한다. */
+  const applySceneWeather = (cloudCover: number, rainIntensity: number, wetness: number): void => {
+    const c = Math.max(0, Math.min(1, cloudCover));
+    const r = Math.max(0, Math.min(1, rainIntensity));
+    const w = Math.max(0, Math.min(1, wetness));
+
+    hemiLight.intensity = 1.2 - c * 0.35 - r * 0.2;
+    sunLight.intensity = 1.5 * Math.max(0.24, 1 - c * 0.52 - r * 0.28);
+
+    if (r > 0.05) {
+      workingFogColor.copy(weatherCloudFogColor).lerp(weatherStormFogColor, r);
+    } else {
+      workingFogColor.copy(baseFogColor).lerp(weatherCloudFogColor, c * 0.85);
+    }
+
+    if (scene.background instanceof THREE.Color) {
+      scene.background.copy(workingFogColor);
+    } else {
+      workingBgColor.copy(workingFogColor);
+      scene.background = workingBgColor;
+    }
+    if (scene.fog instanceof THREE.Fog) {
+      scene.fog.color.copy(workingFogColor);
+      scene.fog.near = baseFogNear + (65 - baseFogNear) * r * 0.82;
+      scene.fog.far = baseFogFar + (480 - baseFogFar) * r * 0.78;
+    }
+
+    envVisuals.setWeather(c, r);
+    trackVisuals.setWeather(w);
+  };
 
   // 3. 오디오, HUD, 로비 및 게임패드 메뉴 네비게이터 초기화
   const audioEngine = new AudioEngine();
@@ -175,14 +223,22 @@ async function bootstrap(): Promise<void> {
   let trackSwitchSeq = 0;
   let lobbyController!: LobbyController;
   let menuNavigator!: GamepadMenuNavigator;
-  let lastQuickConfig: { difficulty: AiDifficulty; laps: number } = {
+  let lastTimeTrialWeather: WeatherPreset = 'dry';
+  let lastQuickConfig: { difficulty: AiDifficulty; laps: number; weather: WeatherPreset } = {
     difficulty: 'normal',
     laps: trackDef.quickLaps,
+    weather: 'dry',
   };
-  let lastFullConfig: { difficulty: AiDifficulty; laps: number; startCompound: TireCompound } = {
+  let lastFullConfig: {
+    difficulty: AiDifficulty;
+    laps: number;
+    startCompound: TireCompound;
+    weather: WeatherPreset;
+  } = {
     difficulty: 'normal',
     laps: trackDef.fullLaps,
     startCompound: 'medium',
+    weather: 'dry',
   };
 
   const unlockAudioOnce = (): void => {
@@ -265,9 +321,14 @@ async function bootstrap(): Promise<void> {
         scene.add(trackVisuals.group);
 
         applySceneBoundsForTrack(trackSpline);
+        podiumCeremony.setTrackAnchor(trackSpline);
         raceManager.setTrack(trackSpline);
         hud.setTrack(trackSpline);
-        lastQuickConfig = { difficulty: lastQuickConfig.difficulty, laps: nextDef.quickLaps };
+        lastQuickConfig = {
+          difficulty: lastQuickConfig.difficulty,
+          laps: nextDef.quickLaps,
+          weather: lastQuickConfig.weather,
+        };
       }
 
       if (previewTeam && previewDriver) {
@@ -302,7 +363,7 @@ async function bootstrap(): Promise<void> {
     void ensureTrackLoaded(trackId, team, driver);
   };
 
-  const enterTimeTrialRace = async (): Promise<void> => {
+  const enterTimeTrialRace = async (weather: WeatherPreset): Promise<void> => {
     if (isStartingSession) return;
     isStartingSession = true;
     try {
@@ -310,9 +371,13 @@ async function bootstrap(): Promise<void> {
       if (!ok) return;
       lobbyController.setScreenMode('race', false);
       haptics.stopTestSequence();
+      lastTimeTrialWeather = weather;
       const team = lobbyController.getSelectedTeam();
       const driver = lobbyController.getSelectedDriver();
-      raceManager.setupTimeTrial(team, driver);
+      podiumCeremony.setVisible(false);
+      podiumStartedForSession = false;
+      audioEngine.stopPodiumAudio();
+      raceManager.setupTimeTrial(team, driver, weather);
       applyRacingLineForTeam(team);
       syncCarPoolToRacers();
       trackVisuals.setGantryLights(0);
@@ -331,41 +396,10 @@ async function bootstrap(): Promise<void> {
     }
   };
 
-  const enterQuickRace = async (difficulty: AiDifficulty, raceLaps: number): Promise<void> => {
-    if (isStartingSession) return;
-    isStartingSession = true;
-    try {
-      const ok = await ensureTrackLoaded(lobbyController.getSelectedTrack().id);
-      if (!ok) return;
-      lobbyController.setScreenMode('race', false);
-      haptics.stopTestSequence();
-      lastQuickConfig = { difficulty, laps: raceLaps };
-      const team = lobbyController.getSelectedTeam();
-      const driver = lobbyController.getSelectedDriver();
-      raceManager.setupQuickRace(team, driver, difficulty, raceLaps);
-      applyRacingLineForTeam(team);
-      syncCarPoolToRacers();
-      trackVisuals.setGantryLights(0);
-      trackVisuals.setTeamPitCrewStates([]);
-      hud.closeAllMenus();
-      hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
-      hud.setVisible(true);
-      unlockAudioOnce();
-      audioEngine.setActive(true);
-      inputManager.resetState();
-      inputManager.syncGamepadButtons();
-      menuNavigator.syncButtons();
-      inputManager.setInputPaused(false);
-    } finally {
-      isStartingSession = false;
-    }
-  };
-
-  /** Q1/Q2/Q3 녹아웃 퀄리파잉, S/M/H 타이어 전략, 4단계 피트스톱이 적용된 풀 레이스를 시작한다. */
-  const enterFullRace = async (
+  const enterQuickRace = async (
     difficulty: AiDifficulty,
     raceLaps: number,
-    startCompound: TireCompound
+    weather: WeatherPreset
   ): Promise<void> => {
     if (isStartingSession) return;
     isStartingSession = true;
@@ -374,10 +408,52 @@ async function bootstrap(): Promise<void> {
       if (!ok) return;
       lobbyController.setScreenMode('race', false);
       haptics.stopTestSequence();
-      lastFullConfig = { difficulty, laps: raceLaps, startCompound };
+      lastQuickConfig = { difficulty, laps: raceLaps, weather };
       const team = lobbyController.getSelectedTeam();
       const driver = lobbyController.getSelectedDriver();
-      raceManager.setupFullRace(team, driver, difficulty, raceLaps, startCompound);
+      podiumCeremony.setVisible(false);
+      podiumStartedForSession = false;
+      audioEngine.stopPodiumAudio();
+      raceManager.setupQuickRace(team, driver, difficulty, raceLaps, weather);
+      applyRacingLineForTeam(team);
+      syncCarPoolToRacers();
+      trackVisuals.setGantryLights(0);
+      trackVisuals.setTeamPitCrewStates([]);
+      hud.closeAllMenus();
+      hud.setTeamDisplay(team.shortName, driver.code, team.colors.primary);
+      hud.setVisible(true);
+      unlockAudioOnce();
+      audioEngine.setActive(true);
+      inputManager.resetState();
+      inputManager.syncGamepadButtons();
+      menuNavigator.syncButtons();
+      inputManager.setInputPaused(false);
+    } finally {
+      isStartingSession = false;
+    }
+  };
+
+  /** Q1/Q2/Q3 녹아웃 퀄리파잉, S/M/H/I/W 타이어 전략, 4단계 피트스톱이 적용된 풀 레이스를 시작한다. */
+  const enterFullRace = async (
+    difficulty: AiDifficulty,
+    raceLaps: number,
+    startCompound: TireCompound,
+    weather: WeatherPreset
+  ): Promise<void> => {
+    if (isStartingSession) return;
+    isStartingSession = true;
+    try {
+      const ok = await ensureTrackLoaded(lobbyController.getSelectedTrack().id);
+      if (!ok) return;
+      lobbyController.setScreenMode('race', false);
+      haptics.stopTestSequence();
+      lastFullConfig = { difficulty, laps: raceLaps, startCompound, weather };
+      const team = lobbyController.getSelectedTeam();
+      const driver = lobbyController.getSelectedDriver();
+      podiumCeremony.setVisible(false);
+      podiumStartedForSession = false;
+      audioEngine.stopPodiumAudio();
+      raceManager.setupFullRace(team, driver, difficulty, raceLaps, startCompound, weather);
       applyRacingLineForTeam(team);
       syncCarPoolToRacers();
       trackVisuals.setGantryLights(0);
@@ -402,6 +478,9 @@ async function bootstrap(): Promise<void> {
     inputManager.resetState();
     inputManager.setInputPaused(true);
     audioEngine.setActive(false);
+    audioEngine.stopPodiumAudio();
+    podiumCeremony.setVisible(false);
+    podiumStartedForSession = false;
     trackVisuals.setGantryLights(0);
     hud.setMuteButtonState(audioEngine.muted);
   hud.setVisible(false);
@@ -442,19 +521,27 @@ async function bootstrap(): Promise<void> {
       onRestartSession: () => {
         unlockAudioOnce();
         if (raceManager.mode === 'TIME_TRIAL') {
-          void enterTimeTrialRace();
+          void enterTimeTrialRace(lastTimeTrialWeather);
         } else if (raceManager.phase === 'QUALIFYING') {
           if (raceManager.mode === 'FULL_RACE') {
             void enterFullRace(
               lastFullConfig.difficulty,
               lastFullConfig.laps,
-              lastFullConfig.startCompound
+              lastFullConfig.startCompound,
+              lastFullConfig.weather
             );
           } else {
-            void enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
+            void enterQuickRace(
+              lastQuickConfig.difficulty,
+              lastQuickConfig.laps,
+              lastQuickConfig.weather
+            );
           }
         } else {
           // 퀵/풀 레이스 본 레이스 진행 중일 때는 그리드 출발부터 즉시 재시작
+          podiumCeremony.setVisible(false);
+          podiumStartedForSession = false;
+          audioEngine.stopPodiumAudio();
           raceManager.startMainRace();
           syncCarPoolToRacers();
           trackVisuals.setGantryLights(0);
@@ -493,10 +580,15 @@ async function bootstrap(): Promise<void> {
           void enterFullRace(
             lastFullConfig.difficulty,
             lastFullConfig.laps,
-            lastFullConfig.startCompound
+            lastFullConfig.startCompound,
+            lastFullConfig.weather
           );
         } else {
-          void enterQuickRace(lastQuickConfig.difficulty, lastQuickConfig.laps);
+          void enterQuickRace(
+            lastQuickConfig.difficulty,
+            lastQuickConfig.laps,
+            lastQuickConfig.weather
+          );
         }
       },
       onTogglePitRequest: () => {
@@ -506,6 +598,32 @@ async function bootstrap(): Promise<void> {
       onSelectNextPitCompound: (compound) => {
         unlockAudioOnce();
         raceManager.setPlayerNextCompound(compound);
+      },
+      onSelectPitStrategy: (choice) => {
+        unlockAudioOnce();
+        raceManager.selectPlayerStrategy(choice);
+      },
+      onSpectateCycle: (dir) => {
+        unlockAudioOnce();
+        raceManager.cycleSpectateTarget(dir);
+      },
+      onFinishToPodium: () => {
+        unlockAudioOnce();
+        haptics.stop();
+        raceManager.finishRaceToPodium();
+        inputManager.setInputPaused(true);
+        audioEngine.setActive(false);
+        menuNavigator.syncButtons();
+      },
+      onOpenResultsFromPodium: () => {
+        unlockAudioOnce();
+        raceManager.openRaceResultsFromPodium();
+        menuNavigator.syncButtons();
+      },
+      onReopenPodium: () => {
+        unlockAudioOnce();
+        raceManager.reopenPodiumFromResults();
+        menuNavigator.syncButtons();
       },
       onBindingsChanged: (nextBindings) => {
         inputManager.setBindings(nextBindings);
@@ -525,6 +643,10 @@ async function bootstrap(): Promise<void> {
         unlockAudioOnce();
         audioEngine.playTestTone();
       },
+      onTestRadioAudio: () => {
+        unlockAudioOnce();
+        audioEngine.playRadioTest();
+      },
       onTestRumble: () => {
         haptics.startOrToggleTestSequence((label) => hud.setRumbleTestLabel(label));
       },
@@ -539,7 +661,9 @@ async function bootstrap(): Promise<void> {
         }
         if (lobbyController.getScreenMode() === 'race') {
           const blockingModal =
-            raceManager.phase === 'QUALI_RESULTS' || raceManager.phase === 'RACE_RESULTS';
+            raceManager.phase === 'QUALI_RESULTS' ||
+            raceManager.phase === 'PODIUM' ||
+            raceManager.phase === 'RACE_RESULTS';
           const shouldPause = paused || blockingModal;
           inputManager.resetState();
           inputManager.setInputPaused(shouldPause);
@@ -549,6 +673,7 @@ async function bootstrap(): Promise<void> {
       isSettingsShortcutAllowed: () =>
         lobbyController.getScreenMode() === 'race' &&
         raceManager.phase !== 'QUALI_RESULTS' &&
+        raceManager.phase !== 'PODIUM' &&
         raceManager.phase !== 'RACE_RESULTS',
     }
   );
@@ -581,14 +706,14 @@ async function bootstrap(): Promise<void> {
         );
       }
     },
-    onStartTimeTrial: () => {
-      void enterTimeTrialRace();
+    onStartTimeTrial: (weather) => {
+      void enterTimeTrialRace(weather);
     },
-    onStartQuickRace: (diff, laps) => {
-      void enterQuickRace(diff, laps);
+    onStartQuickRace: (diff, laps, weather) => {
+      void enterQuickRace(diff, laps, weather);
     },
-    onStartFullRace: (diff, laps, startCompound) => {
-      void enterFullRace(diff, laps, startCompound);
+    onStartFullRace: (diff, laps, startCompound, weather) => {
+      void enterFullRace(diff, laps, startCompound, weather);
     },
     onOpenSettings: () => hud.openSettings(),
     isSettingsOpen: () => hud.isSettingsOpen(),
@@ -599,6 +724,7 @@ async function bootstrap(): Promise<void> {
       lobbyController.getScreenMode() !== 'race' ||
       hud.isAnyMenuOpen() ||
       raceManager.phase === 'QUALI_RESULTS' ||
+      raceManager.phase === 'PODIUM' ||
       raceManager.phase === 'RACE_RESULTS',
     isCapturingGamepad: () => hud.isCapturingGamepad(),
     onBack: () => {
@@ -699,6 +825,7 @@ async function bootstrap(): Promise<void> {
   // 4. 고정 타임스텝 시뮬레이션 + 렌더링 루프
   let frameRenderCounter = 0;
   let menuOrbitAngle = 0.65;
+  let prevSessionPhase = raceManager.phase;
 
   // 로비·메뉴·일시정지 상태에서 테스트 시퀀스가 실행 중이면 중단하지 않고 재생을 이어간다.
   const stepIdleHaptics = (dt: number): void => {
@@ -755,7 +882,11 @@ async function bootstrap(): Promise<void> {
         return;
       }
 
-      if (raceManager.phase === 'QUALI_RESULTS' || raceManager.phase === 'RACE_RESULTS') {
+      if (
+        raceManager.phase === 'QUALI_RESULTS' ||
+        raceManager.phase === 'PODIUM' ||
+        raceManager.phase === 'RACE_RESULTS'
+      ) {
         inputManager.setInputPaused(true);
         audioEngine.setActive(false);
         stepIdleHaptics(dt);
@@ -788,18 +919,34 @@ async function bootstrap(): Promise<void> {
       if (input.lineTogglePressed) {
         toggleBrakingLine();
       }
-      if (input.pitTirePressed) {
+      const allowPitShortcuts =
+        raceManager.phase === 'RACING' && !raceManager.player.pit.qte.active;
+      if (allowPitShortcuts && input.pitTirePressed) {
         raceManager.cyclePlayerNextCompound();
       }
-      if (input.pitBoxPressed) {
+      if (allowPitShortcuts && input.pitBoxPressed) {
         raceManager.togglePlayerPitRequest();
+      }
+      if (allowPitShortcuts && input.strategy1Pressed) {
+        raceManager.selectPlayerStrategy(1);
+      }
+      if (allowPitShortcuts && input.strategy2Pressed) {
+        raceManager.selectPlayerStrategy(2);
       }
 
       raceManager.step(dt, input);
 
+      if (raceManager.phase !== prevSessionPhase) {
+        if (raceManager.phase === 'POST_RACE_SPECTATE') {
+          audioEngine.stopRadioVoice();
+          haptics.stop();
+        }
+        prevSessionPhase = raceManager.phase;
+      }
+
       const pState = raceManager.player.physics.state;
-      // 게임패드가 연결되어 있더라도 키보드로 조작 중일 때는 주행·충돌 진동을 완전히 차단한다.
-      if (lastDevice === 'gamepad') {
+      // 게임패드가 연결되어 있더라도 키보드로 조작 중이거나 관전 중일 때는 진동을 차단한다.
+      if (lastDevice === 'gamepad' && raceManager.phase !== 'POST_RACE_SPECTATE') {
         if (pState.wallImpactIntensity > 0) {
           haptics.triggerCollision(pState.wallImpactIntensity);
         }
@@ -815,13 +962,26 @@ async function bootstrap(): Promise<void> {
         mode !== 'race' ||
         hud.isAnyMenuOpen() ||
         raceManager.phase === 'QUALI_RESULTS' ||
+        raceManager.phase === 'PODIUM' ||
         raceManager.phase === 'RACE_RESULTS';
       const t = pausedOrStatic ? 1 : Math.max(0, Math.min(1, alpha));
+      const isPodiumPhase = mode === 'race' && snapshot.phase === 'PODIUM';
+      const isHidePoolForPodium =
+        mode === 'race' && (snapshot.phase === 'PODIUM' || snapshot.phase === 'RACE_RESULTS');
 
       // 물리(60Hz)와 디스플레이 주사율(120Hz 등) 간 지터 제거를 위해 직전↔현재 포즈를 보간해 그린다.
+      const sprayCars: WeatherSprayCarPose[] = [];
       for (const r of snapshot.racers) {
         const cv = carVisualMap.get(r.id);
-        if (!cv || !cv.root.visible) continue;
+        if (!cv) continue;
+        if (isHidePoolForPodium) {
+          cv.root.visible = false;
+          continue;
+        }
+        const hideAi =
+          raceManager.mode === 'TIME_TRIAL' || raceManager.phase === 'QUALIFYING';
+        cv.root.visible = r.isPlayer || !hideAi;
+        if (!cv.root.visible) continue;
         const st = r.physics.state;
         const ix = st.prevX + (st.x - st.prevX) * t;
         const iy = st.prevY + (st.y - st.prevY) * t;
@@ -835,6 +995,14 @@ async function bootstrap(): Promise<void> {
         cv.setDamage(st.frontWingDamage);
         cv.setTireCompound(st.tireCompound);
         cv.setPitAnimation(r.pit.jackLiftM, r.pit.wheelDetachM);
+        sprayCars.push({
+          x: ix,
+          y: iy,
+          z: iz,
+          yaw: iyaw,
+          speedMps: st.speedMps,
+          visible: cv.root.visible,
+        });
       }
 
       // 스타트 갠트리 5개 적색등 및 11개 팀별 피트박스 크루·신호등 애니메이션 동기화
@@ -850,7 +1018,11 @@ async function bootstrap(): Promise<void> {
         } else if (ev.type === 'wheel_gun') {
           audioEngine.playWheelGun();
         } else if (ev.type === 'radio_beep') {
-          audioEngine.playRadioBeep();
+          audioEngine.playRadioMessage(ev.text, ev.tone);
+        } else if (ev.type === 'qte_feedback') {
+          audioEngine.playQteFeedback(ev.result);
+        } else if (ev.type === 'podium_fanfare') {
+          audioEngine.playPodiumFanfare();
         } else if (ev.type === 'collision') {
           audioEngine.playCollisionThud(ev.intensity);
           if (lastDevice === 'gamepad') {
@@ -867,39 +1039,80 @@ async function bootstrap(): Promise<void> {
       }
 
       if (mode === 'race') {
-        const interpPlayer: CameraTargetPose = {
-          x: playerState.prevX + (playerState.x - playerState.prevX) * t,
-          y: playerState.prevY + (playerState.y - playerState.prevY) * t,
-          z: playerState.prevZ + (playerState.z - playerState.prevZ) * t,
-          yaw: lerpAngle(playerState.prevYaw, playerState.yaw, t),
-          pitch: playerState.prevPitch + (playerState.pitch - playerState.prevPitch) * t,
-          speedMps: playerState.speedMps,
-          steerAngle: playerState.prevSteerAngle + (playerState.steerAngle - playerState.prevSteerAngle) * t,
-        };
-        if (snapshot.player.pit.stage === 'SERVICING') {
-          const pitProgress = Math.min(
-            1,
-            snapshot.player.pit.serviceTimer / Math.max(0.5, snapshot.player.pit.serviceDuration)
-          );
-          cameraController.updatePitStopView(camera, interpPlayer, renderDt, pitProgress);
+        if (isPodiumPhase) {
+          if (!podiumStartedForSession) {
+            podiumStartedForSession = true;
+            podiumCeremony.start(snapshot.podiumEntries, trackSpline.definition.shortName);
+            menuNavigator.syncButtons();
+          }
+          podiumCeremony.setVisible(true);
+          podiumCeremony.update(renderDt, camera);
+          applySceneWeather(0, 0, 0);
+          weatherEffects.update(0, camera.position, 0, 0, []);
+          audioEngine.setActive(false);
         } else {
-          cameraController.update(camera, interpPlayer, renderDt);
-        }
+          podiumCeremony.setVisible(false);
+          const camTargetRacer =
+            snapshot.phase === 'POST_RACE_SPECTATE' && snapshot.spectateRacerId
+              ? (snapshot.racers.find((r) => r.id === snapshot.spectateRacerId) ?? snapshot.player)
+              : snapshot.player;
+          const camSt = camTargetRacer.physics.state;
+          const interpTarget: CameraTargetPose = {
+            x: camSt.prevX + (camSt.x - camSt.prevX) * t,
+            y: camSt.prevY + (camSt.y - camSt.prevY) * t,
+            z: camSt.prevZ + (camSt.z - camSt.prevZ) * t,
+            yaw: lerpAngle(camSt.prevYaw, camSt.yaw, t),
+            pitch: camSt.prevPitch + (camSt.pitch - camSt.prevPitch) * t,
+            speedMps: camSt.speedMps,
+            steerAngle: camSt.prevSteerAngle + (camSt.steerAngle - camSt.prevSteerAngle) * t,
+          };
+          if (camTargetRacer.pit.stage === 'SERVICING') {
+            const pitProgress = Math.min(
+              1,
+              camTargetRacer.pit.serviceTimer / Math.max(0.5, camTargetRacer.pit.serviceDuration)
+            );
+            cameraController.updatePitStopView(camera, interpTarget, renderDt, pitProgress);
+          } else {
+            cameraController.update(camera, interpTarget, renderDt);
+          }
 
-        if (brakingLineVisible && frameRenderCounter % 4 === 0) {
-          trackVisuals.updateBrakingLineColors(
-            playerState.speedMps,
-            playerState.tireLife,
-            playerState.frontWingDamage
+          if (brakingLineVisible && frameRenderCounter % 4 === 0) {
+            const wetFactors = computeWetTireFactors(
+              playerState.tireCompound,
+              snapshot.weather.trackWetness,
+              playerState.speedMps
+            );
+            trackVisuals.updateBrakingLineColors(
+              playerState.speedMps,
+              playerState.tireLife,
+              playerState.frontWingDamage,
+              wetFactors.gripMult
+            );
+          }
+          frameRenderCounter++;
+
+          applySceneWeather(
+            snapshot.weather.cloudCover,
+            snapshot.weather.rainIntensity,
+            snapshot.weather.trackWetness
           );
-        }
-        frameRenderCounter++;
+          weatherEffects.update(
+            pausedOrStatic ? 0 : renderDt,
+            camera.position,
+            snapshot.weather.rainIntensity,
+            snapshot.weather.trackWetness,
+            sprayCars
+          );
 
-        if (!hud.isAnyMenuOpen()) {
-          audioEngine.update(playerState);
+          if (!hud.isAnyMenuOpen()) {
+            audioEngine.update(camSt, snapshot.weather.rainIntensity);
+          }
         }
         hud.update(snapshot, cameraController.mode, lastDevice);
       } else {
+        podiumCeremony.setVisible(false);
+        applySceneWeather(0, 0, 0);
+        weatherEffects.update(0, camera.position, 0, 0, []);
         const radius = mode === 'garage' ? 6.6 : 7.4;
         const height = mode === 'garage' ? 2.1 : 2.55;
         const camX = playerState.x + Math.cos(menuOrbitAngle) * radius;

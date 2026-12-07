@@ -1,15 +1,94 @@
 import { AI_DIFFICULTY_PACE, AiDriver, type AiDifficulty, type AiNeighborInfo } from '../ai/AiDriver';
 import { DEFAULT_DRIVING_ASSIST, type DrivingAssistLevel } from '../input/DrivingAssistConfig';
-import type { ControlInput } from '../input/InputManager';
+import type { ControlInput, QteDirection } from '../input/InputManager';
 import { CarPhysics, type TireCompound } from '../physics/CarPhysics';
+import type { PodiumEntry } from '../render/PodiumCeremony';
 import { TrackSpline } from '../track/TrackSpline';
 import type { TeamDef, TeamDriverDef } from '../track/types';
+import {
+  computeAdaptivePitStrategy,
+  type StrategyTriggerReason,
+} from './PitStrategyAdvisor';
+import {
+  WEATHER_DRS_DISABLE_WETNESS,
+  WeatherManager,
+  type WeatherCondition,
+  type WeatherEvent,
+  type WeatherForecastSegment,
+  type WeatherOutlook,
+  type WeatherOutlookPhase,
+  type WeatherPreset,
+  type WeatherState,
+} from './WeatherManager';
+
+export type {
+  PodiumEntry,
+  StrategyTriggerReason,
+  WeatherCondition,
+  WeatherForecastSegment,
+  WeatherOutlook,
+  WeatherOutlookPhase,
+  WeatherPreset,
+  WeatherState,
+};
+export { WEATHER_DRS_DISABLE_WETNESS };
 
 export type GameMode = 'TIME_TRIAL' | 'QUICK_RACE' | 'FULL_RACE';
 
 export type PitStopStage = 'NONE' | 'ENTERING' | 'STOPPING' | 'SERVICING' | 'EXITING';
 export type PitTrafficHoldReason = 'NONE' | 'AHEAD_CAR' | 'DOUBLE_STACK' | 'RELEASE_TRAFFIC';
+export type PitQteStage = 'NONE' | 'SEQUENCE' | 'TIMING' | 'DONE';
+export type PitQteTimingResult = 'NONE' | 'PERFECT' | 'GOOD' | 'EARLY' | 'MISS';
 export const MANDATORY_PIT_PENALTY_SEC = 25;
+
+/** 미예약 피트 진입 및 페널티 정차 소화 시 발동하는 2단계 QTE 상태 */
+export interface PitQteState {
+  active: boolean;
+  stage: PitQteStage;
+  reason: 'NONE' | 'UNSCHEDULED' | 'PENALTY' | 'BOTH';
+  difficultyTier: 1 | 2 | 3;
+  sequence: QteDirection[];
+  seqIndex: number;
+  seqCompleted: boolean;
+  seqMistakes: number;
+  seqLockoutTimer: number;
+  timingCursor01: number;
+  timingSpeed: number;
+  greenStart01: number;
+  greenEnd01: number;
+  perfectStart01: number;
+  perfectEnd01: number;
+  timingResult: PitQteTimingResult;
+  feedbackText: string;
+  feedbackTone: 'neutral' | 'good' | 'perfect' | 'bad';
+  feedbackTimer: number;
+  workTimeDeltaSec: number;
+}
+
+function createInitialPitQteState(): PitQteState {
+  return {
+    active: false,
+    stage: 'NONE',
+    reason: 'NONE',
+    difficultyTier: 1,
+    sequence: [],
+    seqIndex: 0,
+    seqCompleted: false,
+    seqMistakes: 0,
+    seqLockoutTimer: 0,
+    timingCursor01: 0,
+    timingSpeed: 0.78,
+    greenStart01: 0.59,
+    greenEnd01: 0.85,
+    perfectStart01: 0.67,
+    perfectEnd01: 0.77,
+    timingResult: 'NONE',
+    feedbackText: '',
+    feedbackTone: 'neutral',
+    feedbackTimer: 0,
+    workTimeDeltaSec: 0,
+  };
+}
 
 /** 각 차량의 피트스톱 예약·진행·팀 피트박스·트래픽 대기·3D 애니메이션 상태 */
 export interface RacerPitState {
@@ -39,6 +118,20 @@ export interface RacerPitState {
   wheelDetachM: number;
   crewApproach01: number;
   greenLight: boolean;
+  /** 피트 예약 없이 진입한 미예약(Unscheduled) 피트 여부 */
+  unscheduled: boolean;
+  /** 미예약 피트 진입 시 팀원 지각 출동 추가 지연 시간(초) */
+  crewDelaySec: number;
+  /** 개러지 -> 피트박스 대기 위치로 달려나오는 진행도 (0=개러지 내부, 1=출동 완료) */
+  crewScramble01: number;
+  /** 이번 피트 정차로 소화 중인 누적 시간 페널티(초) */
+  servedPenaltySec: number;
+  /** 페널티 소화 완료 후 state.penaltySeconds 차감 적용 여부 */
+  penaltyApplied: boolean;
+  /** 타이어 교체 개시 전 사전 대기(페널티 소화 + 미예약 지각) 총 시간(초) */
+  preWorkDuration: number;
+  /** 2단계 피트 QTE 상태 */
+  qte: PitQteState;
 }
 
 function getTeamPitBoxS(teamIndex: number): number {
@@ -76,6 +169,13 @@ function createInitialPitState(
     wheelDetachM: 0,
     crewApproach01: 0,
     greenLight: false,
+    unscheduled: false,
+    crewDelaySec: 0,
+    crewScramble01: 1,
+    servedPenaltySec: 0,
+    penaltyApplied: false,
+    preWorkDuration: 0,
+    qte: createInitialPitQteState(),
   };
 }
 
@@ -116,6 +216,8 @@ export type SessionPhase =
   | 'QUALI_RESULTS'
   | 'GRID_LIGHTS'
   | 'RACING'
+  | 'POST_RACE_SPECTATE'
+  | 'PODIUM'
   | 'RACE_RESULTS';
 
 export interface RaceRacer {
@@ -142,11 +244,48 @@ export interface RaceControlAlert {
   ttl: number;
 }
 
+export type RadioPriority = 1 | 2 | 3 | 4;
+export type RadioCategory =
+  | 'user_ack'
+  | 'strategy'
+  | 'mandatory_pit'
+  | 'weather'
+  | 'damage'
+  | 'tire'
+  | 'telemetry';
+
 export interface TeamRadioMessage {
   speaker: string;
   text: string;
   tone: 'info' | 'warn' | 'urgent';
   ttl: number;
+  priority: RadioPriority;
+}
+
+interface QueuedRadioMessage {
+  text: string;
+  tone: TeamRadioMessage['tone'];
+  ttl: number;
+  priority: RadioPriority;
+  category: RadioCategory;
+  maxWaitSec: number;
+}
+
+export interface PitStrategyOption {
+  id: 1 | 2;
+  code: 'PLAN A' | 'PLAN B';
+  label: string;
+  targetLap: number;
+  compound: TireCompound;
+}
+
+export interface PitStrategyState {
+  options: [PitStrategyOption, PitStrategyOption] | null;
+  selectedId: 1 | 2 | null;
+  manualOverride: boolean;
+  customTireOverride: boolean;
+  triggerReason: StrategyTriggerReason;
+  contextSummary: string;
 }
 
 export type RaceSfxEvent =
@@ -154,7 +293,9 @@ export type RaceSfxEvent =
   | { type: 'drs_chime'; open: boolean }
   | { type: 'collision'; intensity: number }
   | { type: 'wheel_gun' }
-  | { type: 'radio_beep' };
+  | { type: 'radio_beep'; text?: string; tone?: TeamRadioMessage['tone'] }
+  | { type: 'qte_feedback'; result: 'hit' | 'perfect' | 'good' | 'bad' }
+  | { type: 'podium_fanfare' };
 
 export type SectorStatus = 'none' | 'yellow' | 'green' | 'purple';
 
@@ -196,6 +337,7 @@ export interface SessionSnapshot {
   playerBlueFlag: boolean;
   alert: RaceControlAlert | null;
   teamRadio: TeamRadioMessage | null;
+  pitStrategy: PitStrategyState;
   racers: RaceRacer[];
   player: RaceRacer;
   practiceLaps: PracticeLapRecord[];
@@ -206,8 +348,29 @@ export interface SessionSnapshot {
   proximityBlips: ProximityBlip[];
   pitCrewApproach01: number;
   pitCrewGreenLight: boolean;
-  teamPitCrewStates: Array<{ approach01: number; greenLight: boolean }>;
+  teamPitCrewStates: Array<{ approach01: number; greenLight: boolean; scrambling01: number }>;
+  weather: WeatherState;
+  spectateRacerId: string | null;
+  finishedCount: number;
+  activeRacersCount: number;
+  podiumEntries: PodiumEntry[];
   sfxEvents: RaceSfxEvent[];
+}
+
+function isWetTire(c: TireCompound): boolean {
+  return c === 'intermediate' || c === 'wet';
+}
+
+function getTireCategory(c: TireCompound): 'slick' | 'inter' | 'wet' {
+  if (c === 'wet') return 'wet';
+  if (c === 'intermediate') return 'inter';
+  return 'slick';
+}
+
+function getOptimalTireCategory(wetness: number): 'slick' | 'inter' | 'wet' {
+  if (wetness >= 0.66) return 'wet';
+  if (wetness >= 0.22) return 'inter';
+  return 'slick';
 }
 
 const DELTA_BINS = 200;
@@ -220,6 +383,8 @@ export class RaceSessionManager {
   public phase: SessionPhase = 'IDLE';
   public difficulty: AiDifficulty = 'normal';
   public raceLaps = 21;
+  public weatherPreset: WeatherPreset = 'dry';
+  private weatherManager = new WeatherManager();
   /** 풀 레이스 녹아웃 퀄리파잉 라운드 (0 = 원샷, 1 = Q1, 2 = Q2, 3 = Q3) */
   public qualiRound: 0 | 1 | 2 | 3 = 0;
   private playerCanAdvanceQuali = false;
@@ -252,6 +417,29 @@ export class RaceSessionManager {
   private radioMandatoryPitReminded = false;
   private radioMandatoryPitUrgent = false;
   private radioMandatoryPitDone = false;
+  private pitStrategy: PitStrategyState = {
+    options: null,
+    selectedId: null,
+    manualOverride: false,
+    customTireOverride: false,
+    triggerReason: 'initial',
+    contextSummary: '',
+  };
+  private strategyInitialProposed = false;
+  private strategyUrgentProposed = false;
+  private strategyAutoRequestedLap = -1;
+  private strategyWeatherBucket: 'dry' | 'inter' | 'wet' = 'dry';
+  private strategyReevalCooldown = 0;
+  private lastStrategyPosTier: 'front' | 'mid' | 'back' = 'mid';
+  private lastForecastAlertedKey = '';
+  private radioAquaCooldown = 0;
+  private radioWetOverheatCooldown = 0;
+  private radioQueue: QueuedRadioMessage[] = [];
+  private radioGapTimer = 0;
+  private aiWetCrossoverBias = new Map<string, number>();
+  private playerCooldownAi: AiDriver | null = null;
+  private spectateRacerId: string | null = null;
+  private postRaceAllFinishedTimer = 0;
   private sfxEvents: RaceSfxEvent[] = [];
   private practiceLaps: PracticeLapRecord[] = [];
   private sessionBestSectors: [number | null, number | null, number | null] = [null, null, null];
@@ -265,7 +453,9 @@ export class RaceSessionManager {
     'none',
     'none',
   ];
-  private prevPlayerDrsOpen = false;
+  private prevFocusDrsOpen = false;
+  private testUnscheduledDelaySec: number | null = null;
+  private testQteSequenceOverride: QteDirection[] | null = null;
   private collisionSoundCooldown = 0;
   private racerArmedDrsZone = new Map<string, number>();
   private drivingAssist: DrivingAssistLevel = DEFAULT_DRIVING_ASSIST;
@@ -319,6 +509,24 @@ export class RaceSessionManager {
   /** 플레이어 차량에 적용할 키보드·패드 공용 주행 조작 보정 단계를 설정한다. */
   public setDrivingAssist(level: DrivingAssistLevel): void {
     this.drivingAssist = level;
+  }
+
+  /** 테스트용 미예약 피트 진입 시 팀원 출동 지연 시간(초)을 고정한다(null 시 랜덤 2.5~6.0초). */
+  public setUnscheduledPitDelayOverrideForTest(delaySec: number | null): void {
+    this.testUnscheduledDelaySec = delaySec;
+  }
+
+  /** 테스트용 피트 QTE 1단계 방향키 시퀀스를 고정한다(null 시 랜덤 생성). */
+  public setPitQteSequenceOverrideForTest(seq: QteDirection[] | null): void {
+    this.testQteSequenceOverride = seq ? [...seq] : null;
+  }
+
+  /** 현재 오디오(엔진/노면/충돌/휠건/DRS) 포커스를 맞출 차량 ID를 반환한다(관전 중에는 관전 대상). */
+  private getAudioFocusRacerId(): string {
+    if (this.phase === 'POST_RACE_SPECTATE' && this.spectateRacerId) {
+      return this.spectateRacerId;
+    }
+    return this.player.id;
   }
 
   /** 옐로우 플래그 상태 및 위험 차량 누적 타이머를 초기화한다. */
@@ -505,17 +713,118 @@ export class RaceSessionManager {
     this.radioMandatoryPitReminded = false;
     this.radioMandatoryPitUrgent = false;
     this.radioMandatoryPitDone = false;
+    this.pitStrategy = {
+      options: null,
+      selectedId: null,
+      manualOverride: false,
+      customTireOverride: false,
+      triggerReason: 'initial',
+      contextSummary: '',
+    };
+    this.strategyInitialProposed = false;
+    this.strategyUrgentProposed = false;
+    this.strategyAutoRequestedLap = -1;
+    this.strategyReevalCooldown = 0;
+    this.lastStrategyPosTier = 'mid';
+    this.lastForecastAlertedKey = '';
+    this.radioAquaCooldown = 0;
+    this.radioWetOverheatCooldown = 0;
+    this.radioQueue = [];
+    this.radioGapTimer = 0;
+    this.spectateRacerId = null;
+    this.postRaceAllFinishedTimer = 0;
   }
 
-  /** 레이스 엔지니어 팀 라디오 무전 메시지를 발행하고 수신 비프음을 큐에 추가한다. */
+  /** 현재 송출 중인 라디오 상태에 팀 라디오 메시지를 즉시 반영하고 오디오 이벤트를 발행한다. */
+  private emitTeamRadioNow(
+    text: string,
+    tone: TeamRadioMessage['tone'],
+    ttl: number,
+    priority: RadioPriority
+  ): void {
+    const speaker = `${this.player?.team?.shortName ?? 'RACE'} ENGINEER`;
+    this.teamRadio = { speaker, text, tone, ttl, priority };
+    this.sfxEvents.push({ type: 'radio_beep', text, tone });
+  }
+
+  /**
+   * 우선순위(1=LOW, 2=NORMAL, 3=HIGH, 4=CRITICAL)에 따라 팀 라디오를 송출·대기·폐기한다.
+   * - LOW(1) 메시지는 다른 무전 송출/대기 중이면 즉시 폐기한다.
+   * - CRITICAL(4) 메시지는 더 낮은 우선순위 무전이나 사용자 응답을 즉시 인터럽트한다.
+   * - 동일 카테고리 대기 메시지는 최신 내용으로 교체해 중복 무전을 방지한다.
+   */
   private pushTeamRadio(
     text: string,
     tone: TeamRadioMessage['tone'] = 'info',
-    ttl = 4.5
+    ttl = 4.5,
+    priority: RadioPriority = 2,
+    category: RadioCategory = 'telemetry'
   ): void {
-    const speaker = `${this.player?.team?.shortName ?? 'RACE'} ENGINEER`;
-    this.teamRadio = { speaker, text, tone, ttl };
-    this.sfxEvents.push({ type: 'radio_beep' });
+    if (this.teamRadio === null && this.radioGapTimer <= 0) {
+      this.emitTeamRadioNow(text, tone, ttl, priority);
+      return;
+    }
+
+    if (priority === 1) {
+      return;
+    }
+
+    if (
+      this.teamRadio !== null &&
+      (priority > this.teamRadio.priority || (priority === 4 && category === 'user_ack'))
+    ) {
+      this.radioGapTimer = 0;
+      this.emitTeamRadioNow(text, tone, ttl, priority);
+      return;
+    }
+
+    const maxWaitSec = priority === 4 ? 18 : priority === 3 ? 14 : 8;
+    const existingIdx = this.radioQueue.findIndex((item) => item.category === category);
+    if (existingIdx >= 0) {
+      if (this.radioQueue[existingIdx].priority <= priority) {
+        this.radioQueue[existingIdx] = {
+          text,
+          tone,
+          ttl,
+          priority,
+          category,
+          maxWaitSec,
+        };
+      }
+    } else {
+      this.radioQueue.push({
+        text,
+        tone,
+        ttl,
+        priority,
+        category,
+        maxWaitSec,
+      });
+    }
+
+    this.radioQueue.sort((a, b) => b.priority - a.priority);
+    if (this.radioQueue.length > 3) {
+      this.radioQueue.length = 3;
+    }
+  }
+
+  /** 회귀 테스트용으로 지정한 우선순위·카테고리의 팀 라디오 메시지를 주입한다. */
+  public pushRadioForTest(
+    text: string,
+    tone: TeamRadioMessage['tone'],
+    ttl: number,
+    priority: RadioPriority,
+    category: RadioCategory = 'telemetry'
+  ): void {
+    this.pushTeamRadio(text, tone, ttl, priority, category);
+  }
+
+  /** 서킷 풀 레이스 랩 수 대비 현재 랩 수 비율과 모드(퀵/풀)에 맞춘 타이어 마모 배율을 산출한다. */
+  public getSessionTireWearScale(): number {
+    const baseFullLaps = Math.max(10, this.track.definition.fullLaps);
+    const lapRatio = baseFullLaps / Math.max(2, this.raceLaps);
+    const modeMult = this.mode === 'FULL_RACE' ? 1.0 : 1.25;
+    return Math.max(0.65, Math.min(7.5, 0.65 * lapRatio * modeMult));
   }
 
   /** 지정한 차량(플레이어·AI 공통)에 일정 시간 최고 속도·출력 제한(슬로우다운) 페널티를 적용한다. */
@@ -536,14 +845,17 @@ export class RaceSessionManager {
     return this.mode === 'QUICK_RACE' || this.mode === 'FULL_RACE';
   }
 
-  /** 퀵·풀 레이스 중 플레이어의 피트인 예약(BOX THIS LAP)을 토글한다. */
+  /** 퀵·풀 레이스 중 플레이어의 피트인 예약(BOX THIS LAP)을 수동으로 토글한다. */
   public togglePlayerPitRequest(): boolean {
     if (!this.isMultiCarRace() || this.phase !== 'RACING') return false;
     if (this.player.pit.stage !== 'NONE' || this.player.physics.state.retired) return false;
     this.player.pit.requested = !this.player.pit.requested;
+    if (this.pitStrategy.options) {
+      this.pitStrategy.manualOverride = true;
+    }
     this.pushAlert(
       this.player.pit.requested
-        ? `BOX THIS LAP · 피트인 예약 완료 (교체 타이어: ${this.player.pit.nextCompound.toUpperCase()})`
+        ? `BOX THIS LAP · 수동 피트인 예약 완료 (교체 타이어: ${this.player.pit.nextCompound.toUpperCase()})`
         : 'STAY OUT · 피트인 예약 취소',
       'info',
       2.6
@@ -553,27 +865,107 @@ export class RaceSessionManager {
         ? `카피, 박스 디스 랩! 피트 크루가 ${this.player.pit.nextCompound.toUpperCase()} 타이어를 준비합니다.`
         : '카피, 스테이 아웃. 트랙 위에서 페이스 유지하세요.',
       'info',
-      3.8
+      3.8,
+      4,
+      'user_ack'
     );
     return this.player.pit.requested;
+  }
+
+  /** 팀에서 제안한 두 가지 피트 전략(Plan A: 1번 / Plan B: 2번) 중 하나를 선택한다. */
+  public selectPlayerStrategy(choice: 1 | 2): boolean {
+    if (!this.isMultiCarRace() || this.phase !== 'RACING') return false;
+    if (!this.pitStrategy.options || this.player.physics.state.retired) return false;
+    if (this.player.pit.stage !== 'NONE') return false;
+
+    const opt = this.pitStrategy.options[choice - 1];
+    if (!opt) return false;
+
+    this.pitStrategy.selectedId = choice;
+    this.pitStrategy.manualOverride = false;
+    this.pitStrategy.customTireOverride = false;
+    this.player.pit.nextCompound = opt.compound;
+
+    const curLap = this.player.physics.state.lap;
+    if (curLap >= opt.targetLap) {
+      this.player.pit.requested = true;
+      this.strategyAutoRequestedLap = curLap;
+      this.pushAlert(
+        `${opt.code} 선택 · 이번 랩(${curLap}L) 피트인 (${opt.compound.toUpperCase()})`,
+        'info',
+        3.0
+      );
+      this.pushTeamRadio(
+        `카피, ${opt.code} 확정! 이번 랩 박스! ${opt.compound.toUpperCase()} 타이어로 교체합니다.`,
+        'info',
+        4.2,
+        4,
+        'user_ack'
+      );
+    } else {
+      this.player.pit.requested = false;
+      this.strategyAutoRequestedLap = -1;
+      this.pushAlert(
+        `${opt.code} 선택 · ${opt.targetLap}랩 피트 예정 (${opt.compound.toUpperCase()})`,
+        'info',
+        2.8
+      );
+      this.pushTeamRadio(
+        `카피, ${opt.code} 확정! ${opt.targetLap}랩에 ${opt.compound.toUpperCase()} 타이어로 피트인합니다.`,
+        'info',
+        4.2,
+        4,
+        'user_ack'
+      );
+    }
+    return true;
   }
 
   /** 퀵·풀 레이스 다음 피트스톱에서 장착할 타이어 컴파운드를 변경한다. */
   public setPlayerNextCompound(compound: TireCompound): void {
     if (!this.player) return;
     this.player.pit.nextCompound = compound;
+    if (this.pitStrategy.selectedId !== null) {
+      this.pitStrategy.customTireOverride = true;
+    }
     if (this.isMultiCarRace() && this.phase === 'RACING') {
       this.pushAlert(`다음 피트 교체 타이어 선택: ${compound.toUpperCase()}`, 'info', 2.0);
     }
   }
 
-  /** 풀 레이스 다음 피트스톱 타이어 컴파운드를 S -> M -> H 순으로 순환 선택한다. */
+  /** 다음 피트스톱 타이어 컴파운드를 S -> M -> H -> I -> W 순으로 순환 선택한다. */
   public cyclePlayerNextCompound(): TireCompound {
-    const order: TireCompound[] = ['soft', 'medium', 'hard'];
+    const order: TireCompound[] = ['soft', 'medium', 'hard', 'intermediate', 'wet'];
     const cur = this.player?.pit.nextCompound ?? 'medium';
     const next = order[(order.indexOf(cur) + 1) % order.length];
     this.setPlayerNextCompound(next);
     return next;
+  }
+
+  /** 회귀 테스트용으로 현재 세션의 날씨와 노면 젖음도를 수동 설정하고 전환 이벤트를 즉시 처리한다. */
+  public setWeatherForTest(
+    condition: WeatherCondition,
+    trackWetness: number,
+    rainIntensity?: number
+  ): void {
+    const events = this.weatherManager.setManualStateForTest(condition, trackWetness, rainIntensity);
+    this.handleWeatherEvents(events);
+  }
+
+  /** 회귀 테스트용으로 현재 날씨와 후속 기상 타임라인(다단계 예보)을 수동 설정한다. */
+  public setWeatherForecastForTest(
+    condition: WeatherCondition,
+    trackWetness: number,
+    upcoming: Array<{ condition: WeatherCondition; afterSec: number; durationSec?: number }>,
+    rainIntensity?: number
+  ): void {
+    const events = this.weatherManager.setManualForecastForTest(
+      condition,
+      trackWetness,
+      upcoming,
+      rainIntensity
+    );
+    this.handleWeatherEvents(events);
   }
 
   /** HUD RESET 버튼 클릭 시 플레이어 차량을 트랙에 복귀시키고 세션 규칙에 따라 무효·페널티를 적용한다. */
@@ -596,7 +988,11 @@ export class RaceSessionManager {
     }
   }
 
-  public setupTimeTrial(playerTeam: TeamDef, playerDriver: TeamDriverDef): void {
+  public setupTimeTrial(
+    playerTeam: TeamDef,
+    playerDriver: TeamDriverDef,
+    weatherPreset: WeatherPreset = 'dry'
+  ): void {
     this.mode = 'TIME_TRIAL';
     this.phase = 'RACING';
     this.qualiRound = 0;
@@ -606,6 +1002,12 @@ export class RaceSessionManager {
     this.lightsCount = 0;
     this.playerInitialGridCum = 0;
     this.raceElapsedSec = 0;
+    this.weatherPreset = weatherPreset;
+    this.weatherManager.reset(weatherPreset, Math.max(180, this.getReferenceLapSec() * 3));
+    const initWet = this.weatherManager.getState().trackWetness;
+    const initTtTire: TireCompound =
+      initWet >= 0.65 ? 'wet' : initWet >= 0.22 ? 'intermediate' : 'medium';
+    this.strategyWeatherBucket = getOptimalTireCategory(initWet) === 'slick' ? 'dry' : getOptimalTireCategory(initWet) as 'inter' | 'wet';
     this.yellowPolicy = { ...QUICK_RACE_YELLOW_POLICY };
     this.resetYellowFlagState();
     this.resetPenaltyState();
@@ -614,12 +1016,12 @@ export class RaceSessionManager {
     this.practiceLaps = [];
     this.resetSectorTracking();
     this.resetDeltaTracking(true);
-    this.prevPlayerDrsOpen = false;
+    this.prevFocusDrsOpen = false;
     this.racerArmedDrsZone.clear();
 
     const physics = new CarPhysics(this.track);
     physics.setCarStats(playerTeam.carStats);
-    physics.setTireCompound('medium');
+    physics.setTireCompound(initTtTire);
     physics.resetToGrid();
 
     const teamIdx = Math.max(
@@ -641,7 +1043,7 @@ export class RaceSessionManager {
       intervalSec: 0,
       estimatedFinishSec: null,
       prevTrackT: physics.state.trackProgressT,
-      pit: createInitialPitState('medium', teamIdx),
+      pit: createInitialPitState(initTtTire, teamIdx),
     };
     this.racers = [this.player];
   }
@@ -650,20 +1052,38 @@ export class RaceSessionManager {
     playerTeam: TeamDef,
     playerDriver: TeamDriverDef,
     difficulty: AiDifficulty,
-    raceLaps: number
+    raceLaps: number,
+    weatherPreset: WeatherPreset = 'dry'
   ): void {
-    this.setupMultiCarSession('QUICK_RACE', playerTeam, playerDriver, difficulty, raceLaps, 'medium');
+    this.setupMultiCarSession(
+      'QUICK_RACE',
+      playerTeam,
+      playerDriver,
+      difficulty,
+      raceLaps,
+      'medium',
+      weatherPreset
+    );
   }
 
-  /** Q1/Q2/Q3 녹아웃 퀄리파잉, S/M/H 전략, 피트스톱 애니메이션, 풀 플래그·DNF가 적용된 AI 풀 레이스를 초기화한다. */
+  /** Q1/Q2/Q3 녹아웃 퀄리파잉, S/M/H/I/W 타이어 전략, 피트스톱 애니메이션, 풀 플래그·DNF가 적용된 AI 풀 레이스를 초기화한다. */
   public setupFullRace(
     playerTeam: TeamDef,
     playerDriver: TeamDriverDef,
     difficulty: AiDifficulty,
     raceLaps: number,
-    startCompound: TireCompound
+    startCompound: TireCompound,
+    weatherPreset: WeatherPreset = 'dry'
   ): void {
-    this.setupMultiCarSession('FULL_RACE', playerTeam, playerDriver, difficulty, raceLaps, startCompound);
+    this.setupMultiCarSession(
+      'FULL_RACE',
+      playerTeam,
+      playerDriver,
+      difficulty,
+      raceLaps,
+      startCompound,
+      weatherPreset
+    );
   }
 
   private setupMultiCarSession(
@@ -672,7 +1092,8 @@ export class RaceSessionManager {
     playerDriver: TeamDriverDef,
     difficulty: AiDifficulty,
     raceLaps: number,
-    startCompound: TireCompound
+    startCompound: TireCompound,
+    weatherPreset: WeatherPreset = 'dry'
   ): void {
     this.mode = mode;
     this.difficulty = difficulty;
@@ -680,6 +1101,8 @@ export class RaceSessionManager {
     this.qualiRound = mode === 'FULL_RACE' ? 1 : 0;
     this.playerCanAdvanceQuali = false;
     this.playerStartCompound = startCompound;
+    this.weatherPreset = weatherPreset;
+    this.weatherManager.reset(weatherPreset, Math.max(150, raceLaps * this.getReferenceLapSec()));
     this.playerBlueFlag = false;
     this.playerDnfFinishTimer = 0;
     this.lightsCount = 0;
@@ -693,7 +1116,7 @@ export class RaceSessionManager {
     this.practiceLaps = [];
     this.resetSectorTracking();
     this.resetDeltaTracking(true);
-    this.prevPlayerDrsOpen = false;
+    this.prevFocusDrsOpen = false;
     this.racerArmedDrsZone.clear();
 
     // 22대 그리드 생성 (플레이어 + 21대 AI)
@@ -769,7 +1192,16 @@ export class RaceSessionManager {
     this.lightsCount = 0;
     this.resetYellowFlagState();
     this.resetPenaltyState();
-    this.player.physics.setTireCompound(this.mode === 'FULL_RACE' ? 'soft' : 'medium');
+    const qWet = this.weatherManager.getState().trackWetness;
+    const qualiTire: TireCompound =
+      qWet >= 0.65
+        ? 'wet'
+        : qWet >= 0.22
+          ? 'intermediate'
+          : this.mode === 'FULL_RACE'
+            ? 'soft'
+            : 'medium';
+    this.player.physics.setTireCompound(qualiTire);
     // 퀄리파잉은 마지막 구간 직선 진입 전 정지 상태(0 km/h)에서 출발
     const startS = this.track.totalLength * 0.94;
     const initCum = -(this.track.totalLength * 0.06);
@@ -913,8 +1345,16 @@ export class RaceSessionManager {
   public startMainRace(): void {
     if (!this.isMultiCarRace()) return;
     const total = this.track.totalLength;
+    this.weatherManager.reset(
+      this.weatherPreset,
+      Math.max(150, this.raceLaps * this.getReferenceLapSec())
+    );
+    const initWet = this.weatherManager.getState().trackWetness;
+    this.strategyWeatherBucket =
+      initWet >= 0.65 ? 'wet' : initWet >= 0.22 ? 'inter' : 'dry';
+    this.aiWetCrossoverBias.clear();
 
-    // 22대 차량을 2x2 F1 스탠딩 그리드 위치에 정렬하고 본선 타이어 장착
+    // 22대 차량을 2x2 F1 스탠딩 그리드 위치에 정렬하고 날씨에 맞춘 본선 타이어 장착
     const sortedByGrid = [...this.racers].sort((a, b) => a.gridPosition - b.gridPosition);
     const aiCompounds: TireCompound[] = ['soft', 'medium', 'medium', 'hard'];
     let aiStratIdx = 0;
@@ -922,12 +1362,17 @@ export class RaceSessionManager {
       const slotDistBehind = 14 + idx * 8.5;
       const lateral = idx % 2 === 0 ? -2.7 : 2.7;
       r.physics.placeAtTrackS(total - slotDistBehind, lateral, 0, -slotDistBehind);
-      const startTire: TireCompound =
+      let startTire: TireCompound =
         this.mode === 'FULL_RACE'
           ? r.isPlayer
             ? this.playerStartCompound
             : aiCompounds[idx % aiCompounds.length]
           : 'medium';
+      if (initWet >= 0.65) {
+        if (!r.isPlayer || !isWetTire(startTire)) startTire = 'wet';
+      } else if (initWet >= 0.22) {
+        if (!r.isPlayer || !isWetTire(startTire)) startTire = 'intermediate';
+      }
       r.physics.setTireCompound(startTire);
       const tIdx = Math.max(
         0,
@@ -976,7 +1421,7 @@ export class RaceSessionManager {
     for (const r of this.racers) {
       if (!r.isPlayer) {
         this.prevAiAheadOfPlayer.set(r.id, r.gridPosition < this.player.gridPosition);
-        // 드라이버 기량과 난이도에 따른 스탠딩 스타트 반응 지연 및 초반 론치 편차 부여
+        // 드라이버 기량과 난이도에 따른 스탠딩 스타트 반응 지연·초반 론치 편차·크로스오버 판단 편차 부여
         const rawDelay = reactMin + Math.random() * (reactMax - reactMin);
         const delay = Math.max(0.12, Math.min(0.5, rawDelay - r.driver.skillDelta * 0.015));
         this.aiStartReactionDelay.set(r.id, delay);
@@ -985,13 +1430,84 @@ export class RaceSessionManager {
           ? 0.78 + Math.random() * 0.07
           : 0.86 + Math.random() * 0.14;
         this.aiLaunchThrottleScale.set(r.id, launchScale);
+        this.aiWetCrossoverBias.set(r.id, -0.04 + Math.random() * 0.09);
       }
     }
     this.resetSectorTracking();
     this.resetDeltaTracking(true);
-    this.prevPlayerDrsOpen = false;
+    this.prevFocusDrsOpen = false;
     this.racerArmedDrsZone.clear();
+    this.playerCooldownAi = new AiDriver(this.track, this.player.team, this.player.driver, 0);
+    this.spectateRacerId = null;
+    this.postRaceAllFinishedTimer = 0;
+    this.lastStrategyPosTier =
+      this.player.position <= 3 ? 'front' : this.player.position <= 12 ? 'mid' : 'back';
     this.pushAlert('그리드 정렬 완료 · 신호등을 주시하세요!', 'info', 3.0);
+  }
+
+  /** 완주 후 관전 상태에서 아직 달리고 있는 선두권 AI 또는 다음 순위 차량을 기본 관전 대상으로 선택한다. */
+  private selectDefaultSpectateTarget(): void {
+    const runningAi = this.racers.find(
+      (r) => !r.isPlayer && !r.physics.state.finished && !r.physics.state.retired
+    );
+    const target = runningAi ?? this.player;
+    this.spectateRacerId = target.id;
+    this.prevFocusDrsOpen = target.physics.state.drsActive;
+  }
+
+  /** 완주 후 관전 중(POST_RACE_SPECTATE) 순위 순서대로 관전 대상 차량을 전환한다. */
+  public cycleSpectateTarget(dir: -1 | 1): void {
+    if (this.phase !== 'POST_RACE_SPECTATE' || this.racers.length === 0) return;
+    const pool = this.racers.filter((r) => !r.physics.state.retired);
+    const list = pool.length > 0 ? pool : this.racers;
+    const curIdx = list.findIndex((r) => r.id === this.spectateRacerId);
+    const baseIdx = curIdx >= 0 ? curIdx : 0;
+    const nextIdx = (baseIdx + dir + list.length) % list.length;
+    this.spectateRacerId = list[nextIdx].id;
+    this.prevFocusDrsOpen = list[nextIdx].physics.state.drsActive;
+  }
+
+  /** 관전을 마치고 최종 순위 확정 후 3D 포디움 세리머니 페이즈로 전환한다. */
+  public finishRaceToPodium(): void {
+    if (!this.isMultiCarRace()) return;
+    if (this.phase !== 'RACING' && this.phase !== 'POST_RACE_SPECTATE') return;
+    this.finalizeRaceStandings();
+    this.phase = 'PODIUM';
+    this.alert = null;
+    this.teamRadio = null;
+    this.radioQueue = [];
+    this.sfxEvents.push({ type: 'podium_fanfare' });
+  }
+
+  /** 3D 포디움 세리머니 관람을 마치고 최종 순위표 모달(RACE_RESULTS)로 넘어간다. */
+  public openRaceResultsFromPodium(): void {
+    if (this.phase === 'PODIUM') {
+      this.phase = 'RACE_RESULTS';
+    }
+  }
+
+  /** 최종 순위표 모달에서 3D 포디움 세리머니를 다시 감상한다. */
+  public reopenPodiumFromResults(): void {
+    if (this.phase === 'RACE_RESULTS' && this.isMultiCarRace()) {
+      this.phase = 'PODIUM';
+    }
+  }
+
+  /** 최종/현재 순위 기준 1·2·3위 포디움 엔트리 목록을 생성한다. */
+  private buildPodiumEntries(): PodiumEntry[] {
+    if (!this.isMultiCarRace() || this.racers.length === 0) return [];
+    const top = this.racers.slice(0, Math.min(3, this.racers.length));
+    return top.map((r, idx) => ({
+      position: (idx + 1) as 1 | 2 | 3,
+      driverName: r.driver.name,
+      driverCode: r.driver.code,
+      driverNumber: r.driver.number,
+      teamName: r.team.name,
+      teamShortName: r.team.shortName,
+      primaryColor: r.team.colors.primary,
+      secondaryColor: r.team.colors.secondary,
+      isPlayer: r.isPlayer,
+    }));
   }
 
   private pushAlert(
@@ -1008,9 +1524,29 @@ export class RaceSessionManager {
     this.yellowOvertakeCooldown = Math.max(0, this.yellowOvertakeCooldown - dt);
     this.radioDirtCooldown = Math.max(0, this.radioDirtCooldown - dt);
     this.radioDirtyAirCooldown = Math.max(0, this.radioDirtyAirCooldown - dt);
+    this.radioAquaCooldown = Math.max(0, this.radioAquaCooldown - dt);
+    this.radioWetOverheatCooldown = Math.max(0, this.radioWetOverheatCooldown - dt);
+    this.strategyReevalCooldown = Math.max(0, this.strategyReevalCooldown - dt);
+    if (this.radioQueue.length > 0) {
+      for (let i = this.radioQueue.length - 1; i >= 0; i--) {
+        this.radioQueue[i].maxWaitSec -= dt;
+        if (this.radioQueue[i].maxWaitSec <= 0) {
+          this.radioQueue.splice(i, 1);
+        }
+      }
+    }
     if (this.teamRadio) {
       this.teamRadio.ttl -= dt;
-      if (this.teamRadio.ttl <= 0) this.teamRadio = null;
+      if (this.teamRadio.ttl <= 0) {
+        this.teamRadio = null;
+        this.radioGapTimer = 0.35;
+      }
+    } else if (this.radioGapTimer > 0) {
+      this.radioGapTimer = Math.max(0, this.radioGapTimer - dt);
+    }
+    if (this.teamRadio === null && this.radioGapTimer <= 0 && this.radioQueue.length > 0) {
+      const next = this.radioQueue.shift()!;
+      this.emitTeamRadioNow(next.text, next.tone, next.ttl, next.priority);
     }
     if (this.phase === 'QUALIFYING' || this.phase === 'RACING') {
       for (const [rid, rem] of this.racerSlowdownTimers) {
@@ -1028,9 +1564,12 @@ export class RaceSessionManager {
     }
 
     if (this.mode === 'TIME_TRIAL') {
+      this.weatherManager.step(dt, false);
+      const ttWetness = this.weatherManager.getState().trackWetness;
       const ev = this.player.physics.step(dt, playerInput, {
         invalidateOnOffTrack: true,
         drivingAssist: this.drivingAssist,
+        trackWetness: ttWetness,
       });
       if (ev?.type === 'lap_invalidated') {
         const msg =
@@ -1079,6 +1618,8 @@ export class RaceSessionManager {
     }
 
     if (this.phase === 'QUALIFYING') {
+      this.weatherManager.step(dt, false);
+      const qWetness = this.weatherManager.getState().trackWetness;
       const playerSlowRem = this.racerSlowdownTimers.get(this.player.id) ?? 0;
       const ev = this.player.physics.step(dt, playerInput, {
         trackLimitsEnabled: true,
@@ -1088,6 +1629,7 @@ export class RaceSessionManager {
         enableTireWear: false,
         enableDamage: false,
         drivingAssist: this.drivingAssist,
+        trackWetness: qWetness,
       });
       if (ev?.type === 'corner_cut_penalty') {
         this.applyRacerSlowdown(this.player.id, 1.5, 44.4);
@@ -1119,7 +1661,12 @@ export class RaceSessionManager {
       return;
     }
 
-    if (this.phase === 'QUALI_RESULTS' || this.phase === 'RACE_RESULTS' || this.phase === 'IDLE') {
+    if (
+      this.phase === 'QUALI_RESULTS' ||
+      this.phase === 'PODIUM' ||
+      this.phase === 'RACE_RESULTS' ||
+      this.phase === 'IDLE'
+    ) {
       return;
     }
 
@@ -1214,8 +1761,16 @@ export class RaceSessionManager {
       return;
     }
 
-    // RACING phase (22 cars active)
+    // RACING & POST_RACE_SPECTATE phase (22 cars active)
+    const isPostRaceSpectate = this.phase === 'POST_RACE_SPECTATE';
     this.raceElapsedSec += dt;
+
+    // 0. 동적 날씨 및 노면 젖음도 시뮬레이션 갱신 + 예보/전환 무전 처리
+    const weatherEvents = this.weatherManager.step(dt, true);
+    if (!isPostRaceSpectate) {
+      this.handleWeatherEvents(weatherEvents);
+    }
+    const currentWetness = this.weatherManager.getState().trackWetness;
 
     // 1. 스타트 유예 이후 섹터별 옐로우 플래그 및 위험 차량 갱신
     this.updateSectorYellowFlags(dt);
@@ -1240,6 +1795,7 @@ export class RaceSessionManager {
     const pitStopsEnabled = this.isMultiCarRace();
     const pitEntryWindowStart = this.track.totalLength - 252;
     const pitEntryWindowEnd = this.track.totalLength - 185;
+    const audioFocusId = this.getAudioFocusRacerId();
 
     for (let i = 0; i < this.racers.length; i++) {
       const r = this.racers[i];
@@ -1255,58 +1811,145 @@ export class RaceSessionManager {
         continue;
       }
 
-      // 퀵·풀 레이스 AI 자동 피트 전략 판단 (타이어 저하·윙 파손 또는 최소 1회 의무 피트스톱 도래 시 예약)
+      // 퀵·풀 레이스 AI 자동 피트 전략 판단 (우천 크로스오버·타이어 저하·윙 파손·의무 피트 도래 시 예약)
       const mandatoryPitDue =
         this.raceLaps >= 2 &&
         r.pit.pitStopsCompleted === 0 &&
         r.pit.mandatoryPitLap > 0 &&
         st.lap >= r.pit.mandatoryPitLap;
+
+      let wetCrossoverTire: TireCompound | null = null;
+      if (!r.isPlayer && st.lap < this.raceLaps) {
+        const bias = this.aiWetCrossoverBias.get(r.id) ?? 0;
+        const effWet = Math.max(0, Math.min(1, currentWetness + bias));
+        const curCat = getTireCategory(st.tireCompound);
+        const aiOutlook = this.weatherManager.getState().forecast.outlook;
+        const dryingSoonAi =
+          aiOutlook.phase === 'drying_soon' && aiOutlook.etaSec !== null && aiOutlook.etaSec <= 25;
+        const heavySoonAi =
+          aiOutlook.phase === 'intensifying_heavy' &&
+          aiOutlook.etaSec !== null &&
+          aiOutlook.etaSec <= 25;
+
+        if (curCat === 'slick' && effWet >= 0.25 && !dryingSoonAi) {
+          wetCrossoverTire = effWet >= 0.66 || heavySoonAi ? 'wet' : 'intermediate';
+        } else if (curCat === 'inter' && (effWet >= 0.7 || heavySoonAi) && !dryingSoonAi) {
+          wetCrossoverTire = 'wet';
+        } else if (curCat === 'wet' && effWet <= 0.52 && effWet > 0.2 && !heavySoonAi) {
+          wetCrossoverTire = 'intermediate';
+        } else if (curCat !== 'slick' && effWet <= 0.18) {
+          const rem = this.raceLaps - st.lap;
+          wetCrossoverTire = rem > 14 ? 'hard' : rem > 7 ? 'medium' : 'soft';
+        }
+      }
+
       if (
         pitStopsEnabled &&
         !r.isPlayer &&
+        !st.finished &&
         r.pit.stage === 'NONE' &&
         !r.pit.requested &&
         st.lap < this.raceLaps &&
-        (st.tireLife <= 0.34 || st.frontWingDamage >= 0.24 || mandatoryPitDue)
+        (wetCrossoverTire !== null ||
+          st.tireLife <= 0.34 ||
+          st.frontWingDamage >= 0.24 ||
+          mandatoryPitDue)
       ) {
         r.pit.requested = true;
-        const cur = st.tireCompound;
-        const remLaps = this.raceLaps - st.lap;
-        r.pit.nextCompound =
-          cur === 'soft'
-            ? remLaps > 14
-              ? 'hard'
-              : 'medium'
-            : cur === 'medium'
-              ? remLaps > 16
+        if (wetCrossoverTire !== null) {
+          r.pit.nextCompound = wetCrossoverTire;
+        } else if (currentWetness >= 0.24) {
+          r.pit.nextCompound = currentWetness >= 0.66 ? 'wet' : 'intermediate';
+        } else {
+          const cur = st.tireCompound;
+          const remRatio = (this.raceLaps - st.lap) / Math.max(1, this.raceLaps);
+          r.pit.nextCompound =
+            cur === 'soft'
+              ? remRatio > 0.45
                 ? 'hard'
-                : 'soft'
-              : remLaps > 12
-                ? 'medium'
-                : 'soft';
+                : 'medium'
+              : cur === 'medium'
+                ? remRatio > 0.55
+                  ? 'hard'
+                  : 'soft'
+                : remRatio > 0.35
+                  ? 'medium'
+                  : 'soft';
+        }
       }
 
-      // 피트인 예약 차량이 피트 진입 구간에 도달하면 현재 주행 라인·속도 그대로 자연스럽게 4단계 피트스톱 개시
-      if (pitStopsEnabled && r.pit.stage === 'NONE' && r.pit.requested) {
+      // 피트 진입 판정: AI는 예약 시 자동 진입, 플레이어는 우측 피트 진입로로 직접 차를 뺐을 때만 진입 (예약 무시 통과 허용)
+      if (pitStopsEnabled && !st.finished && r.pit.stage === 'NONE') {
         const curS = st.trackProgressT * this.track.totalLength;
-        if (curS >= pitEntryWindowStart && curS <= pitEntryWindowEnd && st.cumulativeDistance > 400) {
-          r.pit.stage = 'ENTERING';
-          const entryS = curS - this.track.totalLength;
-          r.pit.sPos = entryS;
-          r.pit.entryStartS = entryS;
-          r.pit.entryStartLat = st.lateralOffset;
-          r.pit.lateral = st.lateralOffset;
-          // 급격한 속도 끊김 없이 현재 실제 주행 속도에서 리미터 라인까지 부드럽게 감속
-          r.pit.speedMps = Math.max(12, st.speedMps);
-          if (r.isPlayer) {
-            this.pushAlert('PIT ENTRY · 피트레인 진입 감속 중 (목표 80 km/h)', 'info', 2.4);
+        const inEntryWindow =
+          curS >= pitEntryWindowStart && curS <= pitEntryWindowEnd && st.cumulativeDistance > 400;
+
+        if (!r.isPlayer) {
+          if (r.pit.requested && inEntryWindow) {
+            r.pit.stage = 'ENTERING';
+            r.pit.unscheduled = false;
+            r.pit.crewDelaySec = 0;
+            r.pit.crewScramble01 = 1;
+            r.pit.servedPenaltySec = 0;
+            r.pit.penaltyApplied = false;
+            r.pit.preWorkDuration = 0;
+            r.pit.qte = createInitialPitQteState();
+            const entryS = curS - this.track.totalLength;
+            r.pit.sPos = entryS;
+            r.pit.entryStartS = entryS;
+            r.pit.entryStartLat = st.lateralOffset;
+            r.pit.lateral = st.lateralOffset;
+            r.pit.speedMps = Math.max(12, st.speedMps);
+          }
+        } else {
+          const sample = this.track.samples[st.splineIndex];
+          const inEntryLane = sample ? st.lateralOffset >= sample.widthRight - 0.35 : false;
+
+          if (inEntryWindow && inEntryLane) {
+            const isUnscheduled = !r.pit.requested;
+            r.pit.stage = 'ENTERING';
+            r.pit.unscheduled = isUnscheduled;
+            r.pit.crewDelaySec = isUnscheduled
+              ? Math.max(
+                  1.5,
+                  Math.min(7.0, this.testUnscheduledDelaySec ?? 2.5 + Math.random() * 3.5)
+                )
+              : 0;
+            r.pit.crewScramble01 = isUnscheduled ? 0 : 1;
+            r.pit.servedPenaltySec = 0;
+            r.pit.penaltyApplied = false;
+            r.pit.preWorkDuration = 0;
+            r.pit.qte = createInitialPitQteState();
+            const entryS = curS - this.track.totalLength;
+            r.pit.sPos = entryS;
+            r.pit.entryStartS = entryS;
+            r.pit.entryStartLat = st.lateralOffset;
+            r.pit.lateral = st.lateralOffset;
+            r.pit.speedMps = Math.max(12, st.speedMps);
+
+            if (isUnscheduled) {
+              this.pushAlert(
+                `UNSCHEDULED PIT! 미예약 피트 진입 · 팀원 긴급 출동 (+${r.pit.crewDelaySec.toFixed(1)}s 지연)`,
+                'warn',
+                3.6
+              );
+              this.pushTeamRadio(
+                `예고 없는 피트인입니다! 팀원들이 타이어를 챙겨 뒤늦게 달려나가고 있습니다! 약 ${r.pit.crewDelaySec.toFixed(1)}초 지연됩니다!`,
+                'urgent',
+                4.8,
+                4,
+                'strategy'
+              );
+            } else {
+              this.pushAlert('PIT ENTRY · 피트레인 진입 감속 중 (목표 80 km/h)', 'info', 2.4);
+            }
           }
         }
       }
 
-      // 4단계 피트스톱 진행 중인 차량은 전용 자동 주행·애니메이션 스텝 실행
+      // 4단계 피트스톱 진행 중인 차량은 전용 자동 주행·애니메이션·QTE 스텝 실행
       if (r.pit.stage !== 'NONE') {
-        const pitEv = this.stepRacerPitStop(r, dt);
+        const pitEv = this.stepRacerPitStop(r, dt, r.isPlayer ? playerInput : undefined);
         if (pitEv?.type === 'lap_complete' && r.isPlayer && pitEv.lapTime !== undefined) {
           this.commitLapToReference(pitEv.lapTime, true);
         }
@@ -1321,7 +1964,20 @@ export class RaceSessionManager {
 
       let input: ControlInput;
       if (r.isPlayer) {
-        input = playerInput;
+        if (st.finished && this.playerCooldownAi) {
+          // 플레이어 완주 후 관전 중에는 쿨다운 AI가 트랙을 안전하게 서행 주행
+          input = this.playerCooldownAi.computeInput(
+            dt,
+            st,
+            neighbors,
+            this.difficulty,
+            yellowInSector,
+            false,
+            currentWetness
+          );
+        } else {
+          input = playerInput;
+        }
       } else {
         const reactionDelay = this.aiStartReactionDelay.get(r.id) ?? 0;
         if (this.raceElapsedSec < reactionDelay) {
@@ -1363,7 +2019,8 @@ export class RaceSessionManager {
           neighbors,
           this.difficulty,
           yellowInSector,
-          hazardAheadSlowdown
+          hazardAheadSlowdown,
+          currentWetness
         );
         const launchElapsed = this.raceElapsedSec - reactionDelay;
         if (launchElapsed < 1.8) {
@@ -1377,22 +2034,61 @@ export class RaceSessionManager {
       // Cancel DRS immediately on braking
       const drsNow = st.drsActive && input.brake < 0.08;
       const slowRem = this.racerSlowdownTimers.get(r.id) ?? 0;
+      const preStepS = st.trackProgressT * this.track.totalLength;
 
       const ev = r.physics.step(dt, input, {
         slipstream: st.slipstream,
-        drsActive: drsNow,
-        drsArmed: st.drsArmed,
-        enableTireWear: true,
-        enableDamage: true,
-        autoHealDamage: !isFullRace,
-        allowRetirement: isFullRace,
-        allowTireCliff: true,
-        tireWearScale: isFullRace ? 0.65 : 1.0,
-        trackLimitsEnabled: true,
-        speedCapMps: slowRem > 0 ? this.racerSlowdownCaps.get(r.id) : undefined,
+        drsActive: st.finished ? false : drsNow,
+        drsArmed: st.finished ? false : st.drsArmed,
+        paceMultiplier: st.finished ? 0.58 : 1.0,
+        enableTireWear: !st.finished,
+        enableDamage: !st.finished,
+        autoHealDamage: false,
+        allowRetirement: isFullRace && !st.finished,
+        allowTireCliff: !st.finished,
+        tireWearScale: this.getSessionTireWearScale(),
+        trackLimitsEnabled: !st.finished,
+        speedCapMps: slowRem > 0 && !st.finished ? this.racerSlowdownCaps.get(r.id) : undefined,
         raceElapsedSec: this.raceElapsedSec,
-        drivingAssist: r.isPlayer ? this.drivingAssist : 'off',
+        drivingAssist: r.isPlayer && !st.finished ? this.drivingAssist : 'off',
+        trackWetness: currentWetness,
+        allowPitEntryLane: pitStopsEnabled && !st.finished,
       });
+
+      if (
+        r.isPlayer &&
+        pitStopsEnabled &&
+        !st.finished &&
+        r.pit.stage === 'NONE' &&
+        r.pit.requested &&
+        st.cumulativeDistance > 400
+      ) {
+        // 피트 예약을 해둔 상태로 본선 주행을 유지해 입구를 지나치면 STAY OUT으로 예약 자동 해제
+        const postStepS = st.trackProgressT * this.track.totalLength;
+        const passedEntry =
+          preStepS >= pitEntryWindowStart - 20 &&
+          preStepS <= pitEntryWindowEnd &&
+          (postStepS > pitEntryWindowEnd || postStepS < 200);
+        if (passedEntry) {
+          r.pit.requested = false;
+          this.pitStrategy.manualOverride = false;
+          this.pushAlert('STAY OUT · 피트 입구 통과 — 피트 예약 자동 해제', 'info', 2.8);
+          this.pushTeamRadio(
+            '피트 진입로를 지나쳤습니다. 이번 랩 스테이 아웃 처리합니다.',
+            'info',
+            3.8,
+            2,
+            'user_ack'
+          );
+        }
+      }
+
+      if (r.id === audioFocusId && !st.finished) {
+        if (drsNow !== this.prevFocusDrsOpen) {
+          this.sfxEvents.push({ type: 'drs_chime', open: drsNow });
+          this.prevFocusDrsOpen = drsNow;
+        }
+      }
 
       if (
         ev?.type === 'sector_complete' &&
@@ -1410,14 +2106,10 @@ export class RaceSessionManager {
         }
       }
 
-      if (r.isPlayer) {
+      if (r.isPlayer && !st.finished) {
         const pSt = r.physics.state;
         this.recordCurrentLapTrace(pSt.trackProgressT, pSt.currentLapTime, pSt.cumulativeDistance);
         this.updateLiveDelta(dt, pSt.trackProgressT, pSt.currentLapTime, pSt.cumulativeDistance);
-        if (drsNow !== this.prevPlayerDrsOpen) {
-          this.sfxEvents.push({ type: 'drs_chime', open: drsNow });
-          this.prevPlayerDrsOpen = drsNow;
-        }
         if (ev?.type === 'track_limit_warning') {
           this.pushAlert(
             ev.warnings === 4
@@ -1478,18 +2170,45 @@ export class RaceSessionManager {
     // 4. Car-to-car collisions (Quick Race: 시간 페널티 대신 무리한 추돌 시 일정 시간 출력 제한)
     this.resolveCarCollisions();
 
-    // 4.5. 옐로우 플래그 추월 금지, 블루 플래그/DNF, 엔지니어 무전(윙 파손·절벽·오염·더티 에어) 체크
-    this.checkYellowFlagOvertakes();
-    this.updateBlueFlagAndDnf(dt);
-    this.updateEngineerRadio(dt);
+    // 4.5. 옐로우 플래그 추월 금지, 블루 플래그/DNF, 팀 자동 피트 전략 및 엔지니어 무전 체크
+    if (!isPostRaceSpectate) {
+      this.checkYellowFlagOvertakes();
+      this.updateBlueFlagAndDnf(dt);
+      if ((this.phase as SessionPhase) === 'PODIUM') {
+        return;
+      }
+      this.updateTeamStrategy();
+      this.updateEngineerRadio(dt);
+    }
 
     // 5. Update live 22-car standings
     this.updateStandings();
 
-    // 6. Check if player finished the race
-    if (this.player.physics.state.finished) {
-      this.finalizeRaceStandings();
-      this.phase = 'RACE_RESULTS';
+    // 6. 플레이어 완주 시 즉시 종료하지 않고 관전(POST_RACE_SPECTATE) 진입, 전원 완주 시 포디움 자동 전환
+    if (this.phase === 'RACING' && this.player.physics.state.finished) {
+      this.phase = 'POST_RACE_SPECTATE';
+      this.pitStrategy.options = null;
+      this.pitStrategy.contextSummary = '';
+      this.teamRadio = null;
+      this.radioQueue = [];
+      this.selectDefaultSpectateTarget();
+      this.pushAlert(
+        `CHECKERED FLAG · P${this.player.position} 완주! 남은 차량 관전 또는 바로 종료를 선택하세요`,
+        'drs',
+        6.0
+      );
+    } else if (this.phase === 'POST_RACE_SPECTATE') {
+      const unfinishedCount = this.racers.filter(
+        (r) => !r.physics.state.finished && !r.physics.state.retired
+      ).length;
+      if (unfinishedCount === 0) {
+        this.postRaceAllFinishedTimer += dt;
+        if (this.postRaceAllFinishedTimer >= 2.0) {
+          this.finishRaceToPodium();
+        }
+      } else {
+        this.postRaceAllFinishedTimer = 0;
+      }
     }
   }
 
@@ -1587,6 +2306,7 @@ export class RaceSessionManager {
   private updateSlipstreamAndDrs(): void {
     const total = this.track.totalLength;
     const drsZones = this.track.definition.drsZones;
+    const drsWetBlocked = this.weatherManager.getState().drsDisabledByWeather;
 
     for (let i = 0; i < this.racers.length; i++) {
       const r = this.racers[i];
@@ -1612,6 +2332,15 @@ export class RaceSessionManager {
       }
 
       st.slipstream = bestTow;
+
+      // 우천 노면(젖음도 25% 이상) 시 FIA 안전 규정에 따라 모든 DRS 개방·무장을 즉시 차단
+      if (drsWetBlocked) {
+        this.racerArmedDrsZone.set(r.id, -1);
+        st.drsArmed = false;
+        st.drsActive = false;
+        r.prevTrackT = st.trackProgressT;
+        continue;
+      }
 
       // 2랩부터 서킷의 모든 DRS 존(1개 이상)에 대해 독립적으로 감지·개방·해제 처리
       if (st.lap >= 2 && drsZones.length > 0) {
@@ -1785,8 +2514,9 @@ export class RaceSessionManager {
             const allowRetire = this.mode === 'FULL_RACE';
             a.applyImpactDamage(normImpact, allowRetire);
             b.applyImpactDamage(normImpact, allowRetire);
+            const focusId = this.getAudioFocusRacerId();
             if (
-              (this.racers[i].isPlayer || this.racers[j].isPlayer) &&
+              (this.racers[i].id === focusId || this.racers[j].id === focusId) &&
               this.collisionSoundCooldown <= 0
             ) {
               this.sfxEvents.push({ type: 'collision', intensity: normImpact });
@@ -1798,9 +2528,234 @@ export class RaceSessionManager {
     }
   }
 
-  /** 풀 레이스 확장형 2차선 피트레인(패스트/워킹 레인) 4단계 피트스톱 및 차량 간 상호작용(트래픽·더블스택·안전 릴리즈)을 갱신한다. */
-  private stepRacerPitStop(r: RaceRacer, dt: number): ReturnType<CarPhysics['stepPitPose']> {
+  /** 미예약 피트 진입 및 페널티 소화 시 2단계 피트 QTE 상태를 초기화한다. */
+  private initPlayerPitQte(r: RaceRacer, rawPenaltySec: number): void {
     const pit = r.pit;
+    if (!r.isPlayer || (!pit.unscheduled && pit.servedPenaltySec <= 0)) {
+      pit.qte = createInitialPitQteState();
+      return;
+    }
+
+    const reason: PitQteState['reason'] =
+      pit.unscheduled && pit.servedPenaltySec > 0
+        ? 'BOTH'
+        : pit.servedPenaltySec > 0
+          ? 'PENALTY'
+          : 'UNSCHEDULED';
+
+    // 페널티 총량 및 미예약 여부에 따라 난이도 1~3티어 산정
+    let difficultyTier: 1 | 2 | 3 = 1;
+    if (rawPenaltySec >= 10 || (pit.unscheduled && rawPenaltySec >= 6)) {
+      difficultyTier = 3;
+    } else if (rawPenaltySec >= 5 || (pit.unscheduled && rawPenaltySec > 0)) {
+      difficultyTier = 2;
+    }
+
+    const seqLen = difficultyTier === 3 ? 5 : difficultyTier === 2 ? 4 : 3;
+    const dirs: QteDirection[] = ['UP', 'DOWN', 'LEFT', 'RIGHT'];
+    let sequence: QteDirection[];
+    if (this.testQteSequenceOverride && this.testQteSequenceOverride.length > 0) {
+      sequence = this.testQteSequenceOverride.slice(0, seqLen);
+      while (sequence.length < seqLen) {
+        sequence.push(this.testQteSequenceOverride[sequence.length % this.testQteSequenceOverride.length]);
+      }
+    } else {
+      sequence = [];
+      for (let i = 0; i < seqLen; i++) {
+        let pick = dirs[Math.floor(Math.random() * dirs.length)];
+        if (i > 0 && pick === sequence[i - 1]) {
+          pick = dirs[(dirs.indexOf(pick) + 1 + Math.floor(Math.random() * 2)) % dirs.length];
+        }
+        sequence.push(pick);
+      }
+    }
+
+    const timingSpeed = difficultyTier === 3 ? 1.32 : difficultyTier === 2 ? 1.05 : 0.78;
+    const greenWidth = difficultyTier === 3 ? 0.15 : difficultyTier === 2 ? 0.2 : 0.26;
+    const perfectWidth = difficultyTier === 3 ? 0.055 : difficultyTier === 2 ? 0.075 : 0.1;
+    const greenCenter = 0.72;
+
+    pit.qte = {
+      active: true,
+      stage: 'SEQUENCE',
+      reason,
+      difficultyTier,
+      sequence,
+      seqIndex: 0,
+      seqCompleted: false,
+      seqMistakes: 0,
+      seqLockoutTimer: 0,
+      timingCursor01: 0,
+      timingSpeed,
+      greenStart01: greenCenter - greenWidth * 0.5,
+      greenEnd01: greenCenter + greenWidth * 0.5,
+      perfectStart01: greenCenter - perfectWidth * 0.5,
+      perfectEnd01: greenCenter + perfectWidth * 0.5,
+      timingResult: 'NONE',
+      feedbackText:
+        pit.servedPenaltySec > 0
+          ? '1단계: 방향키 시퀀스 입력 · 페널티 종료 시 [SPACE/A]!'
+          : '1단계: 방향키 시퀀스로 크루 출동 가속!',
+      feedbackTone: 'neutral',
+      feedbackTimer: 0,
+      workTimeDeltaSec: 0,
+    };
+  }
+
+  /** 피트박스 정차 중 2단계 피트 QTE(1단계 방향 시퀀스 -> 2단계 타이밍 바)를 판정한다. */
+  private stepPlayerPitQte(r: RaceRacer, dt: number, playerInput?: ControlInput): void {
+    const pit = r.pit;
+    const qte = pit.qte;
+    if (!qte.active || qte.stage === 'NONE' || qte.stage === 'DONE') return;
+
+    qte.feedbackTimer = Math.max(0, qte.feedbackTimer - dt);
+    qte.seqLockoutTimer = Math.max(0, qte.seqLockoutTimer - dt);
+    const remPre = Math.max(0, pit.preWorkDuration - pit.serviceTimer);
+
+    if (qte.stage === 'SEQUENCE') {
+      const dir = playerInput?.qteDirPressed ?? null;
+      if (dir && qte.seqLockoutTimer <= 0) {
+        const expected = qte.sequence[qte.seqIndex];
+        if (dir === expected) {
+          qte.seqIndex += 1;
+          // 미예약 지연 남은 구간이 있을 때 키 입력당 0.35초 크루 출동 가속 (페널티 의무 정차 시간 침범 금지)
+          if (pit.unscheduled && pit.crewDelaySec > 0.5) {
+            const availUnscheduled = Math.max(0, pit.preWorkDuration - pit.servedPenaltySec - 0.6);
+            const cut = Math.min(0.35, availUnscheduled);
+            if (cut > 0) {
+              pit.preWorkDuration -= cut;
+              pit.serviceDuration -= cut;
+            }
+          }
+          if (qte.seqIndex >= qte.sequence.length) {
+            qte.seqCompleted = true;
+            qte.workTimeDeltaSec -= 0.4;
+            pit.serviceDuration = Math.max(pit.preWorkDuration + 1.4, pit.serviceDuration - 0.4);
+            qte.greenStart01 = Math.max(0.05, qte.greenStart01 - 0.015);
+            qte.greenEnd01 = Math.min(0.95, qte.greenEnd01 + 0.015);
+            qte.stage = 'TIMING';
+            qte.timingCursor01 = 0;
+            qte.feedbackText = '시퀀스 완료! 교체 -0.4s · 타이밍 바 준비!';
+            qte.feedbackTone = 'perfect';
+            qte.feedbackTimer = 1.1;
+            this.sfxEvents.push({ type: 'qte_feedback', result: 'perfect' });
+            return;
+          }
+          qte.feedbackText =
+            pit.unscheduled && pit.servedPenaltySec === 0
+              ? '크루 집결 가속 (-0.35s)!'
+              : '준비 입력 성공!';
+          qte.feedbackTone = 'good';
+          qte.feedbackTimer = 0.7;
+          this.sfxEvents.push({ type: 'qte_feedback', result: 'hit' });
+        } else {
+          qte.seqMistakes += 1;
+          qte.seqLockoutTimer = 0.25;
+          pit.preWorkDuration += 0.25;
+          pit.serviceDuration += 0.25;
+          qte.feedbackText = '오입력! 크루 혼선 (+0.25s)';
+          qte.feedbackTone = 'bad';
+          qte.feedbackTimer = 0.8;
+          this.sfxEvents.push({ type: 'qte_feedback', result: 'bad' });
+        }
+      }
+
+      // 사전 대기 종료 직전까지 시퀀스 미완료 시 2단계 타이밍 바로 자동 전환
+      const remAfterSeq = Math.max(0, pit.preWorkDuration - pit.serviceTimer);
+      if (remAfterSeq <= 1.35 && qte.stage === 'SEQUENCE') {
+        qte.stage = 'TIMING';
+        qte.timingCursor01 = 0;
+        qte.feedbackText = '작업 개시 타이밍 [SPACE / 패드 A]!';
+        qte.feedbackTone = 'neutral';
+        qte.feedbackTimer = 1.0;
+      }
+      return;
+    }
+
+    if (qte.stage === 'TIMING') {
+      if (remPre <= 1.55) {
+        qte.timingCursor01 += qte.timingSpeed * dt;
+      }
+
+      if (playerInput?.qteActionPressed) {
+        if (remPre > 1.55 || qte.timingCursor01 < qte.greenStart01) {
+          qte.timingResult = 'EARLY';
+          if (pit.servedPenaltySec > 0) {
+            pit.preWorkDuration += 2.0;
+            pit.serviceDuration += 2.0;
+            qte.feedbackText = 'EARLY! FIA 조기 접촉 위반 (+2.0s)';
+            this.pushAlert('FIA 조기 접촉 위반! 페널티 소화 중 재정차 +2.0s', 'penalty', 2.8);
+            this.pushTeamRadio(
+              '너무 빨랐습니다! 페널티 카운트다운 종료 전 접촉으로 FIA 2초 추가 대기입니다!',
+              'urgent',
+              4.2,
+              4,
+              'strategy'
+            );
+          } else {
+            pit.serviceDuration += 0.8;
+            qte.feedbackText = 'EARLY! 크루 엇갈림 (+0.8s)';
+          }
+          qte.feedbackTone = 'bad';
+          qte.feedbackTimer = 1.6;
+          this.sfxEvents.push({ type: 'qte_feedback', result: 'bad' });
+          qte.stage = 'DONE';
+          return;
+        }
+
+        if (qte.timingCursor01 >= qte.perfectStart01 && qte.timingCursor01 <= qte.perfectEnd01) {
+          qte.timingResult = 'PERFECT';
+          qte.workTimeDeltaSec -= 0.45;
+          pit.serviceDuration = Math.max(pit.preWorkDuration + 1.4, pit.serviceDuration - 0.45);
+          qte.feedbackText = 'PERFECT RELEASE! 초고속 개시 (-0.45s)';
+          qte.feedbackTone = 'perfect';
+          qte.feedbackTimer = 1.6;
+          this.sfxEvents.push({ type: 'qte_feedback', result: 'perfect' });
+          qte.stage = 'DONE';
+          return;
+        }
+
+        if (qte.timingCursor01 >= qte.greenStart01 && qte.timingCursor01 <= qte.greenEnd01) {
+          qte.timingResult = 'GOOD';
+          qte.feedbackText = 'GOOD! 정상 작업 개시';
+          qte.feedbackTone = 'good';
+          qte.feedbackTimer = 1.4;
+          this.sfxEvents.push({ type: 'qte_feedback', result: 'good' });
+          qte.stage = 'DONE';
+          return;
+        }
+
+        qte.timingResult = 'MISS';
+        pit.serviceDuration += 1.0;
+        qte.feedbackText = 'LATE! 크루 반응 지연 (+1.0s)';
+        qte.feedbackTone = 'bad';
+        qte.feedbackTimer = 1.5;
+        this.sfxEvents.push({ type: 'qte_feedback', result: 'bad' });
+        qte.stage = 'DONE';
+        return;
+      }
+
+      // 커서가 끝까지 지나갔거나 사전 대기가 끝날 때까지 미입력 시 MISS 처리
+      if (qte.timingCursor01 >= 1.0 || pit.serviceTimer >= pit.preWorkDuration) {
+        qte.timingResult = 'MISS';
+        pit.serviceDuration += 1.0;
+        qte.feedbackText = 'MISS! 입력 시간 초과 (+1.0s)';
+        qte.feedbackTone = 'bad';
+        qte.feedbackTimer = 1.5;
+        this.sfxEvents.push({ type: 'qte_feedback', result: 'bad' });
+        qte.stage = 'DONE';
+      }
+    }
+  }
+
+  /** 풀 레이스 확장형 2차선 피트레인(패스트/워킹 레인) 4단계 피트스톱 및 차량 간 상호작용(트래픽·더블스택·안전 릴리즈)을 갱신한다. */
+  private stepRacerPitStop(
+    r: RaceRacer,
+    dt: number,
+    playerInput?: ControlInput
+  ): ReturnType<CarPhysics['stepPitPose']> {
+    const pit = r.pit;
+    const focusId = this.getAudioFocusRacerId();
     const total = this.track.totalLength;
     const sampleAt = (sSigned: number) => {
       const sNorm = ((total + sSigned) % total + total) % total;
@@ -1933,6 +2888,7 @@ export class RaceSessionManager {
       pit.jackLiftM = 0;
       pit.wheelDetachM = 0;
       pit.crewApproach01 = 0;
+      pit.crewScramble01 = pit.unscheduled ? 0 : 1;
       pit.greenLight = false;
 
       if (pit.sPos >= PIT_WALL_START_S) {
@@ -1965,7 +2921,11 @@ export class RaceSessionManager {
       const latDiff = targetLat - pit.lateral;
       pit.lateral += latDiff * Math.min(1, dt * 6.0);
       steerVisual = Math.max(-0.26, Math.min(0.26, latDiff * 0.05));
-      pit.crewApproach01 = boxBusy ? 0 : Math.max(0, Math.min(0.45, ((15 - distToBox) / 15) * 0.45));
+      pit.crewScramble01 = pit.unscheduled ? 0 : 1;
+      pit.crewApproach01 =
+        boxBusy || pit.unscheduled
+          ? 0
+          : Math.max(0, Math.min(0.45, ((15 - distToBox) / 15) * 0.45));
       pit.greenLight = false;
 
       if (!boxBusy && (distToBox <= 0.35 || (distToBox < 1.2 && pit.speedMps < 0.35))) {
@@ -1974,65 +2934,139 @@ export class RaceSessionManager {
         pit.speedMps = 0;
         pit.stage = 'SERVICING';
         pit.repairWing = r.physics.state.frontWingDamage > 0.04;
-        pit.serviceDuration = 2.4 + (pit.repairWing ? 2.8 : 0);
+        const rawPen = r.isPlayer ? Math.max(0, r.physics.state.penaltySeconds) : 0;
+        pit.servedPenaltySec = rawPen > 0 ? Math.min(10, rawPen) : 0;
+        pit.penaltyApplied = false;
+        pit.preWorkDuration = pit.servedPenaltySec + (pit.unscheduled ? pit.crewDelaySec : 0);
+        const baseWorkDuration = 2.4 + (pit.repairWing ? 2.8 : 0);
+        pit.serviceDuration = pit.preWorkDuration + baseWorkDuration;
         pit.serviceTimer = 0;
         pit.releaseHoldTimer = 0;
         pit.wheelGunFired1 = false;
         pit.wheelGunFired2 = false;
         pit.tiresSwapped = false;
         pit.greenLight = false;
+        this.initPlayerPitQte(r, rawPen);
         if (r.isPlayer) {
-          this.pushAlert(
-            pit.repairWing
-              ? `PIT STOP · 타이어 교체(${pit.nextCompound.toUpperCase()}) + 프론트윙 수리 (${pit.serviceDuration.toFixed(1)}s)`
-              : `PIT STOP · 타이어 교체 중 (${pit.nextCompound.toUpperCase()} · ${pit.serviceDuration.toFixed(1)}s)`,
-            'info',
-            pit.serviceDuration
-          );
+          if (pit.servedPenaltySec > 0) {
+            this.pushAlert(
+              `PENALTY SERVE · ${pit.servedPenaltySec.toFixed(1)}s 정차 소화 + QTE (Lv.${pit.qte.difficultyTier})`,
+              'penalty',
+              pit.preWorkDuration + 1.5
+            );
+          } else if (pit.unscheduled) {
+            this.pushAlert(
+              `UNSCHEDULED PIT · 팀원 지각 출동 (+${pit.crewDelaySec.toFixed(1)}s) · QTE로 단축하세요!`,
+              'warn',
+              pit.preWorkDuration + 1.5
+            );
+          } else {
+            this.pushAlert(
+              pit.repairWing
+                ? `PIT STOP · 타이어 교체(${pit.nextCompound.toUpperCase()}) + 프론트윙 수리 (${pit.serviceDuration.toFixed(1)}s)`
+                : `PIT STOP · 타이어 교체 중 (${pit.nextCompound.toUpperCase()} · ${pit.serviceDuration.toFixed(1)}s)`,
+              'info',
+              pit.serviceDuration
+            );
+          }
         }
       }
     } else if (pit.stage === 'SERVICING') {
       pit.speedMps = 0;
       pit.serviceTimer += dt;
-      const p = Math.min(1, pit.serviceTimer / Math.max(0.5, pit.serviceDuration));
       const pose = sampleAt(pit.sPos);
 
-      if (p < 0.16) {
-        const u = p / 0.16;
-        pit.jackLiftM = 0.16 * u;
-        pit.crewApproach01 = 0.45 + 0.55 * u;
-        pit.wheelDetachM = 0;
-      } else if (p < 0.5) {
-        pit.jackLiftM = 0.16;
-        pit.crewApproach01 = 1.0;
-        if (!pit.wheelGunFired1) {
-          pit.wheelGunFired1 = true;
-          if (r.isPlayer) this.sfxEvents.push({ type: 'wheel_gun' });
+      if (pit.serviceTimer < pit.preWorkDuration) {
+        // 사전 대기 구간(페널티 소화 및/또는 미예약 팀원 지각 출동) 동안 차체 접촉·잭업 금지
+        if (pit.unscheduled) {
+          const u = Math.max(0, Math.min(1, pit.serviceTimer / Math.max(0.2, pit.preWorkDuration)));
+          const sc = u < 0.25 ? 0 : (u - 0.25) / 0.75;
+          pit.crewScramble01 = sc;
+          pit.crewApproach01 =
+            sc > 0.75 ? ((sc - 0.75) / 0.25) * (pit.servedPenaltySec > 0 ? 0.22 : 0.32) : 0;
+        } else {
+          pit.crewScramble01 = 1;
+          pit.crewApproach01 = 0.22;
         }
-        const u = (p - 0.16) / 0.34;
-        pit.wheelDetachM = 0.55 * Math.sin(u * Math.PI * 0.5);
-      } else if (p < 0.82) {
-        pit.jackLiftM = 0.16;
-        pit.crewApproach01 = 1.0;
-        if (!pit.tiresSwapped) {
-          pit.tiresSwapped = true;
-          r.physics.servicePitStop(pit.nextCompound, pit.repairWing);
-          pit.pitStopsCompleted += 1;
-          if (!pit.usedCompounds.includes(pit.nextCompound)) {
-            pit.usedCompounds.push(pit.nextCompound);
+        pit.jackLiftM = 0;
+        pit.wheelDetachM = 0;
+        if (r.isPlayer && pit.qte.active) {
+          this.stepPlayerPitQte(r, dt, playerInput);
+        }
+      } else {
+        // 사전 대기 완료 시 미완료 타이밍 QTE 최종 판정 및 페널티 실제 차감
+        if (r.isPlayer && pit.qte.active && pit.qte.stage !== 'DONE') {
+          this.stepPlayerPitQte(r, dt, playerInput);
+        }
+        pit.crewScramble01 = 1;
+        if (pit.servedPenaltySec > 0 && !pit.penaltyApplied) {
+          pit.penaltyApplied = true;
+          r.physics.state.penaltySeconds = Math.max(
+            0,
+            r.physics.state.penaltySeconds - pit.servedPenaltySec
+          );
+          if (r.isPlayer) {
+            const remPen = r.physics.state.penaltySeconds;
+            this.pushAlert(
+              remPen > 0
+                ? `페널티 ${pit.servedPenaltySec.toFixed(0)}s 소화 완료 (잔여 +${remPen.toFixed(0)}s) · 타이어 교체 개시!`
+                : `페널티 ${pit.servedPenaltySec.toFixed(0)}s 전액 소화 완료! 타이어 교체 개시!`,
+              'drs',
+              2.4
+            );
           }
         }
-        if (p >= 0.72 && !pit.wheelGunFired2) {
-          pit.wheelGunFired2 = true;
-          if (r.isPlayer) this.sfxEvents.push({ type: 'wheel_gun' });
+
+        const workElapsed = Math.max(0, pit.serviceTimer - pit.preWorkDuration);
+        const workDuration = Math.max(0.5, pit.serviceDuration - pit.preWorkDuration);
+        const p = Math.min(1, workElapsed / workDuration);
+
+        if (p < 0.16) {
+          const u = p / 0.16;
+          pit.jackLiftM = 0.16 * u;
+          pit.crewApproach01 = 0.45 + 0.55 * u;
+          pit.wheelDetachM = 0;
+        } else if (p < 0.5) {
+          pit.jackLiftM = 0.16;
+          pit.crewApproach01 = 1.0;
+          if (!pit.wheelGunFired1) {
+            pit.wheelGunFired1 = true;
+            if (r.id === focusId) this.sfxEvents.push({ type: 'wheel_gun' });
+          }
+          const u = (p - 0.16) / 0.34;
+          pit.wheelDetachM = 0.55 * Math.sin(u * Math.PI * 0.5);
+        } else if (p < 0.82) {
+          pit.jackLiftM = 0.16;
+          pit.crewApproach01 = 1.0;
+          if (!pit.tiresSwapped) {
+            pit.tiresSwapped = true;
+            r.physics.servicePitStop(pit.nextCompound, pit.repairWing);
+            pit.pitStopsCompleted += 1;
+            if (!pit.usedCompounds.includes(pit.nextCompound)) {
+              pit.usedCompounds.push(pit.nextCompound);
+            }
+            if (r.isPlayer) {
+              this.pitStrategy.options = null;
+              this.pitStrategy.selectedId = null;
+              this.pitStrategy.manualOverride = false;
+              this.pitStrategy.customTireOverride = false;
+              this.strategyAutoRequestedLap = -1;
+              const curCat = getTireCategory(pit.nextCompound);
+              this.strategyWeatherBucket = curCat === 'slick' ? 'dry' : curCat;
+            }
+          }
+          if (p >= 0.72 && !pit.wheelGunFired2) {
+            pit.wheelGunFired2 = true;
+            if (r.id === focusId) this.sfxEvents.push({ type: 'wheel_gun' });
+          }
+          const u = (p - 0.5) / 0.32;
+          pit.wheelDetachM = 0.55 * (1 - u);
+        } else {
+          const u = (p - 0.82) / 0.18;
+          pit.jackLiftM = 0.16 * (1 - u);
+          pit.wheelDetachM = 0;
+          pit.crewApproach01 = 1.0 - u;
         }
-        const u = (p - 0.5) / 0.32;
-        pit.wheelDetachM = 0.55 * (1 - u);
-      } else {
-        const u = (p - 0.82) / 0.18;
-        pit.jackLiftM = 0.16 * (1 - u);
-        pit.wheelDetachM = 0;
-        pit.crewApproach01 = 1.0 - u;
       }
 
       // 타이어 교체 완료 시 내 출발 경로의 패스트 레인 트래픽만 확인 -> 막혀 있으면 짧게 대기(최대 2.8초)
@@ -2052,8 +3086,10 @@ export class RaceSessionManager {
           pit.crewApproach01 = 0;
           pit.greenLight = true;
           if (r.isPlayer) {
-            this.sfxEvents.push({ type: 'light_beep', isGo: true });
             this.pushAlert('GO! GO! GO! · 피트 탈출 중 (80 km/h 리미터)', 'drs', 2.2);
+          }
+          if (r.id === focusId) {
+            this.sfxEvents.push({ type: 'light_beep', isGo: true });
           }
         }
       }
@@ -2094,6 +3130,13 @@ export class RaceSessionManager {
         pit.jackLiftM = 0;
         pit.wheelDetachM = 0;
         pit.crewApproach01 = 0;
+        pit.unscheduled = false;
+        pit.crewDelaySec = 0;
+        pit.crewScramble01 = 1;
+        pit.servedPenaltySec = 0;
+        pit.penaltyApplied = false;
+        pit.preWorkDuration = 0;
+        pit.qte = createInitialPitQteState();
         if (r.isPlayer) {
           this.pushAlert('PIT EXIT 완료 · 정상 레이스 복귀!', 'info', 2.0);
         }
@@ -2162,15 +3205,14 @@ export class RaceSessionManager {
     }
     const pSt = this.player.physics.state;
 
-    // 플레이어 리타이어(DNF) 발생 시 2.2초 후 결과 화면으로 전환
+    // 플레이어 리타이어(DNF) 발생 시 2.2초 후 포디움/결과 화면으로 전환
     if (pSt.retired) {
       if (this.playerDnfFinishTimer === 0) {
         this.pushAlert('CRITICAL DAMAGE · 차량 파손으로 리타이어(DNF)', 'penalty', 4.0);
       }
       this.playerDnfFinishTimer += dt;
       if (this.playerDnfFinishTimer >= 2.2) {
-        this.finalizeRaceStandings();
-        this.phase = 'RACE_RESULTS';
+        this.finishRaceToPodium();
       }
       return;
     }
@@ -2192,6 +3234,287 @@ export class RaceSessionManager {
       }
     }
     this.playerBlueFlag = blue;
+  }
+
+  /** 날씨 변화 및 예보 이벤트에 맞춰 레이스 컨트롤 알림과 엔지니어 무전을 발행한다. */
+  private handleWeatherEvents(events: WeatherEvent[]): void {
+    if (events.length === 0) return;
+    for (const ev of events) {
+      if (ev.type === 'forecast_rain') {
+        const eta = Math.max(5, Math.round(ev.etaSec ?? 25));
+        this.pushTeamRadio(
+          `레이더에 비구름이 포착됐습니다! 약 ${eta}초 후 비가 예상됩니다.`,
+          'warn',
+          5.0,
+          2,
+          'weather'
+        );
+      } else if (ev.type === 'forecast_dry') {
+        const eta = Math.max(5, Math.round(ev.etaSec ?? 25));
+        this.pushTeamRadio(
+          `곧 비구름이 물러갑니다. 약 ${eta}초 후 비가 그칠 전망입니다.`,
+          'info',
+          4.8,
+          2,
+          'weather'
+        );
+      } else if (ev.type === 'forecast_heavy_rain') {
+        const eta = Math.max(5, Math.round(ev.etaSec ?? 25));
+        this.pushAlert('HEAVY RAIN INCOMING · 곧 폭우 악화 예상', 'warn', 3.4);
+        this.pushTeamRadio(
+          `레이더에 강한 비구름이 접근 중입니다! 약 ${eta}초 후 폭우로 강해질 전망입니다.`,
+          'warn',
+          5.0,
+          3,
+          'weather'
+        );
+      } else if (ev.type === 'forecast_rain_easing') {
+        const eta = Math.max(5, Math.round(ev.etaSec ?? 25));
+        this.pushAlert('RAIN EASING · 곧 빗줄기 약화 예상', 'info', 3.0);
+        this.pushTeamRadio(
+          `강한 비구름이 빠져나가고 있습니다. 약 ${eta}초 후 빗줄기가 약해질 전망입니다.`,
+          'info',
+          4.8,
+          2,
+          'weather'
+        );
+      } else if (ev.type === 'rain_started') {
+        this.pushAlert('RAIN STARTED · 트랙에 비가 내리기 시작했습니다', 'warn', 3.4);
+        this.pushTeamRadio(
+          '비가 내리기 시작했습니다! 노면 젖음도가 올라가고 있으니 크로스오버 시점을 주시하세요.',
+          'warn',
+          5.2,
+          3,
+          'weather'
+        );
+      } else if (ev.type === 'heavy_rain') {
+        this.pushAlert('HEAVY RAIN · 폭우 경보! 수막현상 주의', 'penalty', 3.8);
+        this.pushTeamRadio(
+          '폭우로 악화되었습니다! 시야와 수막현상에 주의하고 풀 웨트(W) 교체를 검토하세요.',
+          'urgent',
+          5.4,
+          4,
+          'weather'
+        );
+      } else if (ev.type === 'rain_stopped') {
+        this.pushAlert('RAIN STOPPED · 비가 그쳤습니다 · 노면 건조 중', 'info', 3.4);
+        this.pushTeamRadio(
+          '비가 그쳤습니다. 노면이 서서히 마르고 있으니 슬릭 전환 타이밍을 준비하세요.',
+          'info',
+          5.0,
+          3,
+          'weather'
+        );
+      } else if (ev.type === 'drs_disabled') {
+        this.pushAlert('DRS DISABLED · 우천 노면 안전 규정 (젖음도 25% 이상)', 'warn', 3.2);
+      } else if (ev.type === 'drs_enabled') {
+        this.pushAlert('DRS ENABLED · 노면 건조 확인, DRS 사용 가능', 'drs', 2.8);
+      }
+    }
+  }
+
+  /** 차량 특성·기상/예보·포지션/격차를 반영해 Plan A / Plan B 능동 피트 전략을 산출·제안한다. */
+  private proposeTeamStrategies(reason: StrategyTriggerReason): void {
+    if (!this.isMultiCarRace() || this.raceLaps < 2) return;
+    const pSt = this.player.physics.state;
+    // 마지막 랩에서는 피트 전략 제안 금지
+    if (pSt.retired || pSt.lap >= this.raceLaps) return;
+    if (this.player.pit.requested || this.player.pit.stage !== 'NONE') return;
+
+    const pIdx = this.racers.findIndex((r) => r.isPlayer);
+    const aheadRacer = pIdx > 0 ? this.racers[pIdx - 1] : null;
+    const behindRacer = pIdx >= 0 && pIdx < this.racers.length - 1 ? this.racers[pIdx + 1] : null;
+    const gapAheadSec = aheadRacer ? this.player.intervalSec : null;
+    const gapBehindSec = behindRacer ? behindRacer.intervalSec : null;
+    const estLapSec = pSt.bestLapTime ?? pSt.lastLapTime ?? this.getReferenceLapSec();
+
+    const advice = computeAdaptivePitStrategy({
+      carStats: this.player.team.carStats,
+      weather: this.weatherManager.getState(),
+      position: this.player.position,
+      totalRacers: this.racers.length,
+      gapAheadSec,
+      gapBehindSec,
+      currentLap: pSt.lap,
+      raceLaps: this.raceLaps,
+      currentCompound: pSt.tireCompound,
+      tireLife: pSt.tireLife,
+      frontWingDamage: pSt.frontWingDamage,
+      pitStopsCompleted: this.player.pit.pitStopsCompleted,
+      reason,
+      estLapSec,
+    });
+    if (!advice) return;
+
+    this.pitStrategy = {
+      options: advice.options,
+      selectedId: null,
+      manualOverride: false,
+      customTireOverride: false,
+      triggerReason: reason,
+      contextSummary: advice.contextSummary,
+    };
+
+    if (reason === 'wing_damage') this.radioWingWarned = true;
+    if (reason === 'tire_cliff') this.radioCliffWarned = true;
+
+    const priority: RadioPriority =
+      reason === 'initial' ||
+      reason === 'weather_forecast' ||
+      reason === 'weather_worsening' ||
+      reason === 'weather_easing'
+        ? 3
+        : reason === 'position_shift'
+          ? 2
+          : 4;
+    this.pushTeamRadio(advice.radioText, advice.radioTone, 5.5, priority, 'strategy');
+  }
+
+  /** 팀 전략 제안 타이밍(초기·기상·포지션 변화)과 선택 전략 자동 피트인 예약을 갱신한다(마지막 랩 전면 차단). */
+  private updateTeamStrategy(): void {
+    if (!this.isMultiCarRace() || this.phase !== 'RACING' || this.raceLaps < 2) return;
+    const pSt = this.player.physics.state;
+    const pit = this.player.pit;
+    if (pSt.retired || pit.stage !== 'NONE') return;
+
+    // 마지막 랩 진입 시 피트 전략 제안 및 피트 유도 알림을 완전히 차단한다.
+    if (pSt.lap >= this.raceLaps) {
+      if (this.pitStrategy.options && this.pitStrategy.selectedId === null) {
+        this.pitStrategy.options = null;
+        this.pitStrategy.contextSummary = '';
+      }
+      return;
+    }
+
+    if (pSt.frontWingDamage < 0.05 && pSt.tireLife > 0.45) {
+      this.strategyUrgentProposed = false;
+    }
+
+    const weather = this.weatherManager.getState();
+    const wetness = weather.trackWetness;
+    const curCat = getTireCategory(pSt.tireCompound);
+    const needWetBucket = wetness >= 0.68 ? 'wet' : wetness >= 0.24 ? 'inter' : 'dry';
+
+    if (
+      !pit.requested &&
+      this.raceElapsedSec >= 2.0 &&
+      ((curCat === 'slick' && wetness >= 0.24) ||
+        (curCat === 'inter' && wetness >= 0.68) ||
+        (curCat !== 'slick' && wetness <= 0.19))
+    ) {
+      if (this.strategyWeatherBucket !== needWetBucket) {
+        this.strategyWeatherBucket = needWetBucket;
+        this.strategyInitialProposed = true;
+        this.proposeTeamStrategies(needWetBucket === 'dry' ? 'weather_dry' : 'weather_wet');
+        return;
+      }
+    }
+
+    if (!this.strategyInitialProposed && this.raceElapsedSec >= 1.5 && pit.pitStopsCompleted === 0) {
+      this.strategyInitialProposed = true;
+      this.lastStrategyPosTier =
+        this.player.position <= 3 ? 'front' : this.player.position <= 12 ? 'mid' : 'back';
+      this.proposeTeamStrategies('initial');
+      return;
+    }
+
+    if (
+      !this.strategyUrgentProposed &&
+      !pit.requested &&
+      (pSt.frontWingDamage >= 0.16 || pSt.tireLife <= 0.3)
+    ) {
+      this.strategyUrgentProposed = true;
+      this.proposeTeamStrategies(pSt.frontWingDamage >= 0.16 ? 'wing_damage' : 'tire_cliff');
+      return;
+    }
+
+    // 중기·단기 기상 전망 변화(약 1.45랩 이내)에 따른 선제 피트 전략 갱신 (기존 Plan 선택 중이어도 수동 예약 전이면 재제안)
+    const outlook = weather.forecast.outlook;
+    const estLapSec = pSt.bestLapTime ?? pSt.lastLapTime ?? this.getReferenceLapSec();
+    const forecastWindowSec = Math.max(45, estLapSec * 1.45);
+    const outlookKey =
+      outlook.phase !== 'steady_dry' &&
+      outlook.phase !== 'steady_wet' &&
+      outlook.etaSec !== null &&
+      outlook.etaSec <= forecastWindowSec
+        ? `${weather.condition}->${outlook.phase}`
+        : '';
+    if (
+      outlookKey &&
+      outlookKey !== this.lastForecastAlertedKey &&
+      !pit.requested &&
+      !this.pitStrategy.manualOverride
+    ) {
+      if (outlook.phase === 'intensifying_heavy') {
+        this.lastForecastAlertedKey = outlookKey;
+        this.proposeTeamStrategies('weather_worsening');
+        return;
+      }
+      if (
+        outlook.phase === 'easing_to_light' ||
+        (outlook.phase === 'drying_soon' && wetness >= 0.22)
+      ) {
+        this.lastForecastAlertedKey = outlookKey;
+        this.proposeTeamStrategies('weather_easing');
+        return;
+      }
+      if (outlook.phase === 'rain_approaching' && wetness < 0.22) {
+        this.lastForecastAlertedKey = outlookKey;
+        this.proposeTeamStrategies('weather_forecast');
+        return;
+      }
+    }
+
+    // 순위 구간(선두/중위/하위) 변동 시 능동 전략 재평가 (25초 쿨다운, 수동 오버라이드 존중)
+    const curPosTier: 'front' | 'mid' | 'back' =
+      this.player.position <= 3 ? 'front' : this.player.position <= 12 ? 'mid' : 'back';
+    if (
+      this.strategyInitialProposed &&
+      curPosTier !== this.lastStrategyPosTier &&
+      this.strategyReevalCooldown <= 0 &&
+      !pit.requested &&
+      !this.pitStrategy.manualOverride &&
+      this.pitStrategy.selectedId === null &&
+      this.pitStrategy.triggerReason !== 'wing_damage' &&
+      this.pitStrategy.triggerReason !== 'tire_cliff'
+    ) {
+      this.lastStrategyPosTier = curPosTier;
+      this.strategyReevalCooldown = 25;
+      this.proposeTeamStrategies('position_shift');
+      return;
+    }
+
+    if (
+      this.pitStrategy.selectedId !== null &&
+      !this.pitStrategy.manualOverride &&
+      this.pitStrategy.options
+    ) {
+      const chosen = this.pitStrategy.options[this.pitStrategy.selectedId - 1];
+      if (
+        chosen &&
+        pSt.lap >= chosen.targetLap &&
+        !pit.requested &&
+        this.strategyAutoRequestedLap !== pSt.lap
+      ) {
+        if (!this.pitStrategy.customTireOverride) {
+          pit.nextCompound = chosen.compound;
+        }
+        pit.requested = true;
+        this.strategyAutoRequestedLap = pSt.lap;
+        this.pushAlert(
+          `${chosen.code} 실행 · BOX THIS LAP (${pit.nextCompound.toUpperCase()})`,
+          'info',
+          3.0
+        );
+        this.pushTeamRadio(
+          `${chosen.code} 목표 랩입니다. 이번 랩 박스! ${pit.nextCompound.toUpperCase()} 타이어 준비 완료.`,
+          'info',
+          4.2,
+          3,
+          'strategy'
+        );
+      }
+    }
   }
 
   /** 차량 완주를 처리하고 2랩 이상 멀티카 레이스 최소 1회 의무 피트스톱 미준수 시 페널티를 부과한다. */
@@ -2223,7 +3546,8 @@ export class RaceSessionManager {
   private updateEngineerRadio(dt: number): void {
     if (!this.isMultiCarRace() || this.phase !== 'RACING') return;
     const pSt = this.player.physics.state;
-    if (pSt.retired || this.player.pit.stage !== 'NONE') return;
+    // 마지막 랩에서는 피트 권장/유도 무전을 차단해 파이널 랩 주행에 집중하도록 한다.
+    if (pSt.retired || this.player.pit.stage !== 'NONE' || pSt.lap >= this.raceLaps) return;
 
     if (pSt.frontWingDamage < 0.05) this.radioWingWarned = false;
     if (pSt.tireLife > 0.35) this.radioCliffWarned = false;
@@ -2235,19 +3559,23 @@ export class RaceSessionManager {
         this.pushTeamRadio(
           '피트스톱 완료! 최소 1회 의무 피트 규정을 충족했습니다. 목표 페이스를 유지하세요.',
           'info',
-          4.0
+          4.0,
+          3,
+          'mandatory_pit'
         );
         return;
       }
       if (pit.pitStopsCompleted === 0 && !pit.requested) {
         const isFinalPitChance =
-          pSt.lap >= this.raceLaps || (pSt.lap === this.raceLaps - 1 && pSt.trackProgressT >= 0.72);
+          pSt.lap === this.raceLaps - 1 && pSt.trackProgressT >= 0.55;
         if (isFinalPitChance && !this.radioMandatoryPitUrgent) {
           this.radioMandatoryPitUrgent = true;
           this.pushTeamRadio(
             `의무 피트스톱 미완료! 이번 랩 피트인(H)하지 않으면 완주 시 +${MANDATORY_PIT_PENALTY_SEC}초 페널티가 부과됩니다!`,
             'urgent',
-            5.2
+            5.2,
+            4,
+            'mandatory_pit'
           );
           return;
         }
@@ -2261,7 +3589,9 @@ export class RaceSessionManager {
           this.pushTeamRadio(
             `의무 피트스톱 1회가 남아 있습니다. 곧 피트 윈도우 진입하니 피트인(H) 전략을 준비하세요.`,
             'warn',
-            4.5
+            4.5,
+            3,
+            'mandatory_pit'
           );
           return;
         }
@@ -2274,7 +3604,9 @@ export class RaceSessionManager {
       this.pushTeamRadio(
         '프론트윙 파손 확인! 언더스티어와 타이어 마모가 빨라집니다 — 피트 수리를 권장합니다.',
         'urgent',
-        5.0
+        5.0,
+        4,
+        'damage'
       );
       return;
     }
@@ -2285,12 +3617,44 @@ export class RaceSessionManager {
       this.pushTeamRadio(
         '타이어 절벽(Tire Cliff) 진입! 그립이 급격히 떨어집니다 — 이번 랩 피트인을 권장합니다.',
         'urgent',
-        5.0
+        5.0,
+        4,
+        'tire'
       );
       return;
     }
 
-    // 3. 그래블·잔디 이탈 직후 타이어 오염 경고
+    // 2.5 수막현상(Aquaplaning) 및 마른 노면 우천 타이어 과열 경고
+    const curWetness = this.weatherManager.getState().trackWetness;
+    if (pSt.aquaplaning >= 0.35 && this.radioAquaCooldown <= 0) {
+      this.radioAquaCooldown = 20.0;
+      this.pushTeamRadio(
+        '수막현상이 발생했습니다! 슬릭 타이어는 위험하니 감속하고 피트인을 검토하세요.',
+        'urgent',
+        4.6,
+        3,
+        'tire'
+      );
+      return;
+    }
+    if (
+      isWetTire(pSt.tireCompound) &&
+      curWetness <= 0.12 &&
+      pSt.speedMps > 20 &&
+      this.radioWetOverheatCooldown <= 0
+    ) {
+      this.radioWetOverheatCooldown = 25.0;
+      this.pushTeamRadio(
+        '마른 노면에서 우천 타이어가 급속 과열되고 있습니다! 슬릭 타이어로 교체하세요.',
+        'warn',
+        4.6,
+        3,
+        'tire'
+      );
+      return;
+    }
+
+    // 3. 그래블·잔디 이탈 직후 타이어 오염 경고 (비중요 텔레메트리 -> 상위 무전 중 폐기)
     if (
       pSt.tireDirt >= 0.45 &&
       (pSt.surface === 'asphalt' || pSt.surface === 'kerb') &&
@@ -2300,12 +3664,14 @@ export class RaceSessionManager {
       this.pushTeamRadio(
         '타이어에 이물질이 묻었습니다. 2~3초간 그립이 떨어지니 코너 진입을 조심하세요.',
         'warn',
-        3.8
+        3.8,
+        1,
+        'telemetry'
       );
       return;
     }
 
-    // 4. 고속 코너 더티 에어 지속 경고
+    // 4. 고속 코너 더티 에어 지속 경고 (비중요 텔레메트리 -> 상위 무전 중 폐기)
     if (pSt.dirtyAir >= 0.35) {
       this.radioDirtyAirHoldTimer += dt;
       if (this.radioDirtyAirHoldTimer >= 3.2 && this.radioDirtyAirCooldown <= 0) {
@@ -2314,7 +3680,9 @@ export class RaceSessionManager {
         this.pushTeamRadio(
           '앞차 더티 에어가 강합니다. 코너에서 라인을 살짝 비켜 다운포스와 타이어를 관리하세요.',
           'info',
-          4.2
+          4.2,
+          1,
+          'telemetry'
         );
       }
     } else {
@@ -2505,7 +3873,11 @@ export class RaceSessionManager {
     this.sfxEvents = [];
     const ps = this.player.physics.state;
     const holdLastLap = ps.lapSummaryHoldTimer > 0 && ps.sectorTimes[0] === null;
-    const teamPitCrewStates = this.teams.map(() => ({ approach01: 0, greenLight: false }));
+    const teamPitCrewStates = this.teams.map(() => ({
+      approach01: 0,
+      greenLight: false,
+      scrambling01: 1,
+    }));
     let pitCrewApproach01 = this.player.pit.crewApproach01;
     let pitCrewGreenLight = this.player.pit.greenLight;
     for (const r of this.racers) {
@@ -2515,6 +3887,15 @@ export class RaceSessionManager {
           teamPitCrewStates[tIdx].approach01,
           r.pit.crewApproach01
         );
+        if (
+          r.pit.unscheduled &&
+          (r.pit.stage === 'ENTERING' || r.pit.stage === 'STOPPING' || r.pit.stage === 'SERVICING')
+        ) {
+          teamPitCrewStates[tIdx].scrambling01 = Math.min(
+            teamPitCrewStates[tIdx].scrambling01,
+            r.pit.crewScramble01
+          );
+        }
         if (r.pit.greenLight) {
           teamPitCrewStates[tIdx].greenLight = true;
         }
@@ -2543,6 +3924,12 @@ export class RaceSessionManager {
       playerBlueFlag: this.playerBlueFlag,
       alert: this.alert ? { ...this.alert } : null,
       teamRadio: this.teamRadio ? { ...this.teamRadio } : null,
+      pitStrategy: {
+        ...this.pitStrategy,
+        options: this.pitStrategy.options
+          ? [{ ...this.pitStrategy.options[0] }, { ...this.pitStrategy.options[1] }]
+          : null,
+      },
       racers: this.racers,
       player: this.player,
       practiceLaps: this.practiceLaps,
@@ -2558,6 +3945,12 @@ export class RaceSessionManager {
       pitCrewApproach01,
       pitCrewGreenLight,
       teamPitCrewStates,
+      weather: this.weatherManager.getState(),
+      spectateRacerId: this.spectateRacerId,
+      finishedCount: this.racers.filter((r) => r.physics.state.finished).length,
+      activeRacersCount: this.racers.filter((r) => !r.physics.state.retired).length,
+      podiumEntries:
+        this.phase === 'PODIUM' || this.phase === 'RACE_RESULTS' ? this.buildPodiumEntries() : [],
       sfxEvents: events,
     };
   }

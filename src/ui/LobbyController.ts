@@ -1,5 +1,6 @@
 import type { AiDifficulty } from '../ai/AiDriver';
 import type { TireCompound } from '../physics/CarPhysics';
+import type { WeatherPreset } from '../race/WeatherManager';
 import type { TeamDef, TeamDriverDef, TrackCatalogItem } from '../track/types';
 
 export type ScreenMode = 'lobby' | 'solo' | 'garage' | 'race';
@@ -10,12 +11,13 @@ export interface LobbyCallbacks {
   onSelectionChanged: (team: TeamDef, driver: TeamDriverDef) => void;
   onTrackChanged: (trackId: string) => void;
   onScreenModeChanged: (mode: ScreenMode) => void;
-  onStartTimeTrial: () => void;
-  onStartQuickRace: (difficulty: AiDifficulty, raceLaps: number) => void;
+  onStartTimeTrial: (weather: WeatherPreset) => void;
+  onStartQuickRace: (difficulty: AiDifficulty, raceLaps: number, weather: WeatherPreset) => void;
   onStartFullRace: (
     difficulty: AiDifficulty,
     raceLaps: number,
-    startCompound: TireCompound
+    startCompound: TireCompound,
+    weather: WeatherPreset
   ) => void;
   onOpenSettings: () => void;
   isSettingsOpen: () => boolean;
@@ -24,6 +26,7 @@ export interface LobbyCallbacks {
 const STORAGE_KEY = 'imola_selected_garage_v1';
 const QUICK_PREFS_KEY = 'imola_quick_race_prefs_v1';
 export const TRACK_STORAGE_KEY = 'apex_gp_selected_track_v1';
+const WEATHER_STORAGE_KEY = 'apex_gp_weather_preset_v1';
 
 const STAT_ROWS: { key: keyof TeamDef['carStats']; label: string }[] = [
   { key: 'topSpeed', label: '최고속도' },
@@ -70,6 +73,7 @@ export class LobbyController {
   private fullDifficulty: AiDifficulty = 'normal';
   private fullLapsMode: FullLapsMode = 'full';
   private fullStartCompound: TireCompound = 'medium';
+  private selectedWeather: WeatherPreset = 'dry';
   private toastTimer: number | null = null;
 
   constructor(
@@ -86,6 +90,7 @@ export class LobbyController {
     this.callbacks = callbacks;
     this.restoreSelection();
     this.restoreQuickPrefs();
+    this.restoreWeatherPreset();
     this.bindButtons();
     this.renderAll();
     this.renderCircuitSelectors();
@@ -117,7 +122,7 @@ export class LobbyController {
   private renderCircuitSelectors(): void {
     const activeTrack = this.getSelectedTrack();
     this.soloTtDescEl.textContent = `${activeTrack.shortName} 서킷 단독 주행 · S1/S2/S3 및 베스트 랩 기록`;
-    this.soloFullDescEl.textContent = `Q1/Q2/Q3 → ${activeTrack.fullLaps}랩 · S/M/H 타이어 피트스톱 · 풀 플래그`;
+    this.soloFullDescEl.textContent = `Q1/Q2/Q3 → ${activeTrack.fullLaps}랩 · S/M/H/I/W 타이어 피트스톱 · 풀 플래그`;
     this.quickLapsMainBtn.textContent = `${activeTrack.quickLaps}랩 (1/3)`;
     this.fullLapsMainBtn.textContent = `${activeTrack.fullLaps}랩 (풀)`;
     this.fullLapsHalfBtn.textContent = `${Math.max(15, Math.round(activeTrack.fullLaps * 0.5))}랩 (1/2)`;
@@ -190,7 +195,29 @@ export class LobbyController {
     }
   }
 
+  private restoreWeatherPreset(): void {
+    try {
+      const saved = localStorage.getItem(WEATHER_STORAGE_KEY);
+      if (saved === 'dry' || saved === 'wet' || saved === 'dynamic') {
+        this.selectedWeather = saved;
+      }
+    } catch {
+      // 스토리지 오류 무시
+    }
+  }
+
+  private persistWeatherPreset(): void {
+    try {
+      localStorage.setItem(WEATHER_STORAGE_KEY, this.selectedWeather);
+    } catch {
+      // 스토리지 오류 무시
+    }
+  }
+
   private renderQuickPrefs(): void {
+    document.querySelectorAll<HTMLButtonElement>('#solo-weather-pills .opt-pill').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.weather === this.selectedWeather);
+    });
     document.querySelectorAll<HTMLButtonElement>('#quick-diff-pills .opt-pill').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.diff === this.quickDifficulty);
     });
@@ -280,11 +307,25 @@ export class LobbyController {
     document.getElementById('btn-solo-back')!.addEventListener('click', () => {
       this.setScreenMode('lobby');
     });
+    document.querySelectorAll<HTMLButtonElement>('#solo-weather-pills .opt-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const w = btn.dataset.weather as WeatherPreset | undefined;
+        if (w === 'dry' || w === 'wet' || w === 'dynamic') {
+          this.selectedWeather = w;
+          this.persistWeatherPreset();
+          this.renderQuickPrefs();
+        }
+      });
+    });
     document.getElementById('btn-solo-timetrial')!.addEventListener('click', () => {
-      this.callbacks.onStartTimeTrial();
+      this.callbacks.onStartTimeTrial(this.selectedWeather);
     });
     document.getElementById('btn-solo-quick')!.addEventListener('click', () => {
-      this.callbacks.onStartQuickRace(this.quickDifficulty, this.getResolvedQuickLaps());
+      this.callbacks.onStartQuickRace(
+        this.quickDifficulty,
+        this.getResolvedQuickLaps(),
+        this.selectedWeather
+      );
     });
     document.querySelectorAll<HTMLButtonElement>('#quick-diff-pills .opt-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -310,7 +351,8 @@ export class LobbyController {
       this.callbacks.onStartFullRace(
         this.fullDifficulty,
         this.getResolvedFullLaps(),
-        this.fullStartCompound
+        this.fullStartCompound,
+        this.selectedWeather
       );
     });
     document.querySelectorAll<HTMLButtonElement>('#full-diff-pills .opt-pill').forEach((btn) => {
@@ -334,7 +376,13 @@ export class LobbyController {
     document.querySelectorAll<HTMLButtonElement>('#full-tire-pills .opt-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tire = btn.dataset.tire as TireCompound | undefined;
-        if (tire === 'soft' || tire === 'medium' || tire === 'hard') {
+        if (
+          tire === 'soft' ||
+          tire === 'medium' ||
+          tire === 'hard' ||
+          tire === 'intermediate' ||
+          tire === 'wet'
+        ) {
           this.fullStartCompound = tire;
           this.renderQuickPrefs();
         }
