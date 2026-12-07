@@ -20,6 +20,8 @@ const CAR_HALF_WIDTH = 1.16;
 const CAR_HALF_LENGTH = 2.68;
 const CAR_CENTER_FWD_OFFSET = 0.25;
 const BARRIER_WALL_OFFSET = 30.3;
+const FRONT_WING_DURABILITY_MULT = 1.5; // 프론트윙 내구도 +50% 상향
+const BASE_TIRE_WEAR_RATE = 0.00038 * 1.3; // 타이어 기본 마모 속도 +30% 상향
 
 interface WheelSpec {
   readonly lx: number;
@@ -130,6 +132,7 @@ export interface ExternalRaceFactors {
   enableDamage?: boolean;
   autoHealDamage?: boolean;
   allowRetirement?: boolean;
+  allowTireCliff?: boolean;
   tireWearScale?: number;
   trackLimitsEnabled?: boolean;
   invalidateOnOffTrack?: boolean;
@@ -487,7 +490,11 @@ export class CarPhysics {
   }
 
   public applyImpactDamage(intensity: number, allowRetirement = false): void {
-    const added = Math.max(0, Math.min(0.22, intensity * 0.16));
+    // 프론트윙 내구도 +50% 상향: 동일 충격 시 손상량을 1/1.5배로 경감
+    const added = Math.max(
+      0,
+      Math.min(0.22 / FRONT_WING_DURABILITY_MULT, (intensity * 0.16) / FRONT_WING_DURABILITY_MULT)
+    );
     this.state.frontWingDamage = Math.min(0.4, this.state.frontWingDamage + added);
     if (allowRetirement && intensity > 0.35) {
       const chassisAdd = Math.max(0, (intensity - 0.35) * 0.52);
@@ -987,14 +994,14 @@ export class CarPhysics {
       const dirtyAirWearMult = 1 + s.dirtyAir * 0.18;
       const wearScale = ext?.tireWearScale ?? 1.0;
       const wearRate =
-        0.00038 *
+        BASE_TIRE_WEAR_RATE *
         this.tireMgmtMult *
         compoundSpec.wearMult *
         wearScale *
         loadFactor *
         wingWearMult *
         dirtyAirWearMult;
-      const minFloor = ext?.allowRetirement ? 0.15 : 0.3;
+      const minFloor = ext?.allowTireCliff || ext?.allowRetirement ? 0.15 : 0.3;
       s.tireLife = Math.max(minFloor, s.tireLife - wearRate * dt);
     }
 
@@ -1028,7 +1035,7 @@ export class CarPhysics {
       s.cumulativeDistance > 50 &&
       this.trackLimitCooldown <= 0
     ) {
-      this.trackLimitCooldown = 2.0;
+      this.trackLimitCooldown = 2.5;
 
       // 급코너 안쪽 고속 코너 컷팅 판정 (좌회전=+curvature -> 내측은 -lat, 우회전=-curvature -> 내측은 +lat)
       const trueCurv = postProj.sample.curvature * 2.0;
@@ -1039,10 +1046,10 @@ export class CarPhysics {
             ? postProj.lateralOffset - postProj.sample.widthRight
             : -999;
       const isSevereCornerCut =
-        Math.abs(trueCurv) >= 0.012 && insideExcess >= 1.2 && s.speedMps > 24;
+        Math.abs(trueCurv) >= 0.012 && insideExcess >= 1.6 && s.speedMps > 28;
 
       if (ext.strictQualiTrackLimits) {
-        const added = isSevereCornerCut ? 5 : 3;
+        const added = isSevereCornerCut ? 3 : 2;
         s.trackLimitWarnings += 1;
         s.penaltySeconds += added;
         event = {
@@ -1053,17 +1060,17 @@ export class CarPhysics {
         };
       } else if (isSevereCornerCut) {
         s.trackLimitWarnings += 1;
-        s.penaltySeconds += 5;
+        s.penaltySeconds += 3;
         event = {
           type: 'corner_cut_penalty',
           warnings: s.trackLimitWarnings,
           penaltySeconds: s.penaltySeconds,
-          addedPenaltySec: 5,
+          addedPenaltySec: 3,
         };
       } else {
         s.trackLimitWarnings += 1;
-        if (s.trackLimitWarnings >= 4) {
-          const added = s.trackLimitWarnings >= 6 ? 10 : 5;
+        if (s.trackLimitWarnings >= 5) {
+          const added = s.trackLimitWarnings >= 8 ? 5 : 3;
           s.penaltySeconds += added;
           event = {
             type: 'track_limit_penalty',

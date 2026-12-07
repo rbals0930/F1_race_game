@@ -89,7 +89,7 @@
                     <span class="menu-btn-title">AI 퀵 레이스 (QUICK RACE)</span>
                     <span class="live-badge">PLAYABLE</span>
                   </div>
-                  <span class="menu-btn-desc">원샷 퀄리파잉 → 22대 그리드 스타트 · 슬립스트림/자동 DRS</span>
+                  <span class="menu-btn-desc">원샷 퀄리파잉 → 22대 그리드 스타트 · 피트스톱 · 슬립스트림/자동 DRS</span>
                 </button>
                 <div class="quick-options">
                   <div class="opt-group">
@@ -321,8 +321,9 @@
           <canvas id="minimap-canvas" width="210" height="150"></canvas>
         </div>
 
-        <!-- 우측 상단 미니맵 하단: 풀 레이스 전용 피트스톱 및 다음 타이어 전략 패널 -->
+        <!-- 우측 상단 미니맵 하단: 퀵·풀 레이스 전용 피트스톱 및 다음 타이어 전략 패널 -->
         <div class="hud-panel hud-pit-panel hidden" id="hud-pit-controls">
+          <div class="pit-mandatory-badge" id="hud-pit-mandatory">의무 피트 0/1</div>
           <div class="pit-panel-row">
             <button type="button" class="hud-btn pit-box-btn" id="btn-pit-box">BOX [H]</button>
           </div>
@@ -373,7 +374,7 @@
           <div class="quick-telemetry hidden" id="hud-quick-telemetry">
             <span class="qt-pill" id="hud-tire-life">TIRE 100%</span>
             <span class="qt-pill" id="hud-wing-status">WING OK</span>
-            <span class="qt-pill" id="hud-track-limits-pill">TL 0/3</span>
+            <span class="qt-pill" id="hud-track-limits-pill">TL 0/4</span>
             <span class="qt-pill" id="hud-penalty-pill">PEN +0s</span>
           </div>
         </div>

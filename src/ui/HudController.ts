@@ -157,6 +157,7 @@ export class HudController {
     (n) => document.getElementById(`pit-step-${n}`)!
   );
   private readonly pitControlsEl = document.getElementById('hud-pit-controls')!;
+  private readonly pitMandatoryEl = document.getElementById('hud-pit-mandatory')!;
   private readonly btnPitBox = document.getElementById('btn-pit-box')!;
   private readonly pitTireLabelEl = document.getElementById('hud-pit-tire-label')!;
   private readonly pitTireBtns = Array.from(
@@ -1320,7 +1321,7 @@ export class HudController {
     this.timingTowerEl.classList.toggle('hidden', !showTower);
     if (showTower) {
       if (this.towerTick % 6 === 0) {
-        this.renderTimingTower(snapshot.racers, isFullRace);
+        this.renderTimingTower(snapshot.racers, isQuick);
       }
       this.towerTick++;
     }
@@ -1350,7 +1351,7 @@ export class HudController {
     if (showQuickTel) {
       const tirePct = Math.round(car.tireLife * 100);
       const compShort = TIRE_COMPOUND_SPECS[car.tireCompound].short;
-      const baseTireText = isFullRace ? `[${compShort}] TIRE ${tirePct}%` : `TIRE ${tirePct}%`;
+      const baseTireText = `[${compShort}] TIRE ${tirePct}%`;
       const stateTag =
         car.tireDirt >= 0.25 ? ' · DIRTY' : tirePct <= 30 ? ' · CLIFF' : '';
       this.tireLifeEl.textContent = `${baseTireText}${stateTag}`;
@@ -1367,11 +1368,11 @@ export class HudController {
       this.wingStatusEl.className = `qt-pill${car.retired || dmgPct >= 50 ? ' danger' : dmgPct > 5 ? ' warn' : ''}`;
 
       const tlWarn = car.trackLimitWarnings;
-      this.trackLimitsPillEl.textContent = tlWarn > 3 ? `TL ${tlWarn} (PEN)` : `TL ${tlWarn}/3`;
+      this.trackLimitsPillEl.textContent = tlWarn > 4 ? `TL ${tlWarn} (PEN)` : `TL ${tlWarn}/4`;
       this.trackLimitsPillEl.className =
-        tlWarn >= 4
+        tlWarn >= 5
           ? 'qt-pill danger'
-          : tlWarn === 3
+          : tlWarn === 4
             ? 'qt-pill caution'
             : tlWarn >= 1
               ? 'qt-pill warn'
@@ -1390,12 +1391,24 @@ export class HudController {
       }
     }
 
-    // 풀 레이스 피트 전략 컨트롤(우측 상단 미니맵 하단) & 4단계 피트스톱 오버레이 갱신
-    const showPitControls = isFullRace && snapshot.phase === 'RACING' && !car.retired;
+    // 퀵·풀 레이스 피트 전략 컨트롤(우측 상단 미니맵 하단) & 4단계 피트스톱 오버레이 갱신
+    const showPitControls = isQuick && snapshot.phase === 'RACING' && !car.retired;
     this.pitControlsEl.classList.toggle('hidden', !showPitControls);
     if (showPitControls) {
       const pit = snapshot.player.pit;
       const inPit = pit.stage !== 'NONE';
+      const mandatoryActive = snapshot.raceLaps >= 2;
+      this.pitMandatoryEl.classList.toggle('hidden', !mandatoryActive);
+      if (mandatoryActive) {
+        const done = pit.pitStopsCompleted >= 1;
+        const remLaps = Math.max(0, snapshot.raceLaps - car.lap);
+        this.pitMandatoryEl.textContent = done
+          ? `의무 피트 완료 (${pit.pitStopsCompleted}회)`
+          : '의무 피트 0/1';
+        this.pitMandatoryEl.className = `pit-mandatory-badge${
+          done ? ' done' : remLaps <= 1 ? ' urgent' : ''
+        }`;
+      }
       const boxKey = formatKeyCode(this.bindings.pitBox);
       this.btnPitBox.textContent = inPit
         ? 'IN PIT'
@@ -1538,11 +1551,11 @@ export class HudController {
     ctx.restore();
   }
 
-  /** 풀 레이스 4단계 피트스톱 진행 오버레이(진입 -> 정차 -> 타이어 교체 -> 출발)를 갱신한다. */
+  /** 퀵·풀 레이스 4단계 피트스톱 진행 오버레이(진입 -> 정차 -> 타이어 교체 -> 출발)를 갱신한다. */
   private updatePitOverlay(snapshot: SessionSnapshot): void {
     const pit = snapshot.player.pit;
     const active =
-      snapshot.mode === 'FULL_RACE' &&
+      (snapshot.mode === 'QUICK_RACE' || snapshot.mode === 'FULL_RACE') &&
       snapshot.phase === 'RACING' &&
       pit.stage !== 'NONE';
     this.pitOverlayEl.classList.toggle('hidden', !active);
@@ -1963,8 +1976,9 @@ export class HudController {
 
       const tdPen = document.createElement('td');
       tdPen.className = 'mono';
+      const pen = r.physics.state.penaltySeconds;
       tdPen.textContent =
-        r.physics.state.penaltySeconds > 0 ? `+${r.physics.state.penaltySeconds}s` : '-';
+        pen > 0 ? `+${pen}s${r.pit.mandatoryPitPenaltyApplied ? ' (NO PIT)' : ''}` : '-';
 
       if (isQuali) {
         tr.append(tdPos, tdDrv, tdTeam, tdTime, tdPen);

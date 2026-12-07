@@ -2360,6 +2360,32 @@ body,
   color: #fff7ed;
 }
 
+.pit-mandatory-badge {
+  width: 100%;
+  text-align: center;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+  margin-bottom: 4px;
+}
+
+.pit-mandatory-badge.urgent {
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(248, 113, 113, 0.8);
+  color: #fecaca;
+}
+
+.pit-mandatory-badge.done {
+  background: rgba(34, 197, 94, 0.2);
+  border-color: rgba(74, 222, 128, 0.6);
+  color: #bbf7d0;
+}
+
 .pit-next-label {
   font-size: 10px;
   font-weight: 700;

@@ -164,29 +164,29 @@ runSuite('FIA 규정 페널티 (점프 스타트·트랙 이탈·코너 컷팅·
   session.startMainRace();
 
   const dt = 1 / 60;
-  // 소등 전 그리드 조기 출발(Jump Start) 검증
+  // 소등 전 그리드 조기 출발(Jump Start) 강화 검증 (+15s~+20s, 소등 전 54km/h 상한)
   for (let i = 0; i < 90; i++) {
     session.step(dt, makeNeutralInput({ throttle: 1 }));
   }
   assert(session.jumpStartTriggered, '신호 소등 전 출발 시 점프 스타트가 발동해야 함');
-  assert(session.player.physics.state.penaltySeconds >= 10, '점프 스타트 페널티 +10s 이상 누락');
+  assert(session.player.physics.state.penaltySeconds >= 15, '강화된 점프 스타트 페널티 +15s 이상 누락');
   assert(
-    session.player.physics.state.speedMps * 3.6 <= 67.5,
-    `소등 전 부정 출발 65km/h 상한 초과: ${(session.player.physics.state.speedMps * 3.6).toFixed(1)}`
+    session.player.physics.state.speedMps * 3.6 <= 56.5,
+    `소등 전 부정 출발 54km/h 상한 초과: ${(session.player.physics.state.speedMps * 3.6).toFixed(1)}`
   );
 
-  // 퀵 레이스 중 트랙 복귀(RESET) 사용 시 +5s 페널티 누적 검증
+  // 퀵 레이스 중 트랙 복귀(RESET) 사용 시 완화된 +3s 페널티 누적 검증
   while (session.phase === 'GRID_LIGHTS') {
     session.step(dt, makeNeutralInput());
   }
   const penBeforeReset = session.player.physics.state.penaltySeconds;
   session.resetPlayerToTrack();
   assert(
-    session.player.physics.state.penaltySeconds === penBeforeReset + 5,
-    '퀵 레이스 트랙 복귀 시 +5s 페널티 누락'
+    session.player.physics.state.penaltySeconds === penBeforeReset + 3,
+    '퀵 레이스 트랙 복귀 시 완화된 +3s 페널티 누락'
   );
 
-  // 트랙 리밋 3회 경고 후 4회차부터 +5s 부과 검증 (>15m/s, cumulativeDistance > 50 유지)
+  // 트랙 리밋 4회 경고 후 5회차부터 완화된 +3s 부과 검증 (>15m/s, cumulativeDistance > 50 유지)
   const car = new CarPhysics(imolaSpline);
   car.setCarStats(team.carStats);
   car.placeAtTrackS(100, 0, 0, 100);
@@ -198,8 +198,8 @@ runSuite('FIA 규정 페널티 (점프 스타트·트랙 이탈·코너 컷팅·
   car.state.speedMps = 35;
   car.state.gear = 3;
 
-  // 좌측 화이트라인 밖으로 계속 주행하며 2초 쿨다운마다 총 4회 트랙 이탈 누적
-  for (let step = 0; step < 660; step++) {
+  // 좌측 화이트라인 밖으로 계속 주행하며 2.5초 쿨다운마다 총 5회 트랙 이탈 누적
+  for (let step = 0; step < 1100; step++) {
     const s = car.state;
     const curSample = imolaSpline.getSampleAt(s.splineIndex);
     const targetLat = -(curSample.widthLeft + 3.2);
@@ -211,12 +211,12 @@ runSuite('FIA 규정 페널티 (점프 스타트·트랙 이탈·코너 컷팅·
       trackLimitsEnabled: true,
       raceElapsedSec: 20 + step * dt,
     });
-    if (car.state.trackLimitWarnings >= 4 && car.state.penaltySeconds >= 5) {
+    if (car.state.trackLimitWarnings >= 5 && car.state.penaltySeconds >= 3) {
       break;
     }
   }
-  assert(car.state.trackLimitWarnings >= 4, `트랙 리밋 카운트 누락: ${car.state.trackLimitWarnings}`);
-  assert(car.state.penaltySeconds >= 5, `4회 트랙 이탈 후 +5s 페널티 누락: ${car.state.penaltySeconds}`);
+  assert(car.state.trackLimitWarnings >= 5, `트랙 리밋 카운트 누락: ${car.state.trackLimitWarnings}`);
+  assert(car.state.penaltySeconds >= 3, `5회 트랙 이탈 후 +3s 페널티 누락: ${car.state.penaltySeconds}`);
 });
 
 // 4. AI 스탠딩 스타트 반응 다양성 & 근접 레이더 & 오디오 볼륨 기본값 검증
@@ -537,9 +537,100 @@ runSuite('물리 상호작용 4종 & 레이스 엔지니어 팀 라디오', () =
   );
 });
 
+// 8. 밸런스 패치(윙 +50% · 타이어 마모 +30% · 퀵 레이스 피트스톱 & 최소 1회 의무 피트) 검증
+runSuite('밸런스 패치 (윙 +50% · 타이어 +30% · 퀵 레이스 피트 & 의무 피트 규칙)', () => {
+  const team = teamsData.teams[0];
+  const drv = team.drivers[0];
+  const dt = 1 / 60;
+
+  // 1) 프론트윙 내구도 +50% 상향 검증 (단위 충격 1.0 기준 손상량 0.16 / 1.5)
+  const dmgCar = new CarPhysics(imolaSpline);
+  dmgCar.setCarStats(team.carStats);
+  dmgCar.applyImpactDamage(1.0);
+  assert(
+    Math.abs(dmgCar.state.frontWingDamage - 0.16 / 1.5) < 1e-6,
+    `프론트윙 내구도 +50% 미반영: ${dmgCar.state.frontWingDamage.toFixed(4)}`
+  );
+
+  // 2) 타이어 마모 속도 +30% 상향 검증
+  const wearCar = new CarPhysics(imolaSpline);
+  wearCar.setCarStats(team.carStats);
+  wearCar.placeAtTrackS(imolaSpline.totalLength - 420, 0, 58, 100);
+  for (let i = 0; i < 300; i++) {
+    wearCar.step(dt, makeNeutralInput({ throttle: 0.9 }), {
+      enableTireWear: true,
+      allowTireCliff: true,
+      tireWearScale: 1.0,
+    });
+  }
+  const worn = 1.0 - wearCar.state.tireLife;
+  assert(worn > 0.0016, `타이어 마모 +30% 상향 부족: ${worn.toFixed(5)}`);
+
+  // 3) 퀵 레이스 피트스톱 작동 및 의무 피트 충족 시 페널티 미부과 검증
+  const quickPit = new RaceSessionManager(imolaSpline, teamsData.teams);
+  quickPit.setupQuickRace(team, drv, 'normal', 3);
+  quickPit.skipQualifying();
+  quickPit.startMainRace();
+  while (quickPit.phase === 'GRID_LIGHTS') {
+    quickPit.step(dt, makeNeutralInput());
+  }
+  quickPit.player.physics.placeAtTrackS(imolaSpline.totalLength - 245, 0, 30, 1200);
+  quickPit.setPlayerNextCompound('hard');
+  assert(quickPit.togglePlayerPitRequest(), '퀵 레이스 피트인 요청 실패');
+  for (let i = 0; i < 2000; i++) {
+    quickPit.step(dt, makeNeutralInput({ throttle: 0.8 }));
+    if (quickPit.player.pit.pitStopsCompleted >= 1 && quickPit.player.pit.stage === 'NONE') {
+      break;
+    }
+  }
+  assert(
+    quickPit.player.pit.pitStopsCompleted === 1 && quickPit.player.physics.state.tireCompound === 'hard',
+    '퀵 레이스 피트스톱 및 타이어 교체 실패'
+  );
+  quickPit.player.physics.placeAtTrackS(
+    imolaSpline.totalLength - 20,
+    0,
+    60,
+    imolaSpline.totalLength * 3 - 20
+  );
+  for (let i = 0; i < 120; i++) {
+    quickPit.step(dt, makeNeutralInput({ throttle: 1 }));
+    if (quickPit.player.physics.state.finished) break;
+  }
+  assert(quickPit.player.physics.state.finished, '퀵 레이스 의무 피트 충족 완주 실패');
+  assert(
+    !quickPit.player.pit.mandatoryPitPenaltyApplied && quickPit.player.physics.state.penaltySeconds === 0,
+    `의무 피트 충족 후 불필요한 페널티 부과: +${quickPit.player.physics.state.penaltySeconds}s`
+  );
+
+  // 4) 2랩 이상 레이스에서 피트스톱 미실시 완주 시 +25s 의무 피트 페널티 부과 검증
+  const noPit = new RaceSessionManager(imolaSpline, teamsData.teams);
+  noPit.setupQuickRace(team, drv, 'normal', 2);
+  noPit.skipQualifying();
+  noPit.startMainRace();
+  while (noPit.phase === 'GRID_LIGHTS') {
+    noPit.step(dt, makeNeutralInput());
+  }
+  noPit.player.physics.placeAtTrackS(
+    imolaSpline.totalLength - 20,
+    0,
+    60,
+    imolaSpline.totalLength * 2 - 20
+  );
+  for (let i = 0; i < 120; i++) {
+    noPit.step(dt, makeNeutralInput({ throttle: 1 }));
+    if (noPit.player.physics.state.finished) break;
+  }
+  assert(noPit.player.physics.state.finished, '노피트 완주 테스트 실패');
+  assert(
+    noPit.player.pit.mandatoryPitPenaltyApplied && noPit.player.physics.state.penaltySeconds >= 25,
+    `의무 피트 미준수 +25s 페널티 누락: applied=${noPit.player.pit.mandatoryPitPenaltyApplied}, pen=${noPit.player.physics.state.penaltySeconds}`
+  );
+});
+
 if (failed > 0) {
   console.error(`\n총 ${failed}개 테스트 스위트 실패`);
   process.exitCode = 1;
 } else {
-  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (7/7 PASS)');
+  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (8/8 PASS)');
 }

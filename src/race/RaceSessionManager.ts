@@ -9,6 +9,7 @@ export type GameMode = 'TIME_TRIAL' | 'QUICK_RACE' | 'FULL_RACE';
 
 export type PitStopStage = 'NONE' | 'ENTERING' | 'STOPPING' | 'SERVICING' | 'EXITING';
 export type PitTrafficHoldReason = 'NONE' | 'AHEAD_CAR' | 'DOUBLE_STACK' | 'RELEASE_TRAFFIC';
+export const MANDATORY_PIT_PENALTY_SEC = 25;
 
 /** 각 차량의 피트스톱 예약·진행·팀 피트박스·트래픽 대기·3D 애니메이션 상태 */
 export interface RacerPitState {
@@ -31,6 +32,8 @@ export interface RacerPitState {
   wheelGunFired2: boolean;
   tiresSwapped: boolean;
   pitStopsCompleted: number;
+  mandatoryPitLap: number;
+  mandatoryPitPenaltyApplied: boolean;
   usedCompounds: TireCompound[];
   jackLiftM: number;
   wheelDetachM: number;
@@ -66,6 +69,8 @@ function createInitialPitState(
     wheelGunFired2: false,
     tiresSwapped: false,
     pitStopsCompleted: 0,
+    mandatoryPitLap: 0,
+    mandatoryPitPenaltyApplied: false,
     usedCompounds: [startCompound],
     jackLiftM: 0,
     wheelDetachM: 0,
@@ -244,6 +249,9 @@ export class RaceSessionManager {
   private radioDirtCooldown = 0;
   private radioDirtyAirCooldown = 0;
   private radioDirtyAirHoldTimer = 0;
+  private radioMandatoryPitReminded = false;
+  private radioMandatoryPitUrgent = false;
+  private radioMandatoryPitDone = false;
   private sfxEvents: RaceSfxEvent[] = [];
   private practiceLaps: PracticeLapRecord[] = [];
   private sessionBestSectors: [number | null, number | null, number | null] = [null, null, null];
@@ -494,6 +502,9 @@ export class RaceSessionManager {
     this.radioDirtCooldown = 0;
     this.radioDirtyAirCooldown = 0;
     this.radioDirtyAirHoldTimer = 0;
+    this.radioMandatoryPitReminded = false;
+    this.radioMandatoryPitUrgent = false;
+    this.radioMandatoryPitDone = false;
   }
 
   /** 레이스 엔지니어 팀 라디오 무전 메시지를 발행하고 수신 비프음을 큐에 추가한다. */
@@ -525,9 +536,9 @@ export class RaceSessionManager {
     return this.mode === 'QUICK_RACE' || this.mode === 'FULL_RACE';
   }
 
-  /** 풀 레이스 중 플레이어의 피트인 예약(BOX THIS LAP)을 토글한다. */
+  /** 퀵·풀 레이스 중 플레이어의 피트인 예약(BOX THIS LAP)을 토글한다. */
   public togglePlayerPitRequest(): boolean {
-    if (this.mode !== 'FULL_RACE' || this.phase !== 'RACING') return false;
+    if (!this.isMultiCarRace() || this.phase !== 'RACING') return false;
     if (this.player.pit.stage !== 'NONE' || this.player.physics.state.retired) return false;
     this.player.pit.requested = !this.player.pit.requested;
     this.pushAlert(
@@ -547,11 +558,11 @@ export class RaceSessionManager {
     return this.player.pit.requested;
   }
 
-  /** 풀 레이스 다음 피트스톱에서 장착할 타이어 컴파운드를 변경한다. */
+  /** 퀵·풀 레이스 다음 피트스톱에서 장착할 타이어 컴파운드를 변경한다. */
   public setPlayerNextCompound(compound: TireCompound): void {
     if (!this.player) return;
     this.player.pit.nextCompound = compound;
-    if (this.mode === 'FULL_RACE' && this.phase === 'RACING') {
+    if (this.isMultiCarRace() && this.phase === 'RACING') {
       this.pushAlert(`다음 피트 교체 타이어 선택: ${compound.toUpperCase()}`, 'info', 2.0);
     }
   }
@@ -576,11 +587,11 @@ export class RaceSessionManager {
       this.isMultiCarRace() &&
       (this.phase === 'QUALIFYING' || this.phase === 'RACING')
     ) {
-      this.player.physics.state.penaltySeconds += 5;
+      this.player.physics.state.penaltySeconds += 3;
       this.pushAlert(
-        `TRACK RESET PENALTY · 트랙 복귀 사용 +5.0s (총 +${this.player.physics.state.penaltySeconds}s)`,
+        `TRACK RESET PENALTY · 트랙 복귀 사용 +3.0s (총 +${this.player.physics.state.penaltySeconds}s)`,
         'penalty',
-        3.2
+        3.0
       );
     }
   }
@@ -906,6 +917,7 @@ export class RaceSessionManager {
     // 22대 차량을 2x2 F1 스탠딩 그리드 위치에 정렬하고 본선 타이어 장착
     const sortedByGrid = [...this.racers].sort((a, b) => a.gridPosition - b.gridPosition);
     const aiCompounds: TireCompound[] = ['soft', 'medium', 'medium', 'hard'];
+    let aiStratIdx = 0;
     sortedByGrid.forEach((r, idx) => {
       const slotDistBehind = 14 + idx * 8.5;
       const lateral = idx % 2 === 0 ? -2.7 : 2.7;
@@ -922,6 +934,19 @@ export class RaceSessionManager {
         this.teams.findIndex((t) => t.id === r.team.id)
       );
       r.pit = createInitialPitState(startTire, tIdx);
+      if (!r.isPlayer && this.raceLaps >= 2) {
+        if (this.raceLaps === 2) {
+          r.pit.mandatoryPitLap = 1;
+        } else if (this.raceLaps === 3) {
+          r.pit.mandatoryPitLap = 1 + (aiStratIdx % 2);
+        } else {
+          const minLap = Math.max(2, Math.floor(this.raceLaps * 0.4));
+          const maxLap = Math.min(this.raceLaps - 1, Math.ceil(this.raceLaps * 0.78));
+          const span = Math.max(1, maxLap - minLap + 1);
+          r.pit.mandatoryPitLap = minLap + (aiStratIdx % span);
+        }
+        aiStratIdx++;
+      }
       if (r.isPlayer) {
         this.playerInitialGridCum = -slotDistBehind;
       }
@@ -1065,17 +1090,17 @@ export class RaceSessionManager {
         drivingAssist: this.drivingAssist,
       });
       if (ev?.type === 'corner_cut_penalty') {
-        this.applyRacerSlowdown(this.player.id, 2.5, 36.1);
+        this.applyRacerSlowdown(this.player.id, 1.5, 44.4);
         this.pushAlert(
-          `CORNER CUTTING! +${ev.addedPenaltySec ?? 5}.0s · 2.5초 출력 제한 (총 +${ev.penaltySeconds}s)`,
+          `CORNER CUTTING! +${ev.addedPenaltySec ?? 3}.0s · 1.5초 출력 제한 (총 +${ev.penaltySeconds}s)`,
           'penalty',
-          3.2
+          3.0
         );
       } else if (ev?.type === 'track_limit_penalty') {
         this.pushAlert(
-          `QUALI TRACK LIMITS! +${ev.addedPenaltySec ?? 3}.0s (총 +${ev.penaltySeconds}s)`,
+          `QUALI TRACK LIMITS! +${ev.addedPenaltySec ?? 2}.0s (총 +${ev.penaltySeconds}s)`,
           'penalty',
-          3.0
+          2.8
         );
       } else if (
         ev?.type === 'sector_complete' &&
@@ -1108,12 +1133,12 @@ export class RaceSessionManager {
         this.sfxEvents.push({ type: 'light_beep', isGo: false });
       }
 
-      // 플레이어는 신호 전 부정 출발 가능(미입력 시 그리드 경사 밀림 방지, 부정 출발 시 소등 전 65km/h 상한)
+      // 플레이어는 신호 전 부정 출발 가능(미입력 시 그리드 경사 밀림 방지, 부정 출발 시 소등 전 54km/h 상한)
       this.player.physics.step(dt, playerInput, {
         holdOnGrid: false,
         gridStandingAssist: true,
         trackLimitsEnabled: false,
-        speedCapMps: this.jumpStartTriggered ? 18.0 : undefined,
+        speedCapMps: this.jumpStartTriggered ? 15.0 : undefined,
         drivingAssist: this.drivingAssist,
       });
       const pGridSt = this.player.physics.state;
@@ -1124,12 +1149,12 @@ export class RaceSessionManager {
         this.jumpStartTriggered = true;
         const severe = remainingToGo >= 1.5 || pGridSt.cumulativeDistance >= 0;
         this.jumpStartSevere = severe;
-        this.jumpStartPenaltySec = severe ? 15 : 10;
+        this.jumpStartPenaltySec = severe ? 20 : 15;
         pGridSt.penaltySeconds += this.jumpStartPenaltySec;
         this.pushAlert(
           severe
-            ? 'SEVERE JUMP START! +15.0s · 출발 후 5.0초 출력 제한'
-            : 'JUMP START! +10.0s · 출발 후 3.5초 출력 제한',
+            ? 'SEVERE JUMP START! +20.0s · 출발 후 6.0초 출력 제한'
+            : 'JUMP START! +15.0s · 출발 후 4.5초 출력 제한',
           'penalty',
           4.5
         );
@@ -1138,11 +1163,11 @@ export class RaceSessionManager {
         !this.jumpStartSevere &&
         pGridSt.cumulativeDistance >= 0
       ) {
-        // 경미한 점프 스타트 후에도 소등 전 스타트 라인을 먼저 넘으면 중대 위반(+15s)으로 승격
+        // 경미한 점프 스타트 후에도 소등 전 스타트 라인을 먼저 넘으면 중대 위반(+20s)으로 승격
         this.jumpStartSevere = true;
-        this.jumpStartPenaltySec = 15;
+        this.jumpStartPenaltySec = 20;
         pGridSt.penaltySeconds += 5;
-        this.pushAlert('SEVERE JUMP START! +15.0s · 출발 후 5.0초 출력 제한', 'penalty', 4.5);
+        this.pushAlert('SEVERE JUMP START! +20.0s · 출발 후 6.0초 출력 제한', 'penalty', 4.5);
       }
 
       for (const r of this.racers) {
@@ -1174,13 +1199,13 @@ export class RaceSessionManager {
         if (this.jumpStartTriggered) {
           this.applyRacerSlowdown(
             this.player.id,
-            this.jumpStartSevere ? 5.0 : 3.5,
-            this.jumpStartSevere ? 27.8 : 32.0
+            this.jumpStartSevere ? 6.0 : 4.5,
+            this.jumpStartSevere ? 22.2 : 27.8
           );
           this.pushAlert(
-            `LIGHTS OUT · 점프 스타트 출력 제한 작동 (${this.jumpStartSevere ? '5.0' : '3.5'}s)`,
+            `LIGHTS OUT · 점프 스타트 출력 제한 작동 (${this.jumpStartSevere ? '6.0' : '4.5'}s)`,
             'penalty',
-            3.5
+            3.8
           );
         } else {
           this.pushAlert('LIGHTS OUT AND AWAY WE GO!', 'info', 2.5);
@@ -1210,8 +1235,9 @@ export class RaceSessionManager {
 
     this.updateSlipstreamAndDrs();
 
-    // 3. 22대 차량 물리 및 AI 입력 스텝 실행
+    // 3. 22대 차량 물리 및 AI 입력 스텝 실행 (퀵 레이스·풀 레이스 공통 피트스톱 지원)
     const isFullRace = this.mode === 'FULL_RACE';
+    const pitStopsEnabled = this.isMultiCarRace();
     const pitEntryWindowStart = this.track.totalLength - 252;
     const pitEntryWindowEnd = this.track.totalLength - 185;
 
@@ -1229,14 +1255,19 @@ export class RaceSessionManager {
         continue;
       }
 
-      // 풀 레이스 AI 자동 피트 전략 판단 (타이어 수명 저하 또는 프론트윙 파손 시 피트인 예약)
+      // 퀵·풀 레이스 AI 자동 피트 전략 판단 (타이어 저하·윙 파손 또는 최소 1회 의무 피트스톱 도래 시 예약)
+      const mandatoryPitDue =
+        this.raceLaps >= 2 &&
+        r.pit.pitStopsCompleted === 0 &&
+        r.pit.mandatoryPitLap > 0 &&
+        st.lap >= r.pit.mandatoryPitLap;
       if (
-        isFullRace &&
+        pitStopsEnabled &&
         !r.isPlayer &&
         r.pit.stage === 'NONE' &&
         !r.pit.requested &&
         st.lap < this.raceLaps &&
-        (st.tireLife <= 0.34 || st.frontWingDamage >= 0.24)
+        (st.tireLife <= 0.34 || st.frontWingDamage >= 0.24 || mandatoryPitDue)
       ) {
         r.pit.requested = true;
         const cur = st.tireCompound;
@@ -1256,7 +1287,7 @@ export class RaceSessionManager {
       }
 
       // 피트인 예약 차량이 피트 진입 구간에 도달하면 현재 주행 라인·속도 그대로 자연스럽게 4단계 피트스톱 개시
-      if (isFullRace && r.pit.stage === 'NONE' && r.pit.requested) {
+      if (pitStopsEnabled && r.pit.stage === 'NONE' && r.pit.requested) {
         const curS = st.trackProgressT * this.track.totalLength;
         if (curS >= pitEntryWindowStart && curS <= pitEntryWindowEnd && st.cumulativeDistance > 400) {
           r.pit.stage = 'ENTERING';
@@ -1280,8 +1311,7 @@ export class RaceSessionManager {
           this.commitLapToReference(pitEv.lapTime, true);
         }
         if (!st.finished && st.lap > this.raceLaps) {
-          st.finished = true;
-          st.finishTime = this.raceElapsedSec;
+          this.markRacerFinished(r);
         }
         continue;
       }
@@ -1356,6 +1386,7 @@ export class RaceSessionManager {
         enableDamage: true,
         autoHealDamage: !isFullRace,
         allowRetirement: isFullRace,
+        allowTireCliff: true,
         tireWearScale: isFullRace ? 0.65 : 1.0,
         trackLimitsEnabled: true,
         speedCapMps: slowRem > 0 ? this.racerSlowdownCaps.get(r.id) : undefined,
@@ -1389,38 +1420,38 @@ export class RaceSessionManager {
         }
         if (ev?.type === 'track_limit_warning') {
           this.pushAlert(
-            ev.warnings === 3
-              ? 'FINAL WARNING (3/3) · 흑백기! 다음 이탈 시 +5.0s'
-              : `TRACK LIMITS WARNING (${ev.warnings}/3)`,
+            ev.warnings === 4
+              ? 'FINAL WARNING (4/4) · 흑백기! 다음 이탈 시 +3.0s'
+              : `TRACK LIMITS WARNING (${ev.warnings}/4)`,
             'warn',
             2.4
           );
         } else if (ev?.type === 'track_limit_penalty') {
           this.pushAlert(
-            `TRACK LIMITS PENALTY! +${ev.addedPenaltySec ?? 5}.0s (총 +${ev.penaltySeconds}s)`,
+            `TRACK LIMITS PENALTY! +${ev.addedPenaltySec ?? 3}.0s (총 +${ev.penaltySeconds}s)`,
             'penalty',
-            3.2
+            3.0
           );
         } else if (ev?.type === 'corner_cut_penalty') {
-          this.applyRacerSlowdown(r.id, 2.5, 36.1);
+          this.applyRacerSlowdown(r.id, 1.5, 44.4);
           this.pushAlert(
-            `CORNER CUTTING! +${ev.addedPenaltySec ?? 5}.0s · 2.5초 출력 제한 (총 +${ev.penaltySeconds}s)`,
+            `CORNER CUTTING! +${ev.addedPenaltySec ?? 3}.0s · 1.5초 출력 제한 (총 +${ev.penaltySeconds}s)`,
             'penalty',
-            3.4
+            3.0
           );
         }
       } else {
         // AI 차량도 동일하게 트랙 리밋 및 코너 컷팅 페널티·출력 제한을 받는다.
         if (ev?.type === 'corner_cut_penalty') {
-          this.applyRacerSlowdown(r.id, 2.5, 36.1);
+          this.applyRacerSlowdown(r.id, 1.5, 44.4);
           if (
             this.aiPenaltyAlertCooldown <= 0 &&
             (!this.alert || this.alert.tone !== 'penalty')
           ) {
             this.pushAlert(
-              `FIA · ${r.driver.code} 코너 컷팅 +${ev.addedPenaltySec ?? 5}.0s · 출력 제한`,
+              `FIA · ${r.driver.code} 코너 컷팅 +${ev.addedPenaltySec ?? 3}.0s · 출력 제한`,
               'warn',
-              2.4
+              2.2
             );
             this.aiPenaltyAlertCooldown = 3.5;
           }
@@ -1430,7 +1461,7 @@ export class RaceSessionManager {
             (!this.alert || this.alert.tone !== 'penalty')
           ) {
             this.pushAlert(
-              `FIA · ${r.driver.code} 트랙 리밋 +${ev.addedPenaltySec ?? 5}.0s (총 +${ev.penaltySeconds}s)`,
+              `FIA · ${r.driver.code} 트랙 리밋 +${ev.addedPenaltySec ?? 3}.0s (총 +${ev.penaltySeconds}s)`,
               'warn',
               2.2
             );
@@ -1440,8 +1471,7 @@ export class RaceSessionManager {
       }
 
       if (!r.physics.state.finished && r.physics.state.lap > this.raceLaps) {
-        r.physics.state.finished = true;
-        r.physics.state.finishTime = this.raceElapsedSec;
+        this.markRacerFinished(r);
       }
     }
 
@@ -2164,7 +2194,32 @@ export class RaceSessionManager {
     this.playerBlueFlag = blue;
   }
 
-  /** 주행 중 물리 상호작용(윙 파손 마모·타이어 절벽·그래블 오염·더티 에어) 상태를 감지해 엔지니어 팀 라디오로 알린다. */
+  /** 차량 완주를 처리하고 2랩 이상 멀티카 레이스 최소 1회 의무 피트스톱 미준수 시 페널티를 부과한다. */
+  private markRacerFinished(r: RaceRacer): void {
+    const st = r.physics.state;
+    if (st.finished) return;
+    st.finished = true;
+    st.finishTime = this.raceElapsedSec;
+    if (
+      this.isMultiCarRace() &&
+      this.raceLaps >= 2 &&
+      !st.retired &&
+      r.pit.pitStopsCompleted < 1 &&
+      !r.pit.mandatoryPitPenaltyApplied
+    ) {
+      r.pit.mandatoryPitPenaltyApplied = true;
+      st.penaltySeconds += MANDATORY_PIT_PENALTY_SEC;
+      if (r.isPlayer) {
+        this.pushAlert(
+          `MANDATORY PIT PENALTY! 최소 1회 피트스톱 미준수 +${MANDATORY_PIT_PENALTY_SEC}.0s (총 +${st.penaltySeconds}s)`,
+          'penalty',
+          5.0
+        );
+      }
+    }
+  }
+
+  /** 주행 중 물리 상호작용(윙 파손 마모·타이어 절벽·그래블 오염·더티 에어) 및 의무 피트 상태를 감지해 엔지니어 팀 라디오로 알린다. */
   private updateEngineerRadio(dt: number): void {
     if (!this.isMultiCarRace() || this.phase !== 'RACING') return;
     const pSt = this.player.physics.state;
@@ -2172,6 +2227,46 @@ export class RaceSessionManager {
 
     if (pSt.frontWingDamage < 0.05) this.radioWingWarned = false;
     if (pSt.tireLife > 0.35) this.radioCliffWarned = false;
+
+    const pit = this.player.pit;
+    if (this.raceLaps >= 2) {
+      if (pit.pitStopsCompleted >= 1 && !this.radioMandatoryPitDone) {
+        this.radioMandatoryPitDone = true;
+        this.pushTeamRadio(
+          '피트스톱 완료! 최소 1회 의무 피트 규정을 충족했습니다. 목표 페이스를 유지하세요.',
+          'info',
+          4.0
+        );
+        return;
+      }
+      if (pit.pitStopsCompleted === 0 && !pit.requested) {
+        const isFinalPitChance =
+          pSt.lap >= this.raceLaps || (pSt.lap === this.raceLaps - 1 && pSt.trackProgressT >= 0.72);
+        if (isFinalPitChance && !this.radioMandatoryPitUrgent) {
+          this.radioMandatoryPitUrgent = true;
+          this.pushTeamRadio(
+            `의무 피트스톱 미완료! 이번 랩 피트인(H)하지 않으면 완주 시 +${MANDATORY_PIT_PENALTY_SEC}초 페널티가 부과됩니다!`,
+            'urgent',
+            5.2
+          );
+          return;
+        }
+        const remLaps = this.raceLaps - pSt.lap;
+        if (
+          !this.radioMandatoryPitReminded &&
+          this.raceElapsedSec > 18 &&
+          remLaps <= Math.max(2, Math.ceil(this.raceLaps * 0.35))
+        ) {
+          this.radioMandatoryPitReminded = true;
+          this.pushTeamRadio(
+            `의무 피트스톱 1회가 남아 있습니다. 곧 피트 윈도우 진입하니 피트인(H) 전략을 준비하세요.`,
+            'warn',
+            4.5
+          );
+          return;
+        }
+      }
+    }
 
     // 1. 프론트윙 파손 + 타이어 마모 가속 경고 (우선순위 최고)
     if (!this.radioWingWarned && pSt.frontWingDamage >= 0.16) {
@@ -2249,12 +2344,12 @@ export class RaceSessionManager {
         const isHazard = this.racerIsHazard.get(r.id) ?? false;
         const passGap = pSt.cumulativeDistance - aiSt.cumulativeDistance;
         if (!isHazard && aiSt.speedMps > 12 && passGap < 25) {
-          pSt.penaltySeconds += 5;
-          this.yellowOvertakeCooldown = 5.0;
+          pSt.penaltySeconds += 3;
+          this.yellowOvertakeCooldown = 7.0;
           this.pushAlert(
-            `YELLOW FLAG OVERTAKE! +5.0s 페널티 (총 +${pSt.penaltySeconds}s)`,
+            `YELLOW FLAG OVERTAKE! +3.0s 페널티 (총 +${pSt.penaltySeconds}s)`,
             'penalty',
-            3.4
+            3.0
           );
         }
       }
@@ -2313,15 +2408,36 @@ export class RaceSessionManager {
   }
 
   private finalizeRaceStandings(): void {
-    const totalRaceDist = this.raceLaps * this.track.totalLength;
+    const pitRuleActive = this.isMultiCarRace() && this.raceLaps >= 2;
+    const total = this.track.totalLength;
+    const pitEntryWindowStart = total - 252;
+    const totalRaceDist = this.raceLaps * total;
     for (const r of this.racers) {
       const st = r.physics.state;
       if (st.finished && st.finishTime !== null) {
         r.estimatedFinishSec = st.finishTime + st.penaltySeconds;
       } else {
+        let extraPitSec = 0;
+        if (pitRuleActive && !st.retired && r.pit.pitStopsCompleted < 1) {
+          if (r.pit.stage !== 'NONE') {
+            extraPitSec = r.pit.stage === 'EXITING' ? 4 : 11;
+          } else {
+            const curS = st.trackProgressT * total;
+            if (st.lap >= this.raceLaps && curS > pitEntryWindowStart) {
+              if (!r.pit.mandatoryPitPenaltyApplied) {
+                r.pit.mandatoryPitPenaltyApplied = true;
+                st.penaltySeconds += MANDATORY_PIT_PENALTY_SEC;
+              }
+            } else {
+              // 잔여 랩에서 최소 1회 의무 피트스톱 수행 시 예상 손실 시간 반영
+              extraPitSec = 21;
+            }
+          }
+        }
         const remDist = Math.max(0, totalRaceDist - st.cumulativeDistance);
         const avgSpeed = Math.max(48, (st.cumulativeDistance / Math.max(1, this.raceElapsedSec)));
-        r.estimatedFinishSec = this.raceElapsedSec + remDist / avgSpeed + st.penaltySeconds;
+        r.estimatedFinishSec =
+          this.raceElapsedSec + remDist / avgSpeed + extraPitSec + st.penaltySeconds;
       }
     }
 
