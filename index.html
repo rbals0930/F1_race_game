@@ -467,6 +467,44 @@
             <button type="button" class="hud-btn active podium-next-btn" id="btn-podium-results">📊 최종 순위표 보기 →</button>
           </div>
         </div>
+
+        <!-- 풀 레이스 시간제 퀄리파잉: 개러지 대기 HUD -->
+        <div class="quali-garage-hud hidden" id="hud-quali-garage">
+          <div class="qg-top-strip">
+            <span class="qg-round-badge" id="qg-round-badge">Q1</span>
+            <span class="qg-timer mono" id="qg-timer">05:00</span>
+            <span class="qg-chip" id="qg-evo">트랙 진화 +0.0%</span>
+            <span class="qg-chip" id="qg-weather">☀ 맑음 · 0%</span>
+            <span class="qg-chip" id="qg-on-track">트랙 주행 0대</span>
+          </div>
+
+          <div class="qg-bottom-panel">
+            <div class="qg-tire-section">
+              <div class="qg-section-head">
+                <span>주말 타이어 할당제 (총 14세트 · 클릭 시 즉시 장착)</span>
+                <span class="qg-fitted-label" id="qg-fitted-label">장착: S1 (NEW)</span>
+              </div>
+              <div class="qg-tire-grid" id="qg-tire-grid"></div>
+            </div>
+
+            <div class="qg-actions-col">
+              <div class="qg-speed-row">
+                <button type="button" class="hud-btn qg-speed-btn active" id="btn-qg-x1">×1</button>
+                <button type="button" class="hud-btn qg-speed-btn" id="btn-qg-x5">×5</button>
+                <button type="button" class="hud-btn qg-speed-btn" id="btn-qg-x15">×15</button>
+                <button type="button" class="hud-btn qg-skip-btn" id="btn-qg-skip">라운드 종료</button>
+              </div>
+              <button type="button" class="hud-btn active qg-launch-btn" id="btn-qg-go-out">🚦 피트 출차 · 트랙 진입</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 풀 레이스 시간제 퀄리파잉: 트랙 주행 중 상태 바 -->
+        <div class="quali-track-bar hidden" id="hud-quali-track-bar">
+          <span class="qt-round-timer mono" id="qt-round-timer">Q1 · 04:30</span>
+          <span class="qt-run-stage" id="qt-run-stage">OUT LAP</span>
+          <button type="button" class="hud-btn" id="btn-qt-return-garage">개러지 복귀</button>
+        </div>
       </div>
 
       <!-- Qualifying Grid / Final Race Classification Modal -->

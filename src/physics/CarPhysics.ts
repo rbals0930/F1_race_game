@@ -285,6 +285,8 @@ export interface ExternalRaceFactors {
   trackWetness?: number;
   /** 퀵/풀 레이스에서 피트 진입 램프 우측 차로를 아스팔트·트랙 내로 허용할지 여부 */
   allowPitEntryLane?: boolean;
+  /** 퀄리파잉 세션 트랙 진화(러버링 인)에 따른 그립 보너스 비율 (0.0 ~ 0.03) */
+  trackEvolutionGripBonus?: number;
 }
 
 export interface StepEvent {
@@ -547,6 +549,58 @@ export class CarPhysics {
     this.state.tireCompound = compound;
   }
 
+  /** 지정한 타이어 컴파운드와 잔여 수명(새 타이어 1.0 / 중고 0.15~0.99)을 즉시 장착한다. */
+  public setTireSet(compound: TireCompound, life: number): void {
+    this.state.tireCompound = compound;
+    this.state.tireLife = Math.max(0.15, Math.min(1.0, life));
+    this.state.tireDirt = 0;
+  }
+
+  /** 개러지 대기 등 정지 상태의 차량 3D 포즈 및 보간용 이전 좌표를 일괄 세팅한다. */
+  public setStaticPose(
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    pitch: number,
+    speedMps = 0,
+    rpm = 4200
+  ): void {
+    const s = this.state;
+    s.x = x;
+    s.y = y;
+    s.z = z;
+    s.yaw = yaw;
+    s.pitch = pitch;
+    s.prevX = x;
+    s.prevY = y;
+    s.prevZ = z;
+    s.prevYaw = yaw;
+    s.prevPitch = pitch;
+    s.steerAngle = 0;
+    s.prevSteerAngle = 0;
+    s.wheelSpinAngle = 0;
+    s.prevWheelSpinAngle = 0;
+    s.vx = 0;
+    s.vz = 0;
+    s.speedMps = speedMps;
+    s.forwardSpeed = speedMps;
+    s.lateralSpeed = 0;
+    s.yawRate = 0;
+    s.throttle = 0;
+    s.brake = 0;
+    s.gear = 1;
+    s.rpm = rpm;
+    s.surface = 'asphalt';
+    s.inTrackLimits = true;
+    s.slipRatio = 0;
+    s.kerbIntensity = 0;
+    s.wallImpactIntensity = 0;
+    s.drsActive = false;
+    s.drsArmed = false;
+    s.aquaplaning = 0;
+  }
+
   /** 피트스톱 작업 완료 시 새 타이어를 장착하고 선택적으로 프론트윙을 수리한다. */
   public servicePitStop(nextCompound: TireCompound, repairWing: boolean): void {
     this.state.tireCompound = nextCompound;
@@ -772,14 +826,16 @@ export class CarPhysics {
     s.aquaplaning = wetFactors.aquaplaning;
 
     const compoundSpec = TIRE_COMPOUND_SPECS[s.tireCompound];
-    // 타이어 내구도 비례 그립 감소(100%->30%: 1.00->0.78) + 절벽(30% 미만: 0.78->0.58)
+    // 타이어 내구도 비례 그립 감소(100%->30%: 1.00->0.78) + 절벽(30% 미만: 0.78->0.58) + 트랙 진화 보너스
+    const evoMult = 1 + Math.max(0, Math.min(0.03, ext?.trackEvolutionGripBonus ?? 0));
     const tireLifeGrip = computeTireLifeGrip(s.tireLife);
     const dirtGripMult = 1 - s.tireDirt * 0.14;
     const tireGripFactor =
       (ext?.enableTireWear ? tireLifeGrip : 1.0) *
       compoundSpec.gripMult *
       dirtGripMult *
-      wetFactors.gripMult;
+      wetFactors.gripMult *
+      evoMult;
     const frontAeroDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.55 : 1.0;
     const rearStabilityDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.22 : 1.0;
     const brakeDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.16 : 1.0;

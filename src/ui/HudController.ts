@@ -122,6 +122,10 @@ export interface HudCallbacks {
   onFinishToPodium: () => void;
   onOpenResultsFromPodium: () => void;
   onReopenPodium: () => void;
+  onQualiSelectTireSet: (setId: string) => void;
+  onQualiSetTimeScale: (scale: 1 | 5 | 15) => void;
+  onQualiLaunchFromGarage: () => void;
+  onQualiReturnToGarage: () => void;
   onBindingsChanged: (bindings: KeyBindings) => void;
   onGamepadSettingsChanged: (settings: GamepadSettings) => void;
   onDrivingAssistChanged: (level: DrivingAssistLevel) => void;
@@ -236,6 +240,26 @@ export class HudController {
   private readonly podiumCircuitTitleEl = document.getElementById('podium-circuit-title')!;
   private readonly podiumCardsEl = document.getElementById('hud-podium-cards')!;
   private readonly btnPodiumResults = document.getElementById('btn-podium-results')!;
+
+  // 풀 레이스 시간제 퀄리파잉 개러지 & 트랙 주행 UI
+  private readonly qualiGarageEl = document.getElementById('hud-quali-garage')!;
+  private readonly qgRoundBadgeEl = document.getElementById('qg-round-badge')!;
+  private readonly qgTimerEl = document.getElementById('qg-timer')!;
+  private readonly qgEvoEl = document.getElementById('qg-evo')!;
+  private readonly qgWeatherEl = document.getElementById('qg-weather')!;
+  private readonly qgOnTrackEl = document.getElementById('qg-on-track')!;
+  private readonly qgFittedLabelEl = document.getElementById('qg-fitted-label')!;
+  private readonly qgTireGridEl = document.getElementById('qg-tire-grid')!;
+  private readonly btnQgX1 = document.getElementById('btn-qg-x1')!;
+  private readonly btnQgX5 = document.getElementById('btn-qg-x5')!;
+  private readonly btnQgX15 = document.getElementById('btn-qg-x15')!;
+  private readonly btnQgSkip = document.getElementById('btn-qg-skip')!;
+  private readonly btnQgGoOut = document.getElementById('btn-qg-go-out')!;
+  private readonly qualiTrackBarEl = document.getElementById('hud-quali-track-bar')!;
+  private readonly qtRoundTimerEl = document.getElementById('qt-round-timer')!;
+  private readonly qtRunStageEl = document.getElementById('qt-run-stage')!;
+  private readonly btnQtReturnGarage = document.getElementById('btn-qt-return-garage')!;
+  private lastQualiTireGridKey = '';
 
   // Qualifying / Race Summary Modal
   private readonly summaryModal = document.getElementById('race-summary-modal')!;
@@ -436,6 +460,12 @@ export class HudController {
     this.btnSpectateNext.addEventListener('click', () => callbacks.onSpectateCycle(1));
     this.btnPostRaceFinish.addEventListener('click', () => callbacks.onFinishToPodium());
     this.btnPodiumResults.addEventListener('click', () => callbacks.onOpenResultsFromPodium());
+    this.btnQgX1.addEventListener('click', () => callbacks.onQualiSetTimeScale(1));
+    this.btnQgX5.addEventListener('click', () => callbacks.onQualiSetTimeScale(5));
+    this.btnQgX15.addEventListener('click', () => callbacks.onQualiSetTimeScale(15));
+    this.btnQgSkip.addEventListener('click', callbacks.onSkipQualifying);
+    this.btnQgGoOut.addEventListener('click', () => callbacks.onQualiLaunchFromGarage());
+    this.btnQtReturnGarage.addEventListener('click', () => callbacks.onQualiReturnToGarage());
     this.btnSummaryPrimary.addEventListener('click', () => {
       const phase = this.lastSummaryPhase;
       this.hideSummaryModal();
@@ -1421,13 +1451,75 @@ export class HudController {
     }
     const isPodium = snapshot.phase === 'PODIUM';
     const isSpectate = snapshot.phase === 'POST_RACE_SPECTATE';
-    this.hudTopLeftEl.classList.toggle('hidden', isPodium);
-    this.hudTopRightEl.classList.toggle('hidden', isPodium);
-    this.hudBottomCenterEl.classList.toggle('hidden', isPodium || isSpectate);
+    const isTimedQuali =
+      snapshot.mode === 'FULL_RACE' &&
+      snapshot.phase === 'QUALIFYING' &&
+      snapshot.qualiState.mode === 'TIMED';
+    const inQualiGarage = isTimedQuali && snapshot.qualiState.subPhase === 'GARAGE';
+    const inQualiTrack = isTimedQuali && !inQualiGarage;
+
+    this.hudTopLeftEl.classList.toggle('hidden', isPodium || inQualiGarage);
+    this.hudTopRightEl.classList.toggle('hidden', isPodium || inQualiGarage);
+    this.hudBottomCenterEl.classList.toggle('hidden', isPodium || isSpectate || inQualiGarage);
+    this.qualiGarageEl.classList.toggle('hidden', !inQualiGarage);
+    this.qualiTrackBarEl.classList.toggle('hidden', !inQualiTrack);
+
+    if (inQualiGarage) {
+      const qs = snapshot.qualiState;
+      const mins = Math.floor(qs.timeRemainingSec / 60);
+      const secs = Math.floor(qs.timeRemainingSec % 60);
+      this.qgRoundBadgeEl.textContent = `Q${qs.round}`;
+      this.qgTimerEl.textContent = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+      this.qgEvoEl.textContent = `트랙 진화 +${(qs.trackEvolution01 * 1.8).toFixed(1)}%`;
+      this.qgWeatherEl.textContent = formatWeatherBadge(snapshot.weather).label;
+      this.qgOnTrackEl.textContent = `트랙 주행 ${qs.carsOnTrackCount}대`;
+      this.btnQgX1.classList.toggle('active', qs.timeScale === 1);
+      this.btnQgX5.classList.toggle('active', qs.timeScale === 5);
+      this.btnQgX15.classList.toggle('active', qs.timeScale === 15);
+
+      const fitted = snapshot.weekendTires.find((s) => s.fitted);
+      this.qgFittedLabelEl.textContent = fitted
+        ? `장착: ${fitted.label} ${TIRE_COMPOUND_SPECS[fitted.compound].label} (${fitted.used ? `${Math.round(fitted.life * 100)}%` : 'NEW'})`
+        : '타이어 선택';
+
+      const gridKey = snapshot.weekendTires
+        .map((s) => `${s.id}:${s.fitted ? 1 : 0}:${s.used ? 1 : 0}:${Math.round(s.life * 100)}`)
+        .join('|');
+      if (gridKey !== this.lastQualiTireGridKey) {
+        this.lastQualiTireGridKey = gridKey;
+        const frag = document.createDocumentFragment();
+        for (const s of snapshot.weekendTires) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `qg-tire-chip ${s.compound}${s.fitted ? ' fitted' : ''}${s.used ? ' used' : ''}`;
+          btn.textContent = s.used ? `${s.label} ${Math.round(s.life * 100)}%` : `${s.label} NEW`;
+          btn.addEventListener('click', () => this.callbacks.onQualiSelectTireSet(s.id));
+          frag.appendChild(btn);
+        }
+        this.qgTireGridEl.replaceChildren(frag);
+      }
+    } else if (inQualiTrack) {
+      const qs = snapshot.qualiState;
+      const mins = Math.floor(qs.timeRemainingSec / 60);
+      const secs = Math.floor(qs.timeRemainingSec % 60);
+      this.qtRoundTimerEl.textContent = `Q${qs.round} · ${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+      this.qtRunStageEl.textContent =
+        qs.subPhase === 'PIT_OUT'
+          ? 'PIT EXIT'
+          : qs.subPhase === 'PIT_IN'
+            ? 'PIT IN'
+            : qs.subPhase === 'CHECKERED'
+              ? 'CHECKERED · FINAL LAP'
+              : qs.runStage === 'OUT_LAP'
+                ? 'OUT LAP'
+                : 'HOT LAP';
+      this.btnQtReturnGarage.classList.toggle('hidden', qs.subPhase !== 'ON_TRACK');
+    }
 
     this.raceControlEl.classList.toggle(
       'hidden',
       !isQuick ||
+        inQualiGarage ||
         snapshot.phase === 'QUALI_RESULTS' ||
         snapshot.phase === 'PODIUM' ||
         snapshot.phase === 'RACE_RESULTS'
@@ -1435,11 +1527,14 @@ export class HudController {
 
     const showTower =
       isQuick &&
-      (snapshot.phase === 'GRID_LIGHTS' || snapshot.phase === 'RACING' || isSpectate);
+      (snapshot.phase === 'GRID_LIGHTS' ||
+        snapshot.phase === 'RACING' ||
+        isSpectate ||
+        isTimedQuali);
     this.timingTowerEl.classList.toggle('hidden', !showTower);
     if (showTower) {
       if (this.towerTick % 6 === 0) {
-        this.renderTimingTower(snapshot.racers, isQuick);
+        this.renderTimingTower(snapshot.racers, isQuick, isTimedQuali);
       }
       this.towerTick++;
     }
@@ -1546,7 +1641,16 @@ export class HudController {
       this.btnPitBox.classList.toggle('box-active', pit.requested || inPit);
       this.pitTireLabelEl.textContent = `타이어 [${formatKeyCode(this.bindings.pitTire)}]`;
       for (const btn of this.pitTireBtns) {
-        btn.classList.toggle('active', btn.dataset.pitTire === pit.nextCompound);
+        const comp = btn.dataset.pitTire as TireCompound | undefined;
+        btn.classList.toggle('active', comp === pit.nextCompound);
+        if (comp && snapshot.weekendTireSummary) {
+          const avail = snapshot.weekendTireSummary[comp]?.availableForPit ?? 0;
+          btn.textContent = `${TIRE_COMPOUND_SPECS[comp].short}${avail}`;
+          btn.classList.toggle('depleted', avail === 0);
+        } else if (comp) {
+          btn.textContent = TIRE_COMPOUND_SPECS[comp].short;
+          btn.classList.remove('depleted');
+        }
       }
 
       const strat = snapshot.pitStrategy;
@@ -2110,7 +2214,11 @@ export class HudController {
     }
   }
 
-  private renderTimingTower(racers: RaceRacer[], showTireCompound = false): void {
+  private renderTimingTower(
+    racers: RaceRacer[],
+    showTireCompound = false,
+    isTimedQuali = false
+  ): void {
     const frag = document.createDocumentFragment();
     const playerIdx = racers.findIndex((r) => r.isPlayer);
     const total = racers.length;
@@ -2179,11 +2287,21 @@ export class HudController {
 
       const gapEl = document.createElement('span');
       gapEl.className = 'tower-gap';
-      gapEl.textContent = r.physics.state.retired
-        ? 'OUT'
-        : i === 0
-          ? 'LEADER'
-          : `+${r.gapToLeaderSec.toFixed(1)}s`;
+      if (isTimedQuali) {
+        if (r.qualiEliminatedRound > 0) {
+          gapEl.textContent = `Q${r.qualiEliminatedRound} OUT`;
+        } else if (r.qualiTimeSec !== null) {
+          gapEl.textContent = formatTime(r.qualiTimeSec);
+        } else {
+          gapEl.textContent = r.qualiOnTrack ? 'RUN' : 'PIT';
+        }
+      } else {
+        gapEl.textContent = r.physics.state.retired
+          ? 'OUT'
+          : i === 0
+            ? 'LEADER'
+            : `+${r.gapToLeaderSec.toFixed(1)}s`;
+      }
 
       row.append(posEl, barEl, drvEl, gapEl);
       frag.appendChild(row);

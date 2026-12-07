@@ -625,6 +625,22 @@ async function bootstrap(): Promise<void> {
         raceManager.reopenPodiumFromResults();
         menuNavigator.syncButtons();
       },
+      onQualiSelectTireSet: (setId) => {
+        unlockAudioOnce();
+        raceManager.selectPlayerQualiTireSet(setId);
+      },
+      onQualiSetTimeScale: (scale) => {
+        unlockAudioOnce();
+        raceManager.setQualiTimeScale(scale);
+      },
+      onQualiLaunchFromGarage: () => {
+        unlockAudioOnce();
+        raceManager.launchPlayerFromGarage();
+      },
+      onQualiReturnToGarage: () => {
+        unlockAudioOnce();
+        raceManager.returnPlayerToGarage();
+      },
       onBindingsChanged: (nextBindings) => {
         inputManager.setBindings(nextBindings);
       },
@@ -825,6 +841,7 @@ async function bootstrap(): Promise<void> {
   // 4. 고정 타임스텝 시뮬레이션 + 렌더링 루프
   let frameRenderCounter = 0;
   let menuOrbitAngle = 0.65;
+  let garageCameraElapsed = 0;
   let prevSessionPhase = raceManager.phase;
 
   // 로비·메뉴·일시정지 상태에서 테스트 시퀀스가 실행 중이면 중단하지 않고 재생을 이어간다.
@@ -945,8 +962,12 @@ async function bootstrap(): Promise<void> {
       }
 
       const pState = raceManager.player.physics.state;
-      // 게임패드가 연결되어 있더라도 키보드로 조작 중이거나 관전 중일 때는 진동을 차단한다.
-      if (lastDevice === 'gamepad' && raceManager.phase !== 'POST_RACE_SPECTATE') {
+      // 게임패드가 연결되어 있더라도 키보드로 조작 중이거나 관전·개러지 대기 중일 때는 진동을 차단한다.
+      if (
+        lastDevice === 'gamepad' &&
+        raceManager.phase !== 'POST_RACE_SPECTATE' &&
+        !(raceManager.phase === 'QUALIFYING' && raceManager.mode === 'FULL_RACE' && pState.speedMps < 0.2)
+      ) {
         if (pState.wallImpactIntensity > 0) {
           haptics.triggerCollision(pState.wallImpactIntensity);
         }
@@ -979,8 +1000,11 @@ async function bootstrap(): Promise<void> {
           continue;
         }
         const hideAi =
-          raceManager.mode === 'TIME_TRIAL' || raceManager.phase === 'QUALIFYING';
-        cv.root.visible = r.isPlayer || !hideAi;
+          raceManager.mode === 'TIME_TRIAL' ||
+          (raceManager.phase === 'QUALIFYING' && snapshot.qualiState.mode === 'ONESHOT');
+        cv.root.visible =
+          (r.isPlayer || !hideAi) &&
+          !(raceManager.phase === 'QUALIFYING' && r.qualiEliminatedRound > 0);
         if (!cv.root.visible) continue;
         const st = r.physics.state;
         const ix = st.prevX + (st.x - st.prevX) * t;
@@ -1066,7 +1090,26 @@ async function bootstrap(): Promise<void> {
             speedMps: camSt.speedMps,
             steerAngle: camSt.prevSteerAngle + (camSt.steerAngle - camSt.prevSteerAngle) * t,
           };
-          if (camTargetRacer.pit.stage === 'SERVICING') {
+          const inQualiGarage =
+            snapshot.phase === 'QUALIFYING' &&
+            snapshot.qualiState.mode === 'TIMED' &&
+            snapshot.qualiState.subPhase === 'GARAGE';
+          const inQualiGarageExit =
+            snapshot.phase === 'QUALIFYING' &&
+            snapshot.qualiState.mode === 'TIMED' &&
+            snapshot.qualiState.subPhase === 'PIT_OUT' &&
+            snapshot.qualiState.garageExitProgress < 1;
+          if (inQualiGarage) {
+            garageCameraElapsed += renderDt;
+            cameraController.updateGarageView(camera, interpTarget, renderDt, garageCameraElapsed);
+          } else if (inQualiGarageExit) {
+            cameraController.updateGarageExitView(
+              camera,
+              interpTarget,
+              renderDt,
+              snapshot.qualiState.garageExitProgress
+            );
+          } else if (camTargetRacer.pit.stage === 'SERVICING') {
             const pitProgress = Math.min(
               1,
               camTargetRacer.pit.serviceTimer / Math.max(0.5, camTargetRacer.pit.serviceDuration)
@@ -1104,7 +1147,17 @@ async function bootstrap(): Promise<void> {
             sprayCars
           );
 
-          if (!hud.isAnyMenuOpen()) {
+          // 개러지 대기·세션 결과 모달·포디움·메뉴 화면에서는 엔진음·주행 오디오를 완전히 음소거한다
+          const shouldMuteContinuous =
+            inQualiGarage ||
+            snapshot.phase === 'QUALI_RESULTS' ||
+            snapshot.phase === 'RACE_RESULTS' ||
+            snapshot.phase === 'PODIUM' ||
+            hud.isAnyMenuOpen();
+          if (shouldMuteContinuous) {
+            audioEngine.setActive(false);
+          } else {
+            audioEngine.setActive(true);
             audioEngine.update(camSt, snapshot.weather.rainIntensity);
           }
         }

@@ -7,6 +7,7 @@ import { DEFAULT_KEY_BINDINGS } from '../src/input/KeyBindings';
 import { CarPhysics, TIRE_COMPOUND_SPECS, computeTireLifeGrip, computeWetTireFactors } from '../src/physics/CarPhysics';
 import { computeAdaptivePitStrategy } from '../src/race/PitStrategyAdvisor';
 import { RaceSessionManager } from '../src/race/RaceSessionManager';
+import { TireInventory } from '../src/race/TireInventory';
 import { WeatherManager } from '../src/race/WeatherManager';
 import { computeBrakingBoardSpecs } from '../src/render/EnvironmentBuilder';
 import { computeRacingLineProfile } from '../src/track/RacingLineOptimizer';
@@ -1631,9 +1632,208 @@ runSuite('예측형 기상 피트 전략 · 중기 전망 · 강도 변화 선�
   );
 });
 
+// 15. 풀 레이스 시간제 퀄리파잉 · 주말 타이어 할당제 · 개러지 출차/복귀 검증
+runSuite('풀 레이스 시간제 퀄리파잉 · 주말 타이어 할당제 · 개러지 출차/복귀', () => {
+  const team = teamsData.teams[0];
+  const drv = team.drivers[0];
+  const dt = 1 / 60;
+  const pitEntryLat = getPitEntryLaneLat(imolaSpline, 245);
+
+  // 1) TireInventory 14세트 할당 및 중고 내구도 보존 검증
+  const inv = new TireInventory();
+  assert(inv.getSets().length === 14, `주말 타이어 총 수량 오류: ${inv.getSets().length}`);
+  const sum0 = inv.getCompoundSummaries();
+  assert(
+    sum0.soft.total === 5 &&
+      sum0.medium.total === 3 &&
+      sum0.hard.total === 2 &&
+      sum0.intermediate.total === 2 &&
+      sum0.wet.total === 2,
+    '컴파운드별 타이어 할당량 불일치'
+  );
+  inv.equipSet('soft-1', true);
+  inv.syncFittedLife(0.76, true);
+  const s1After = inv.getSets().find((s) => s.id === 'soft-1')!;
+  assert(
+    s1After.used && Math.abs(s1After.life - 0.76) < 1e-6 && s1After.lapsRun === 1,
+    '중고 타이어 반납 수명/주행 랩 보존 실패'
+  );
+  const nextSoft = inv.equipBestAvailable('soft', true, true)!;
+  assert(nextSoft.id === 'soft-2' && nextSoft.life === 1.0, '새 타이어 우선 장착 실패');
+
+  // 2) FULL_RACE 진입 시 시간제 퀄리파잉 + 개러지 대기 + 타이어 선택 반영
+  const full = new RaceSessionManager(imolaSpline, teamsData.teams);
+  full.setupFullRace(team, drv, 'normal', 12, 'medium', 'dry');
+  const snap0 = full.consumeSnapshot();
+  assert(
+    full.phase === 'QUALIFYING' &&
+      snap0.qualiState.mode === 'TIMED' &&
+      snap0.qualiState.subPhase === 'GARAGE' &&
+      snap0.weekendTires.length === 14,
+    `풀 레이스 시간제 퀄리파잉 개러지 초기 진입 실패: mode=${snap0.qualiState.mode}, sub=${snap0.qualiState.subPhase}`
+  );
+  assert(full.selectPlayerQualiTireSet('medium-1'), '개러지 타이어 세트 변경 실패');
+  assert(
+    full.player.physics.state.tireCompound === 'medium',
+    `개러지 타이어 장착 즉시 반영 실패: ${full.player.physics.state.tireCompound}`
+  );
+  // 플레이어와 같은 팀 동료 AI 차량이 개러지 내부에서 서로 다른 베이에 분리 배치되는지 검증
+  const teammate = full.racers.find((r) => !r.isPlayer && r.team.id === team.id)!;
+  const garagePairDist = Math.hypot(
+    full.player.physics.state.x - teammate.physics.state.x,
+    full.player.physics.state.z - teammate.physics.state.z
+  );
+  assert(
+    garagePairDist >= 4.0 && full.player.garageBaySlot !== teammate.garageBaySlot,
+    `개러지 내부 플레이어-동료 차량 겹침 오류: dist=${garagePairDist.toFixed(2)}, slots=${full.player.garageBaySlot}/${teammate.garageBaySlot}`
+  );
+
+  // 3) x15 배속 대기 시 타이머 가속, 트랙 진화 상승, AI 실시간 랩타임 갱신 확인
+  const timeBefore = full.consumeSnapshot().qualiState.timeRemainingSec;
+  const evoBefore = full.consumeSnapshot().qualiState.trackEvolution01;
+  full.setQualiTimeScale(15);
+  for (let i = 0; i < 480; i++) {
+    full.step(dt, makeNeutralInput());
+  }
+  const snapFast = full.consumeSnapshot();
+  const aiTimedCount = snapFast.racers.filter((r) => !r.isPlayer && r.qualiTimeSec !== null).length;
+  assert(
+    snapFast.qualiState.timeRemainingSec < timeBefore - 100 &&
+      snapFast.qualiState.trackEvolution01 > evoBefore &&
+      aiTimedCount >= 1,
+    `개러지 배속/트랙진화/AI 실시간 랩타임 갱신 실패: rem=${snapFast.qualiState.timeRemainingSec.toFixed(1)}, aiTimed=${aiTimedCount}`
+  );
+
+  // 4) 개러지 -> 피트 직접 출차(PIT_OUT -> ON_TRACK OUT_LAP -> FLYING_LAP -> 기록 확정)
+  assert(full.launchPlayerFromGarage(), '개러지 피트 출차 시작 실패');
+  assert(full.consumeSnapshot().qualiState.subPhase === 'PIT_OUT', 'PIT_OUT 전이 실패');
+  let prevExitX = full.player.physics.state.x;
+  let prevExitZ = full.player.physics.state.z;
+  let prevExitYaw = full.player.physics.state.yaw;
+  let maxStepYawJump = 0;
+  let minHeadingAlign = 1;
+  let sawMidExitProgress = false;
+  for (let i = 0; i < 1200; i++) {
+    full.step(dt, makeNeutralInput());
+    const stepSnap = full.consumeSnapshot();
+    const q = stepSnap.qualiState;
+    if (q.subPhase === 'PIT_OUT') {
+      if (q.garageExitProgress > 0.1 && q.garageExitProgress < 0.95) {
+        sawMidExitProgress = true;
+      }
+      const st = full.player.physics.state;
+      const yawStep = Math.abs(
+        Math.atan2(Math.sin(st.yaw - prevExitYaw), Math.cos(st.yaw - prevExitYaw))
+      );
+      maxStepYawJump = Math.max(maxStepYawJump, yawStep);
+      const dx = st.x - prevExitX;
+      const dz = st.z - prevExitZ;
+      if (Math.hypot(dx, dz) > 0.03 && q.garageExitProgress < 1) {
+        const moveYaw = Math.atan2(dx, dz);
+        const align = Math.cos(st.yaw - moveYaw);
+        minHeadingAlign = Math.min(minHeadingAlign, align);
+      }
+      prevExitX = st.x;
+      prevExitZ = st.z;
+      prevExitYaw = st.yaw;
+    }
+    if (q.subPhase === 'ON_TRACK') break;
+  }
+  assert(
+    sawMidExitProgress &&
+      maxStepYawJump < 0.12 &&
+      minHeadingAlign > 0.94 &&
+      full.consumeSnapshot().qualiState.garageExitProgress === 1,
+    `개러지 출차 궤적 연속성/진행도 오류: mid=${sawMidExitProgress}, yawJump=${maxStepYawJump.toFixed(4)}, align=${minHeadingAlign.toFixed(4)}`
+  );
+  assert(
+    full.consumeSnapshot().qualiState.subPhase === 'ON_TRACK' &&
+      full.consumeSnapshot().qualiState.runStage === 'OUT_LAP',
+    `피트 출차 완료 후 OUT_LAP 전환 실패: sub=${full.consumeSnapshot().qualiState.subPhase}`
+  );
+
+  // 아웃랩 -> S/F 통과(1차) -> FLYING_LAP 시작
+  full.player.physics.placeAtTrackS(imolaSpline.totalLength - 20, 0, 62, imolaSpline.totalLength - 20);
+  full.player.physics.state.currentLapTime = 78;
+  for (let i = 0; i < 60; i++) {
+    full.step(dt, makeNeutralInput({ throttle: 1 }));
+    if (full.consumeSnapshot().qualiState.runStage === 'FLYING_LAP') break;
+  }
+  assert(
+    full.consumeSnapshot().qualiState.runStage === 'FLYING_LAP' &&
+      full.player.qualiTimeSec === null,
+    '아웃랩 통과 후 어택 랩(FLYING_LAP) 전환 실패'
+  );
+
+  // 어택 랩 -> S/F 통과(2차) -> 퀄리파잉 랩타임 기록 확정 + 타이어 마모/중고 반영
+  full.player.physics.placeAtTrackS(imolaSpline.totalLength - 20, 0, 65, imolaSpline.totalLength * 2 - 20);
+  full.player.physics.state.currentLapTime = 77.4;
+  full.player.physics.state.tireLife = 0.88;
+  for (let i = 0; i < 60; i++) {
+    full.step(dt, makeNeutralInput({ throttle: 1 }));
+    if (full.player.qualiTimeSec !== null) break;
+  }
+  assert(
+    full.player.qualiTimeSec !== null && full.player.qualiTimeSec > 70,
+    `어택 랩 완주 퀄리파잉 랩타임 등록 실패: ${full.player.qualiTimeSec}`
+  );
+
+  // 5) ON_TRACK 중 우측 피트 진입로 진입 -> PIT_IN -> GARAGE 복귀 및 수명 보존
+  full.player.physics.placeAtTrackS(
+    imolaSpline.totalLength - 245,
+    pitEntryLat,
+    30,
+    imolaSpline.totalLength * 2 - 245
+  );
+  full.player.physics.state.tireLife = 0.86;
+  full.step(dt, makeNeutralInput());
+  assert(
+    full.consumeSnapshot().qualiState.subPhase === 'PIT_IN',
+    `피트 진입 시 PIT_IN 전환 실패: ${full.consumeSnapshot().qualiState.subPhase}`
+  );
+  for (let i = 0; i < 1200; i++) {
+    full.step(dt, makeNeutralInput());
+    if (full.consumeSnapshot().qualiState.subPhase === 'GARAGE') break;
+  }
+  const backSnap = full.consumeSnapshot();
+  const fittedBack = backSnap.weekendTires.find((s) => s.id === 'medium-1')!;
+  assert(
+    backSnap.qualiState.subPhase === 'GARAGE' && fittedBack.used && fittedBack.life < 0.92,
+    `개러지 복귀 및 중고 타이어 수명 보존 실패: sub=${backSnap.qualiState.subPhase}, life=${fittedBack.life}`
+  );
+
+  // 6) 본 레이스 진입 후 주말 타이어 인벤토리 소비 검증 (HARD 2세트 모두 소진 시 잔여 0)
+  full.skipQualifying();
+  full.proceedFromQualiResults();
+  while (full.phase === 'GRID_LIGHTS') full.step(dt, makeNeutralInput());
+
+  // 1차 피트: HARD-1 장착
+  full.setPlayerNextCompound('hard');
+  full.togglePlayerPitRequest();
+  full.player.physics.placeAtTrackS(imolaSpline.totalLength - 245, pitEntryLat, 28, 1200);
+  for (let i = 0; i < 1200; i++) {
+    full.step(dt, makeNeutralInput());
+    if (full.player.pit.pitStopsCompleted === 1 && full.player.pit.stage === 'NONE') break;
+  }
+  // 2차 피트: hard-1을 28%까지 소모한 뒤 HARD-2 장착 -> 이후 피트용 HARD 여분은 0이어야 함
+  full.setPlayerNextCompound('hard');
+  full.togglePlayerPitRequest();
+  full.player.physics.placeAtTrackS(imolaSpline.totalLength - 245, pitEntryLat, 28, 2200);
+  full.player.physics.state.tireLife = 0.28;
+  for (let i = 0; i < 1200; i++) {
+    full.step(dt, makeNeutralInput());
+    if (full.player.pit.pitStopsCompleted === 2 && full.player.pit.stage === 'NONE') break;
+  }
+  const raceTireSum = full.consumeSnapshot().weekendTireSummary!;
+  assert(
+    raceTireSum.hard.availableForPit === 0,
+    `HARD 2세트 소진 후 피트 잔여 수량 오류: ${raceTireSum.hard.availableForPit}`
+  );
+});
+
 if (failed > 0) {
   console.error(`\n총 ${failed}개 테스트 스위트 실패`);
   process.exitCode = 1;
 } else {
-  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (14/14 PASS)');
+  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (15/15 PASS)');
 }

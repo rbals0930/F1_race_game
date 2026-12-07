@@ -1000,13 +1000,34 @@ function addPitLaneAndGarages(
 
   const boxFrontGeo = new THREE.PlaneGeometry(3.2, 0.22);
   const boxSideGeo = new THREE.PlaneGeometry(0.22, 5.8);
-  const rigPostGeo = new THREE.BoxGeometry(0.24, 3.6, 0.24);
-  const rigArmGeo = new THREE.BoxGeometry(3.9, 0.2, 0.24);
+  // 피트 갠트리 수직 기둥은 개러지 전면 파사드 상단에서 뻗는 캔틸레버 구조로 대체해 2면 베이 출차를 가리지 않음
+  const rigBracketGeo = new THREE.BoxGeometry(0.24, 0.55, 0.24);
+  const rigArmGeo = new THREE.BoxGeometry(4.3, 0.2, 0.24);
   const pitLightGeo = new THREE.BoxGeometry(0.92, 0.32, 0.28);
-  const garageWallGeo = new THREE.BoxGeometry(6.0, 4.7, 14.4);
-  const garageDoorGeo = new THREE.BoxGeometry(0.35, 3.2, 8.6);
-  const garageRoofGeo = new THREE.BoxGeometry(7.6, 0.42, 14.8);
-  const fasciaGeo = new THREE.BoxGeometry(0.38, 0.85, 14.2);
+  // 개방형 3D 개러지 내부(깊이 8.3m, 출입구 폭 10.0m, 2면 병렬 주차 베이) 공용 지오메트리·재질
+  const garageFloorGeo = new THREE.PlaneGeometry(8.5, 13.6);
+  const garageBayLineWGeo = new THREE.PlaneGeometry(4.4, 0.12);
+  const garageBayLineLGeo = new THREE.PlaneGeometry(0.12, 2.5);
+  const garageBackWallGeo = new THREE.BoxGeometry(0.32, 4.7, 13.8);
+  const garageSideWallGeo = new THREE.BoxGeometry(8.4, 4.7, 0.28);
+  const garageStripeBackGeo = new THREE.BoxGeometry(0.08, 0.28, 13.2);
+  const garageStripeSideGeo = new THREE.BoxGeometry(8.0, 0.28, 0.08);
+  const garagePillarGeo = new THREE.BoxGeometry(0.46, 3.55, 1.85);
+  const garageRoofGeo = new THREE.BoxGeometry(8.9, 0.38, 14.2);
+  const garageLedGeo = new THREE.BoxGeometry(0.34, 0.08, 10.6);
+  const garageBackBoardGeo = new THREE.PlaneGeometry(8.2, 2.2);
+  const garageTireGeo = new THREE.CylinderGeometry(0.33, 0.33, 0.34, 14);
+  const garageRackPostGeo = new THREE.BoxGeometry(0.08, 1.5, 1.9);
+  const garageCabinetGeo = new THREE.BoxGeometry(0.75, 1.1, 2.4);
+  const garageMonitorGeo = new THREE.BoxGeometry(0.18, 0.65, 1.25);
+  const garageWallInnerMat = new THREE.MeshLambertMaterial({ color: 0xdbe4ef });
+  const garageFloorMat = new THREE.MeshLambertMaterial({ color: 0x181f2c, side: THREE.DoubleSide });
+  const garageLedMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc });
+  const garageTireMat = new THREE.MeshLambertMaterial({ color: 0x111827 });
+  const garageTireRimSoftMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+  const garageTireRimMedMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
+  const garageTireWallRingGeo = new THREE.TorusGeometry(0.24, 0.035, 6, 14);
+  const fasciaGeo = new THREE.BoxGeometry(0.42, 0.92, 14.2);
   const signGeo = new THREE.PlaneGeometry(8.8, 0.78);
   const bodyGeo = new THREE.BoxGeometry(0.46, 0.85, 0.32);
   const headGeo = new THREE.SphereGeometry(0.18, 8, 8);
@@ -1057,29 +1078,101 @@ function addPitLaneAndGarages(
     boxRight.position.set(-1.5, 0.01, 0);
     boxGroup.add(boxFront, boxBack, boxLeft, boxRight);
 
-    // 오버헤드 피트 갠트리 & 팀별 출발 신호등
-    const rigPost = new THREE.Mesh(rigPostGeo, rigMat);
-    rigPost.position.set(-3.4, 1.8, 2.6);
+    // 오버헤드 피트 갠트리(상단 파사드 캔틸레버 지지) & 팀별 출발 신호등
+    const rigBracket = new THREE.Mesh(rigBracketGeo, rigMat);
+    rigBracket.position.set(-4.08, 3.75, 2.6);
     const rigArm = new THREE.Mesh(rigArmGeo, rigMat);
-    rigArm.position.set(-1.45, 3.45, 2.6);
+    rigArm.position.set(-2.05, 3.52, 2.6);
     const lightMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
     const pitLight = new THREE.Mesh(pitLightGeo, lightMat);
-    pitLight.position.set(0, 3.16, 2.6);
-    boxGroup.add(rigPost, rigArm, pitLight);
+    pitLight.position.set(0, 3.22, 2.6);
+    boxGroup.add(rigBracket, rigArm, pitLight);
 
-    // 팀 개러지 건물 + 셔터 + 팀 컬러 파사드 간판 (피트박스 우측 외곽, -X가 우측)
-    const gBody = new THREE.Mesh(garageWallGeo, garageBodyMat);
-    gBody.position.set(-7.2, 2.35, 0);
-    const gDoor = new THREE.Mesh(garageDoorGeo, garageDoorMat);
-    gDoor.position.set(-4.15, 1.6, 0);
-    const gRoof = new THREE.Mesh(garageRoofGeo, garageRoofMat);
-    gRoof.position.set(-6.8, 4.85, 0);
+    // 개방형 팀 개러지 내부 베이 (x ∈ [-12.4, -4.1], 출입구 z ∈ [-5.0, +5.0] 개방, 2대 병렬 주차 베이 z = ±2.2)
+    const gFloor = new THREE.Mesh(garageFloorGeo, garageFloorMat);
+    gFloor.rotation.x = -Math.PI / 2;
+    gFloor.position.set(-8.25, 0.015, 0);
+    for (const bayZ of [2.2, -2.2]) {
+      const bayTop = new THREE.Mesh(garageBayLineWGeo, teamOutlineMat);
+      bayTop.rotation.x = -Math.PI / 2;
+      bayTop.position.set(-7.8, 0.024, bayZ + 1.25);
+      const bayBot = new THREE.Mesh(garageBayLineWGeo, teamOutlineMat);
+      bayBot.rotation.x = -Math.PI / 2;
+      bayBot.position.set(-7.8, 0.024, bayZ - 1.25);
+      const bayRear = new THREE.Mesh(garageBayLineLGeo, teamOutlineMat);
+      bayRear.rotation.x = -Math.PI / 2;
+      bayRear.position.set(-10.0, 0.024, bayZ);
+      boxGroup.add(bayTop, bayBot, bayRear);
+    }
+
+    const gBackWall = new THREE.Mesh(garageBackWallGeo, garageWallInnerMat);
+    gBackWall.position.set(-12.35, 2.35, 0);
+    const gLeftWall = new THREE.Mesh(garageSideWallGeo, garageWallInnerMat);
+    gLeftWall.position.set(-8.25, 2.35, 6.85);
+    const gRightWall = new THREE.Mesh(garageSideWallGeo, garageWallInnerMat);
+    gRightWall.position.set(-8.25, 2.35, -6.85);
+
     const fasciaMat = new THREE.MeshLambertMaterial({ color: primaryHex });
-    const gFascia = new THREE.Mesh(fasciaGeo, fasciaMat);
-    gFascia.position.set(-4.12, 3.95, 0);
-    boxGroup.add(gBody, gDoor, gRoof, gFascia);
+    const gStripeBack = new THREE.Mesh(garageStripeBackGeo, fasciaMat);
+    gStripeBack.position.set(-12.16, 1.45, 0);
+    const gStripeLeft = new THREE.Mesh(garageStripeSideGeo, fasciaMat);
+    gStripeLeft.position.set(-8.25, 1.45, 6.68);
+    const gStripeRight = new THREE.Mesh(garageStripeSideGeo, fasciaMat);
+    gStripeRight.position.set(-8.25, 1.45, -6.68);
 
-    // 팀명 간판 텍스트 (피트레인 방향 +X를 바라봄)
+    const gPillarLeft = new THREE.Mesh(garagePillarGeo, garageBodyMat);
+    gPillarLeft.position.set(-4.2, 1.775, 5.92);
+    const gPillarRight = new THREE.Mesh(garagePillarGeo, garageBodyMat);
+    gPillarRight.position.set(-4.2, 1.775, -5.92);
+    const gRoof = new THREE.Mesh(garageRoofGeo, garageRoofMat);
+    gRoof.position.set(-8.2, 4.75, 0);
+    const gFascia = new THREE.Mesh(fasciaGeo, fasciaMat);
+    gFascia.position.set(-4.16, 3.98, 0);
+
+    boxGroup.add(
+      gFloor,
+      gBackWall,
+      gLeftWall,
+      gRightWall,
+      gStripeBack,
+      gStripeLeft,
+      gStripeRight,
+      gPillarLeft,
+      gPillarRight,
+      gRoof,
+      gFascia
+    );
+
+    // 천장 LED 라이트 바 3줄
+    for (const lx of [-6.0, -8.2, -10.4]) {
+      const led = new THREE.Mesh(garageLedGeo, garageLedMat);
+      led.position.set(lx, 4.52, 0);
+      boxGroup.add(led);
+    }
+
+    // 내부 소품: 타이어 랙 2대 (우측 벽면), 공구 캐비닛·모니터 스탠드 (좌측 벽면)
+    for (const [rIdx, rx] of [-7.0, -9.3].entries()) {
+      const rackFrame = new THREE.Mesh(garageRackPostGeo, garageDoorMat);
+      rackFrame.position.set(rx, 0.75, -5.6);
+      boxGroup.add(rackFrame);
+      const ringMat = rIdx === 0 ? garageTireRimSoftMat : garageTireRimMedMat;
+      for (let w = 0; w < 4; w++) {
+        const tz = -6.2 + w * 0.4;
+        const tire = new THREE.Mesh(garageTireGeo, garageTireMat);
+        tire.rotation.x = Math.PI / 2;
+        tire.position.set(rx + 0.1, 0.92, tz);
+        const ring = new THREE.Mesh(garageTireWallRingGeo, ringMat);
+        ring.position.set(rx + 0.1, 0.92, tz + 0.18);
+        boxGroup.add(tire, ring);
+      }
+    }
+    const cabinet = new THREE.Mesh(garageCabinetGeo, fasciaMat);
+    cabinet.position.set(-7.6, 0.55, 5.75);
+    const monitor = new THREE.Mesh(garageMonitorGeo, garageDoorMat);
+    monitor.position.set(-5.6, 1.45, 4.95);
+    boxGroup.add(cabinet, monitor);
+
+    // 팀명 간판 (외벽 +X 면) 및 후면 내벽 대형 팀 브랜딩 보드 (브라우저 환경)
     if (typeof document !== 'undefined') {
       const c = document.createElement('canvas');
       c.width = 512;
@@ -1102,9 +1195,37 @@ function addPitLaneAndGarages(
         signGeo,
         new THREE.MeshBasicMaterial({ map: signTex })
       );
-      signMesh.position.set(-3.91, 3.95, 0);
+      signMesh.position.set(-3.93, 3.98, 0);
       signMesh.rotation.y = Math.PI / 2;
       boxGroup.add(signMesh);
+
+      const bc = document.createElement('canvas');
+      bc.width = 512;
+      bc.height = 140;
+      const bctx = bc.getContext('2d');
+      if (bctx) {
+        bctx.fillStyle = '#0b1120';
+        bctx.fillRect(0, 0, 512, 140);
+        bctx.fillStyle = primaryHex;
+        bctx.fillRect(0, 0, 512, 16);
+        bctx.fillRect(0, 124, 512, 16);
+        bctx.fillStyle = '#f8fafc';
+        bctx.font = '900 46px Inter, system-ui, sans-serif';
+        bctx.textAlign = 'center';
+        bctx.textBaseline = 'middle';
+        bctx.fillText(labelText.toUpperCase(), 256, 60);
+        bctx.fillStyle = '#94a3b8';
+        bctx.font = '700 20px Inter, system-ui, sans-serif';
+        bctx.fillText('APEX GP · GARAGE TELEMETRY BAY', 256, 102);
+      }
+      const backBoardTex = new THREE.CanvasTexture(bc);
+      const backBoard = new THREE.Mesh(
+        garageBackBoardGeo,
+        new THREE.MeshBasicMaterial({ map: backBoardTex })
+      );
+      backBoard.position.set(-12.12, 2.75, 0);
+      backBoard.rotation.y = Math.PI / 2;
+      boxGroup.add(backBoard);
     }
 
     // 팀 컬러 유니폼 로우폴리 피트 크루 5명
@@ -1149,7 +1270,7 @@ function addPitLaneAndGarages(
         const t = st ? Math.max(0, Math.min(1, st.approach01)) : 0;
         for (const cr of ctrl.crews) {
           if (sc < 1) {
-            const garageX = -4.15;
+            const garageX = -4.8;
             const garageZ = cr.idleZ * 0.6;
             cr.mesh.position.x = garageX + (cr.idleX - garageX) * sc;
             cr.mesh.position.z = garageZ + (cr.idleZ - garageZ) * sc;
