@@ -419,7 +419,12 @@ export class InputManager {
     };
   }
 
+  public isInputPaused(): boolean {
+    return this.inputPaused;
+  }
+
   public setInputPaused(paused: boolean): void {
+    if (this.inputPaused === paused) return;
     this.inputPaused = paused;
     if (paused) {
       this.resetState();

@@ -345,6 +345,8 @@ export interface RaceRacer {
   qualiPhysicsActive?: boolean;
   /** 시간제 퀄리파잉 중 개러지·피트레인 출입차 구간 주행 여부 (트랙 본선 충돌 제외 및 맵 피트 표시) */
   qualiInPitExit?: boolean;
+  /** DNF(리타이어) 후 마샬 철수 완료 여부 (true 시 트랙·미니맵·옐로우 플래그에서 제외) */
+  retiredCleared?: boolean;
 }
 
 export type QualiMode = 'ONESHOT' | 'TIMED';
@@ -677,6 +679,7 @@ export class RaceSessionManager {
   private yellowPolicy: YellowFlagPolicy = { ...QUICK_RACE_YELLOW_POLICY };
   private slowHazardTimers = new Map<string, number>();
   private offTrackHazardTimers = new Map<string, number>();
+  private retiredClearTimers = new Map<string, number>();
   private racerIsHazard = new Map<string, boolean>();
   private activeHazardT: Array<{ id: string; t: number }> = [];
   private sectorYellowHoldTimers: [number, number, number] = [0, 0, 0];
@@ -808,14 +811,18 @@ export class RaceSessionManager {
     return this.player.id;
   }
 
-  /** 옐로우 플래그 상태 및 위험 차량 누적 타이머를 초기화한다. */
+  /** 옐로우 플래그 상태 및 위험 차량·리타이어 철수 누적 타이머를 초기화한다. */
   private resetYellowFlagState(): void {
     this.sectorYellowFlags = [false, false, false];
     this.sectorYellowHoldTimers = [0, 0, 0];
     this.slowHazardTimers.clear();
     this.offTrackHazardTimers.clear();
+    this.retiredClearTimers.clear();
     this.racerIsHazard.clear();
     this.activeHazardT = [];
+    for (const r of this.racers) {
+      r.retiredCleared = false;
+    }
   }
 
   /** 섹터 전체/개인 베스트 및 HUD 표시 색상 상태를 초기화한다. */
@@ -2010,6 +2017,10 @@ export class RaceSessionManager {
 
   /** 게스트 전용: 방장 메타 스냅샷에서 순위·세션·날씨 등 전역 정보만 반영(본인 차 로컬 물리는 유지)한다. */
   public applyGuestRaceMeta(meta: RaceMetaSnapshot, _preserveLocalPitRequest = false): void {
+    if (meta.sessionSeq < this.appliedGuestSessionSeq) {
+      // 이전 세대의 지연 패킷은 완전히 무시해 클릭 상태·페이즈 역행을 방지
+      return;
+    }
     const prevPhase = this.phase;
     const prevSessionSeq = this.appliedGuestSessionSeq;
     const sessionChanged = meta.sessionSeq !== this.appliedGuestSessionSeq;
@@ -2101,12 +2112,18 @@ export class RaceSessionManager {
     if (sessionChanged) {
       this.appliedGuestSessionSeq = meta.sessionSeq;
       if (meta.phase === 'QUALIFYING') {
+        // 같은 퀄리파잉 라운드를 이미 주행/출차 중이면 초기 메타 재수신 시 개러지로 되돌리지 않음
+        const sameRoundAlreadyActive =
+          prevPhase === 'QUALIFYING' &&
+          meta.qualiRound === this.qualiRound &&
+          (this.qualiState.subPhase !== 'GARAGE' || prevSessionSeq === meta.sessionSeq);
         const shouldInitQuali =
-          prevPhase !== 'QUALIFYING' || prevSessionSeq !== -1 || meta.sessionSeq > prevSessionSeq;
+          !sameRoundAlreadyActive &&
+          (prevPhase !== 'QUALIFYING' || prevSessionSeq !== -1 || meta.sessionSeq > prevSessionSeq);
         if (shouldInitQuali) {
           this.startQualifyingRound();
-          this.netSessionSeq = meta.sessionSeq;
         }
+        this.netSessionSeq = meta.sessionSeq;
       } else if (meta.phase === 'GRID_LIGHTS') {
         this.startMainRace();
         this.netSessionSeq = meta.sessionSeq;
@@ -2221,6 +2238,7 @@ export class RaceSessionManager {
     r.physics.state.frontWingDamage = 0;
     r.physics.state.chassisDamage = 0;
     r.physics.state.retired = false;
+    r.retiredCleared = false;
     r.pit.crewApproach01 = 0;
     r.pit.jackLiftM = 0;
     r.pit.wheelDetachM = 0;
@@ -3100,6 +3118,7 @@ export class RaceSessionManager {
     // RACING / POST_RACE_SPECTATE (게스트 본인 차량 로컬 60fps 주행)
     const isPostRaceSpectate = this.phase === 'POST_RACE_SPECTATE';
     this.raceElapsedSec += dt;
+    this.updateRetiredClearTimers(dt);
     this.updateSlipstreamAndDrs();
 
     const r = this.player;
@@ -3624,7 +3643,8 @@ export class RaceSessionManager {
     }
     const currentWetness = this.weatherManager.getState().trackWetness;
 
-    // 1. 스타트 유예 이후 섹터별 옐로우 플래그 및 위험 차량 갱신
+    // 1. 스타트 유예 이후 섹터별 옐로우 플래그 및 DNF 마샬 철수 타이머 갱신
+    this.updateRetiredClearTimers(dt);
     this.updateSectorYellowFlags(dt);
 
     // 2. 주변 차량 스냅샷 생성 + 슬립스트림/DRS 갱신
@@ -4177,6 +4197,27 @@ export class RaceSessionManager {
     return 2;
   }
 
+  /** DNF(리타이어) 발생 차량을 5초간 사고 알림 유지 후 마샬 철수 완료 처리해 트랙·미니맵·옐로우 플래그에서 제거한다. */
+  private updateRetiredClearTimers(dt: number): void {
+    const CLEAR_DELAY_SEC = 5.0;
+    for (const r of this.racers) {
+      if (!r.physics.state.retired) {
+        if (r.retiredCleared) r.retiredCleared = false;
+        this.retiredClearTimers.delete(r.id);
+        continue;
+      }
+      if (r.retiredCleared) continue;
+      const elapsed = (this.retiredClearTimers.get(r.id) ?? 0) + dt;
+      this.retiredClearTimers.set(r.id, elapsed);
+      if (elapsed >= CLEAR_DELAY_SEC) {
+        r.retiredCleared = true;
+        this.racerIsHazard.set(r.id, false);
+        this.slowHazardTimers.set(r.id, 0);
+        this.offTrackHazardTimers.set(r.id, 0);
+      }
+    }
+  }
+
   private updateSectorYellowFlags(dt: number): void {
     if (this.raceElapsedSec < this.yellowPolicy.startGraceSec) {
       this.resetYellowFlagState();
@@ -4189,7 +4230,7 @@ export class RaceSessionManager {
 
     for (const r of this.racers) {
       const s = r.physics.state;
-      if (s.finished) {
+      if (s.finished || r.retiredCleared) {
         this.racerIsHazard.set(r.id, false);
         continue;
       }

@@ -747,6 +747,7 @@ async function bootstrap(): Promise<void> {
     isRaceReadyForGuest = false;
     try {
       stopGuestHelloRetry();
+      roomClient?.resetBackpressure();
       const ok = await ensureTrackLoaded(packet.settings.trackId);
       if (!ok) return;
       lobbyController.setScreenMode('race', false);
@@ -783,8 +784,12 @@ async function bootstrap(): Promise<void> {
       if (isGuest) {
         isRaceReadyForGuest = true;
         if (pendingGuestMeta) {
-          raceManager.applyGuestRaceMeta(pendingGuestMeta);
-          hud.updateRestartVoteBanner(pendingGuestMeta.restartVote ?? null, localClientId);
+          const validStart =
+            pendingGuestMeta.startId === undefined || pendingGuestMeta.startId === lastProcessedStartId;
+          if (validStart) {
+            raceManager.applyGuestRaceMeta(pendingGuestMeta);
+            hud.updateRestartVoteBanner(pendingGuestMeta.restartVote ?? null, localClientId);
+          }
           pendingGuestMeta = null;
         }
       }
@@ -999,12 +1004,20 @@ async function bootstrap(): Promise<void> {
         guestInterpolator.pushSnapshot(snap);
       },
       onRaceMeta: (meta) => {
+        if (meta.startId !== undefined && lastProcessedStartId >= 0 && meta.startId !== lastProcessedStartId) {
+          return;
+        }
         if (!isRaceReadyForGuest) {
           pendingGuestMeta = meta;
           return;
         }
+        const prevPhase = raceManager.phase;
         raceManager.applyGuestRaceMeta(meta);
         hud.updateRestartVoteBanner(meta.restartVote ?? null, localClientId);
+        if (raceManager.phase !== prevPhase) {
+          syncRaceInputPauseState();
+          menuNavigator.syncButtons();
+        }
       },
       onRaceEvent: (ev) => {
         if (ev.type === 'sfx') {
@@ -1106,6 +1119,7 @@ async function bootstrap(): Promise<void> {
         unlockAudioOnce();
         if (netRole === 'guest') {
           guestPendingRestartVote = 'propose';
+          flushGuestVotePacket();
           return;
         }
         if (netRole === 'host' && hostAuthority) {
@@ -1157,6 +1171,7 @@ async function bootstrap(): Promise<void> {
         unlockAudioOnce();
         if (netRole === 'guest') {
           guestPendingQualiSkipVoteToggle = true;
+          flushGuestVotePacket();
           return;
         }
         if (netRole === 'host') {
@@ -1180,6 +1195,7 @@ async function bootstrap(): Promise<void> {
         unlockAudioOnce();
         if (netRole === 'guest') {
           guestPendingRestartVote = vote;
+          flushGuestVotePacket();
           return;
         }
         if (netRole === 'host' && hostAuthority) {
@@ -1501,6 +1517,41 @@ async function bootstrap(): Promise<void> {
   const UI_REF_HEIGHT = 840;
   let viewportTooSmall = false;
 
+  /** 현재 레이스 페이즈·모달·메뉴·화면 크기 상태에 맞춰 입력 일시정지 및 결과 모달 표시를 일원화 동기화한다. */
+  const syncRaceInputPauseState = (): void => {
+    if (lobbyController.getScreenMode() !== 'race') return;
+    const blockingModal =
+      raceManager.phase === 'QUALI_RESULTS' ||
+      raceManager.phase === 'PODIUM' ||
+      raceManager.phase === 'RACE_RESULTS';
+    const shouldPause = viewportTooSmall || hud.isAnyMenuOpen() || blockingModal;
+    if (shouldPause) {
+      inputManager.setInputPaused(true);
+      audioEngine.setActive(false);
+    } else {
+      hud.hideSummaryModal();
+      inputManager.setInputPaused(false);
+      audioEngine.setActive(true);
+    }
+  };
+
+  /** 게스트의 투표 클릭(퀄리 스킵/재시작) 시 다음 틱을 기다리지 않고 즉시 상태 패킷을 송신한다. */
+  const flushGuestVotePacket = (): void => {
+    if (netRole !== 'guest' || !roomClient || !isRaceReadyForGuest) return;
+    guestStateSeq++;
+    roomClient.sendGuestState(
+      raceManager.buildGuestStatePacket(
+        localClientId,
+        guestStateSeq,
+        guestPendingQualiSkipVoteToggle,
+        guestPendingRestartVote
+      ),
+      guestHostPeerId || undefined
+    );
+    guestPendingQualiSkipVoteToggle = false;
+    guestPendingRestartVote = null;
+  };
+
   /** 현재 창 크기에 비례해 UI 스케일과 논리 뷰포트를 갱신하고, 최소 크기 미만 시 가드 오버레이와 일시정지를 적용한다. */
   const updateViewportAndUiScale = (): void => {
     const rawW = window.innerWidth;
@@ -1630,8 +1681,9 @@ async function bootstrap(): Promise<void> {
           );
           guestPendingRestartVote = null;
         }
-        inputManager.setInputPaused(true);
-        audioEngine.setActive(false);
+        if (!inputManager.isInputPaused()) {
+          syncRaceInputPauseState();
+        }
         stepIdleHaptics(dt);
         menuNavigator.update(dt);
         return;
@@ -1643,6 +1695,10 @@ async function bootstrap(): Promise<void> {
         stepIdleHaptics(dt);
         menuNavigator.update(dt);
         return;
+      }
+      if (!menuOpen && !viewportTooSmall && inputManager.isInputPaused()) {
+        // 결과 모달/메뉴가 이미 닫혔는데 입력이 잠겨 남은 상태(게스트 전환 직후 등)를 즉시 복구
+        syncRaceInputPauseState();
       }
 
       const rawInput = menuOpen
@@ -1773,6 +1829,7 @@ async function bootstrap(): Promise<void> {
           hostForceMetaBroadcast = true;
         }
         prevSessionPhase = raceManager.phase;
+        syncRaceInputPauseState();
       }
 
       const pState = raceManager.player.physics.state;
@@ -1850,10 +1907,12 @@ async function bootstrap(): Promise<void> {
         const hideAi =
           raceManager.mode === 'TIME_TRIAL' ||
           (raceManager.phase === 'QUALIFYING' && snapshot.qualiState.mode === 'ONESHOT');
-        cv.root.visible = isMultiOneshotQuali
-          ? !isAiCar && r.qualiEliminatedRound === 0
-          : (r.isPlayer || !hideAi) &&
-            !(raceManager.phase === 'QUALIFYING' && r.qualiEliminatedRound > 0);
+        cv.root.visible =
+          !(r.retiredCleared && !(r.isPlayer && raceManager.phase === 'RACING')) &&
+          (isMultiOneshotQuali
+            ? !isAiCar && r.qualiEliminatedRound === 0
+            : (r.isPlayer || !hideAi) &&
+              !(raceManager.phase === 'QUALIFYING' && r.qualiEliminatedRound > 0));
         if (!cv.root.visible) continue;
         const st = r.physics.state;
         const ix = st.prevX + (st.x - st.prevX) * t;

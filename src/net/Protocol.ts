@@ -196,6 +196,7 @@ export interface NetRacerMeta {
 /** 방장 → 게스트: 레이스 진행 메타 스냅샷 */
 export interface RaceMetaSnapshot {
   seq: number;
+  startId?: number;
   sessionSeq: number;
   phase: SessionPhase;
   qualiRound: 0 | 1 | 2 | 3;

@@ -48,8 +48,10 @@ export class RoomClient {
   private sendEventFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
   /** 혼잡 시 오래된 포즈/상태를 버리고 최신 1프레임만 대기시키기 위한 백프레셔 상태 */
   private poseSendInFlight = false;
+  private poseSendInFlightSinceMs = 0;
   private pendingPoseFrame: { bytes: Uint8Array; target?: string } | null = null;
   private stateSendInFlight = false;
+  private stateSendInFlightSinceMs = 0;
   private pendingGuestState: { packet: GuestStatePacket; target?: string } | null = null;
 
   constructor(roomCode: string, handlers: RoomClientHandlers) {
@@ -182,18 +184,32 @@ export class RoomClient {
     void this.sendStartFn(packet as unknown as JsonValue, targetPeerId).catch(() => {});
   }
 
+  /** 새 세션 진입 시 이전 세션의 전송 백프레셔 잠금을 초기화한다. */
+  public resetBackpressure(): void {
+    this.poseSendInFlight = false;
+    this.poseSendInFlightSinceMs = 0;
+    this.pendingPoseFrame = null;
+    this.stateSendInFlight = false;
+    this.stateSendInFlightSinceMs = 0;
+    this.pendingGuestState = null;
+  }
+
   public sendGuestState(packet: GuestStatePacket, targetPeerId?: string): void {
     if (this.closed || !this.sendGuestStateFn) return;
     if (this.stateSendInFlight) {
-      // 대기 중인 덮어쓰기 시 단발성 투표 명령은 유실되지 않도록 병합 보존
-      const prev = this.pendingGuestState?.packet;
-      const merged: GuestStatePacket = {
-        ...packet,
-        qualiSkipVoteToggle: Boolean(packet.qualiSkipVoteToggle || prev?.qualiSkipVoteToggle),
-        restartVote: packet.restartVote ?? prev?.restartVote ?? null,
-      };
-      this.pendingGuestState = { packet: merged, target: targetPeerId };
-      return;
+      // 이전 Promise가 1.5초 이상 멈춰 있으면 강제 해제해 투표·상태 전송 막힘 방지
+      if (performance.now() - this.stateSendInFlightSinceMs < 1500) {
+        // 대기 중인 덮어쓰기 시 단발성 투표 명령은 유실되지 않도록 병합 보존
+        const prev = this.pendingGuestState?.packet;
+        const merged: GuestStatePacket = {
+          ...packet,
+          qualiSkipVoteToggle: Boolean(packet.qualiSkipVoteToggle || prev?.qualiSkipVoteToggle),
+          restartVote: packet.restartVote ?? prev?.restartVote ?? null,
+        };
+        this.pendingGuestState = { packet: merged, target: targetPeerId };
+        return;
+      }
+      this.stateSendInFlight = false;
     }
     this.dispatchGuestState(packet, targetPeerId);
   }
@@ -201,10 +217,12 @@ export class RoomClient {
   private dispatchGuestState(packet: GuestStatePacket, targetPeerId?: string): void {
     if (this.closed || !this.sendGuestStateFn) return;
     this.stateSendInFlight = true;
+    this.stateSendInFlightSinceMs = performance.now();
     void this.sendGuestStateFn(packet as unknown as JsonValue, targetPeerId)
       .catch(() => {})
       .finally(() => {
         this.stateSendInFlight = false;
+        this.stateSendInFlightSinceMs = 0;
         const queued = this.pendingGuestState;
         this.pendingGuestState = null;
         if (queued && !this.closed) {
@@ -223,9 +241,12 @@ export class RoomClient {
     const f32 = encodePoseSnapshot(seq, serverTimeMs, cars);
     const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
     if (this.poseSendInFlight) {
-      // 이전 포즈 전송이 아직 진행 중이면 오래된 중간 포즈는 덮어써 큐 누적을 방지
-      this.pendingPoseFrame = { bytes, target: targetPeerId };
-      return;
+      if (performance.now() - this.poseSendInFlightSinceMs < 1500) {
+        // 이전 포즈 전송이 아직 진행 중이면 오래된 중간 포즈는 덮어써 큐 누적을 방지
+        this.pendingPoseFrame = { bytes, target: targetPeerId };
+        return;
+      }
+      this.poseSendInFlight = false;
     }
     this.dispatchPoseFrame(bytes, targetPeerId);
   }
@@ -233,10 +254,12 @@ export class RoomClient {
   private dispatchPoseFrame(bytes: Uint8Array, targetPeerId?: string): void {
     if (this.closed || !this.sendPoseFn) return;
     this.poseSendInFlight = true;
+    this.poseSendInFlightSinceMs = performance.now();
     void this.sendPoseFn(bytes, targetPeerId)
       .catch(() => {})
       .finally(() => {
         this.poseSendInFlight = false;
+        this.poseSendInFlightSinceMs = 0;
         const queued = this.pendingPoseFrame;
         this.pendingPoseFrame = null;
         if (queued && !this.closed) {

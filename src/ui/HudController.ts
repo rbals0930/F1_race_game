@@ -2689,7 +2689,7 @@ export class HudController {
       (snapshot.phase !== 'QUALIFYING' || inTimedQuali || inMultiShootout)
     ) {
       for (const r of snapshot.racers) {
-        if (r.isPlayer) continue;
+        if (r.isPlayer || r.retiredCleared) continue;
         if (inMultiShootout && (r.id.startsWith('ai_') || r.qualiEliminatedRound > 0)) continue;
         if (inTimedQuali && !r.qualiOnTrack && !r.qualiInPitExit) continue;
         const px = offsetX + (r.physics.state.x - minX) * scale;
@@ -2711,16 +2711,18 @@ export class HudController {
       }
     }
 
-    // Draw player dot on top
-    const pCar = snapshot.player.physics.state;
-    const ppx = offsetX + (pCar.x - minX) * scale;
-    const ppy = offsetY + (pCar.z - minZ) * scale;
-    ctx.beginPath();
-    ctx.arc(ppx, ppy, 5, 0, Math.PI * 2);
-    ctx.fillStyle = snapshot.player.team.colors.primary;
-    ctx.fill();
-    ctx.lineWidth = 1.6;
-    ctx.strokeStyle = '#ffffff';
-    ctx.stroke();
+    // Draw player dot on top (DNF 후 철수 완료 시 숨김)
+    if (!snapshot.player.retiredCleared) {
+      const pCar = snapshot.player.physics.state;
+      const ppx = offsetX + (pCar.x - minX) * scale;
+      const ppy = offsetY + (pCar.z - minZ) * scale;
+      ctx.beginPath();
+      ctx.arc(ppx, ppy, 5, 0, Math.PI * 2);
+      ctx.fillStyle = snapshot.player.team.colors.primary;
+      ctx.fill();
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+    }
   }
 }

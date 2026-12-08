@@ -367,6 +367,11 @@ export class HostAuthority {
 
     if (packet.restartVote) {
       this.handleRestartVote(clientId, packet.restartVote);
+      this.metaAccumSec = 999;
+    }
+
+    if (packet.qualiSkipVoteToggle) {
+      this.metaAccumSec = 999;
     }
 
     const prev = this.guestStates.get(clientId);
@@ -618,6 +623,7 @@ export class HostAuthority {
       const skipVotes = extras?.qualiSkipVoteIds ?? [];
       const meta: RaceMetaSnapshot = {
         seq: this.metaSeq,
+        startId: this.startIdSeq,
         sessionSeq: extras?.sessionSeq ?? 0,
         phase: snapshot.phase,
         qualiRound: snapshot.qualiRound,
