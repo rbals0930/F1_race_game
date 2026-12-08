@@ -1,0 +1,227 @@
+import { joinRoom, type JsonValue, type Room } from 'trystero';
+import {
+  decodePoseSnapshot,
+  encodePoseSnapshot,
+  normalizeRoomCode,
+  type DecodedCarPose,
+  type DecodedPoseSnapshot,
+  type GuestHelloPacket,
+  type GuestInputPacket,
+  type NetRaceEvent,
+  type RaceMetaSnapshot,
+  type RaceStartPacket,
+  type RoomLobbyState,
+} from './Protocol';
+
+const APP_ID = 'apex-gp-f1-simcade-v1';
+
+export interface RoomClientHandlers {
+  onPeerJoin?: (peerId: string) => void;
+  onPeerLeave?: (peerId: string) => void;
+  onLobbyState?: (state: RoomLobbyState, fromPeerId: string) => void;
+  onGuestHello?: (packet: GuestHelloPacket, fromPeerId: string) => void;
+  onRaceStart?: (packet: RaceStartPacket, fromPeerId: string) => void;
+  onGuestInput?: (packet: GuestInputPacket, fromPeerId: string) => void;
+  onPoseSnapshot?: (snapshot: DecodedPoseSnapshot, fromPeerId: string) => void;
+  onRaceMeta?: (meta: RaceMetaSnapshot, fromPeerId: string) => void;
+  onRaceEvent?: (event: NetRaceEvent, fromPeerId: string) => void;
+  onError?: (message: string) => void;
+}
+
+/**
+ * Trystero(WebRTC P2P) 기반 방 코드 멀티플레이 통신 래퍼.
+ * 별도 백엔드 서버 없이 방 코드만으로 피어 연결 및 바이너리/JSON 채널을 관리한다.
+ */
+export class RoomClient {
+  public readonly roomCode: string;
+  private room: Room | null = null;
+  private selfPeerId = '';
+  private closed = false;
+  private unsubscribers: Array<() => void> = [];
+
+  private sendLobbyFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
+  private sendHelloFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
+  private sendStartFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
+  private sendInputFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
+  private sendPoseFn: ((data: Uint8Array, target?: string) => Promise<void>) | null = null;
+  private sendMetaFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
+  private sendEventFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
+
+  constructor(roomCode: string, handlers: RoomClientHandlers) {
+    this.roomCode = normalizeRoomCode(roomCode);
+    const room = joinRoom(
+      {
+        appId: APP_ID,
+        rtcConfig: {
+          iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' },
+            { urls: 'stun:stun2.l.google.com:19302' },
+          ],
+        },
+      },
+      this.roomCode
+    );
+    this.room = room;
+
+    // 7개 전용 액션 채널 등록
+    const lobbyAct = room.makeAction<JsonValue>('lobby');
+    const helloAct = room.makeAction<JsonValue>('hello');
+    const startAct = room.makeAction<JsonValue>('start');
+    const inputAct = room.makeAction<JsonValue>('input');
+    const poseAct = room.makeAction<Uint8Array>('pose');
+    const metaAct = room.makeAction<JsonValue>('meta');
+    const eventAct = room.makeAction<JsonValue>('event');
+
+    this.sendLobbyFn = (data, target) => lobbyAct.send(data, target ? { target } : undefined);
+    this.sendHelloFn = (data, target) => helloAct.send(data, target ? { target } : undefined);
+    this.sendStartFn = (data, target) => startAct.send(data, target ? { target } : undefined);
+    this.sendInputFn = (data, target) => inputAct.send(data, target ? { target } : undefined);
+    this.sendPoseFn = (data, target) => poseAct.send(data, target ? { target } : undefined);
+    this.sendMetaFn = (data, target) => metaAct.send(data, target ? { target } : undefined);
+    this.sendEventFn = (data, target) => eventAct.send(data, target ? { target } : undefined);
+
+    this.unsubscribers.push(
+      room.onPeerJoin(({ peerId }) => {
+        if (!this.closed) handlers.onPeerJoin?.(peerId);
+      }),
+      room.onPeerLeave(({ peerId }) => {
+        if (!this.closed) handlers.onPeerLeave?.(peerId);
+      }),
+      room.onError((err) => {
+        if (!this.closed) {
+          handlers.onError?.(err.message || `네트워크 오류 (${err.code})`);
+        }
+      }),
+      lobbyAct.onMessage((data, ctx) => {
+        if (!this.closed && data && typeof data === 'object') {
+          handlers.onLobbyState?.(data as unknown as RoomLobbyState, ctx.peerId);
+        }
+      }),
+      helloAct.onMessage((data, ctx) => {
+        if (!this.closed && data && typeof data === 'object') {
+          handlers.onGuestHello?.(data as unknown as GuestHelloPacket, ctx.peerId);
+        }
+      }),
+      startAct.onMessage((data, ctx) => {
+        if (!this.closed && data && typeof data === 'object') {
+          handlers.onRaceStart?.(data as unknown as RaceStartPacket, ctx.peerId);
+        }
+      }),
+      inputAct.onMessage((data, ctx) => {
+        if (!this.closed && data && typeof data === 'object') {
+          handlers.onGuestInput?.(data as unknown as GuestInputPacket, ctx.peerId);
+        }
+      }),
+      poseAct.onMessage((data, ctx) => {
+        if (this.closed) return;
+        const decoded = decodePoseSnapshot(data);
+        if (decoded) {
+          handlers.onPoseSnapshot?.(decoded, ctx.peerId);
+        }
+      }),
+      metaAct.onMessage((data, ctx) => {
+        if (!this.closed && data && typeof data === 'object') {
+          handlers.onRaceMeta?.(data as unknown as RaceMetaSnapshot, ctx.peerId);
+        }
+      }),
+      eventAct.onMessage((data, ctx) => {
+        if (!this.closed && data && typeof data === 'object') {
+          handlers.onRaceEvent?.(data as unknown as NetRaceEvent, ctx.peerId);
+        }
+      })
+    );
+  }
+
+  /** 방 초기화 완료를 대기하고 본인 Peer ID를 확보한다. */
+  public async waitReady(): Promise<string> {
+    if (!this.room || this.closed) return this.selfPeerId;
+    await this.room.ready;
+    const self = await this.room.getSelf();
+    this.selfPeerId = self.peerId;
+    return this.selfPeerId;
+  }
+
+  public getSelfPeerId(): string {
+    return this.selfPeerId;
+  }
+
+  public getConnectedPeerIds(): string[] {
+    if (!this.room || this.closed) return [];
+    return Object.keys(this.room.getPeers());
+  }
+
+  public async measurePing(peerId: string): Promise<number> {
+    if (!this.room || this.closed) return 0;
+    try {
+      const ms = await this.room.ping(peerId);
+      return Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  public sendLobbyState(state: RoomLobbyState, targetPeerId?: string): void {
+    if (this.closed || !this.sendLobbyFn) return;
+    void this.sendLobbyFn(state as unknown as JsonValue, targetPeerId).catch(() => {});
+  }
+
+  public sendGuestHello(packet: GuestHelloPacket, targetPeerId?: string): void {
+    if (this.closed || !this.sendHelloFn) return;
+    void this.sendHelloFn(packet as unknown as JsonValue, targetPeerId).catch(() => {});
+  }
+
+  public sendRaceStart(packet: RaceStartPacket, targetPeerId?: string): void {
+    if (this.closed || !this.sendStartFn) return;
+    void this.sendStartFn(packet as unknown as JsonValue, targetPeerId).catch(() => {});
+  }
+
+  public sendGuestInput(packet: GuestInputPacket, targetPeerId?: string): void {
+    if (this.closed || !this.sendInputFn) return;
+    void this.sendInputFn(packet as unknown as JsonValue, targetPeerId).catch(() => {});
+  }
+
+  public sendPoseSnapshot(
+    seq: number,
+    serverTimeMs: number,
+    cars: readonly DecodedCarPose[],
+    targetPeerId?: string
+  ): void {
+    if (this.closed || !this.sendPoseFn) return;
+    const f32 = encodePoseSnapshot(seq, serverTimeMs, cars);
+    const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+    void this.sendPoseFn(bytes, targetPeerId).catch(() => {});
+  }
+
+  public sendRaceMeta(meta: RaceMetaSnapshot, targetPeerId?: string): void {
+    if (this.closed || !this.sendMetaFn) return;
+    void this.sendMetaFn(meta as unknown as JsonValue, targetPeerId).catch(() => {});
+  }
+
+  public sendRaceEvent(event: NetRaceEvent, targetPeerId?: string): void {
+    if (this.closed || !this.sendEventFn) return;
+    void this.sendEventFn(event as unknown as JsonValue, targetPeerId).catch(() => {});
+  }
+
+  public async leave(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const unsub of this.unsubscribers) {
+      try {
+        unsub();
+      } catch {
+        // 무시
+      }
+    }
+    this.unsubscribers = [];
+    const r = this.room;
+    this.room = null;
+    if (r) {
+      try {
+        await r.leave();
+      } catch {
+        // 무시
+      }
+    }
+  }
+}

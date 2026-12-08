@@ -1,6 +1,11 @@
 import { AI_DIFFICULTY_PACE, AiDriver, type AiDifficulty, type AiNeighborInfo } from '../ai/AiDriver';
 import { DEFAULT_DRIVING_ASSIST, type DrivingAssistLevel } from '../input/DrivingAssistConfig';
 import type { ControlInput, QteDirection } from '../input/InputManager';
+import type {
+  DecodedCarPose,
+  RaceMetaSnapshot,
+  RaceStartPacket,
+} from '../net/Protocol';
 import { CarPhysics, type TireCompound } from '../physics/CarPhysics';
 import type { PodiumEntry } from '../render/PodiumCeremony';
 import { TrackSpline } from '../track/TrackSpline';
@@ -312,6 +317,10 @@ export type SessionPhase =
 export interface RaceRacer {
   id: string;
   isPlayer: boolean;
+  /** 방장 권위 멀티플레이에서 원격 게스트가 조종하는 차량 여부 */
+  isRemotePlayer?: boolean;
+  /** 원격 게스트의 WebRTC Peer ID */
+  remotePeerId?: string;
   team: TeamDef;
   driver: TeamDriverDef;
   physics: CarPhysics;
@@ -594,6 +603,16 @@ export class RaceSessionManager {
 
   public racers: RaceRacer[] = [];
   public player!: RaceRacer;
+  /** 멀티플레이 방장 시뮬레이션 시 원격 게스트 입력 맵 */
+  private remoteInputs: Map<string, ControlInput> | null = null;
+  /** 멀티플레이 게스트 모드에서 방장 메타 스냅샷으로 덮어쓰는 상태 */
+  private netGuestWeatherOverride: WeatherState | null = null;
+  private netGuestTeamPitCrewStates: Array<{
+    approach01: number;
+    greenLight: boolean;
+    scrambling01: number;
+  }> | null = null;
+  private netGuestPodiumEntries: PodiumEntry[] | null = null;
 
   private lightsTimer = 0;
   private lightsHoldDuration = 1.0;
@@ -1526,6 +1545,289 @@ export class RaceSessionManager {
     this.startQualifyingRound();
   }
 
+  /**
+   * 방 코드 기반 멀티플레이 22대 레이스를 시작한다.
+   * 참가자 인원수를 제외한 나머지 슬롯은 AI로 자동 채워 총 22대 그리드를 구성하며,
+   * 각 참가자가 로비에서 지정한 풀네임과 3자리 요약 코드를 드라이버 정보에 반영한다.
+   */
+  public startMultiplayerRace(
+    packet: RaceStartPacket,
+    localRacerId: string,
+    isGuest: boolean
+  ): void {
+    this.mode = 'QUICK_RACE';
+    this.difficulty = packet.settings.difficulty;
+    this.raceLaps = Math.max(1, packet.settings.raceLaps);
+    this.ghostMode = packet.settings.ghostMode;
+    this.qualiRound = 0;
+    this.playerCanAdvanceQuali = false;
+    this.tireInventory.reset(QUICK_RACE_TIRE_ALLOCATION);
+    this.weatherPreset = packet.settings.weather;
+    this.weatherManager.reset(
+      packet.settings.weather,
+      Math.max(150, this.raceLaps * this.getReferenceLapSec())
+    );
+    this.playerBlueFlag = false;
+    this.playerDnfFinishTimer = 0;
+    this.lightsCount = 0;
+    this.playerInitialGridCum = 0;
+    this.raceElapsedSec = 0;
+    this.yellowPolicy = { ...QUICK_RACE_YELLOW_POLICY };
+    this.resetYellowFlagState();
+    this.resetPenaltyState();
+    this.sfxEvents = [];
+    this.practiceLaps = [];
+    this.resetSectorTracking();
+    this.resetDeltaTracking(true);
+    this.prevFocusDrsOpen = false;
+    this.racerArmedDrsZone.clear();
+    this.remoteInputs = null;
+    this.netGuestWeatherOverride = null;
+    this.netGuestTeamPitCrewStates = null;
+    this.netGuestPodiumEntries = null;
+
+    const usedSlots = new Set<string>();
+    const teamBayUsed = new Map<string, number>();
+    const racerById = new Map<string, RaceRacer>();
+
+    // 1. 멀티플레이 참가자(방장 + 게스트) 차량 생성 및 사용자 지정 닉네임(풀네임·3자리 코드) 적용
+    for (const assign of packet.assignments) {
+      const teamIdx = Math.max(
+        0,
+        this.teams.findIndex((t) => t.id === assign.teamId)
+      );
+      const team = this.teams[teamIdx] ?? this.teams[0];
+      const baseDriver = team.drivers[assign.driverIndex] ?? team.drivers[0];
+      const customDriver: TeamDriverDef = {
+        ...baseDriver,
+        name: assign.fullName,
+        code: assign.shortCode,
+      };
+      usedSlots.add(`${team.id}_${assign.driverIndex}`);
+
+      const phys = new CarPhysics(this.track);
+      phys.setCarStats(team.carStats);
+      phys.setTireCompound(assign.startCompound);
+
+      const usedBay = teamBayUsed.get(team.id) ?? 0;
+      const baySlot: 0 | 1 = usedBay % 2 === 0 ? 0 : 1;
+      teamBayUsed.set(team.id, usedBay + 1);
+
+      const isLocalPlayer = assign.racerId === localRacerId;
+      if (isLocalPlayer) {
+        this.playerStartCompound = assign.startCompound;
+      }
+
+      const racer: RaceRacer = {
+        id: assign.racerId,
+        isPlayer: isLocalPlayer,
+        isRemotePlayer: !isGuest && !isLocalPlayer,
+        remotePeerId: assign.peerId,
+        team,
+        driver: customDriver,
+        physics: phys,
+        ai: null,
+        qualiTimeSec: null,
+        qualiEliminatedRound: 0,
+        gridPosition: 1,
+        position: 1,
+        gapToLeaderSec: 0,
+        intervalSec: 0,
+        estimatedFinishSec: null,
+        prevTrackT: 0,
+        pit: createInitialPitState(assign.startCompound, teamIdx),
+        garageBaySlot: baySlot,
+      };
+      racerById.set(racer.id, racer);
+      if (isLocalPlayer) {
+        this.player = racer;
+      }
+    }
+
+    // 2. 참가자 인원수를 제외한 나머지 슬롯을 AI 드라이버로 채워 총 22대 구성
+    let aiIdx = 0;
+    for (let tIdx = 0; tIdx < this.teams.length; tIdx++) {
+      const team = this.teams[tIdx];
+      for (let dIdx = 0; dIdx < team.drivers.length; dIdx++) {
+        if (usedSlots.has(`${team.id}_${dIdx}`)) continue;
+        const drv = team.drivers[dIdx];
+        const phys = new CarPhysics(this.track);
+        phys.setCarStats(team.carStats);
+        phys.setTireCompound('medium');
+        const lanePref = ((aiIdx % 5) - 2) * 0.7;
+        const ai = new AiDriver(this.track, team, drv, lanePref);
+        const usedBay = teamBayUsed.get(team.id) ?? 0;
+        const baySlot: 0 | 1 = usedBay % 2 === 0 ? 0 : 1;
+        teamBayUsed.set(team.id, usedBay + 1);
+        const id = `ai_${team.id}_${dIdx}`;
+        racerById.set(id, {
+          id,
+          isPlayer: false,
+          isRemotePlayer: false,
+          team,
+          driver: drv,
+          physics: phys,
+          ai,
+          qualiTimeSec: null,
+          qualiEliminatedRound: 0,
+          gridPosition: 1,
+          position: 1,
+          gapToLeaderSec: 0,
+          intervalSec: 0,
+          estimatedFinishSec: null,
+          prevTrackT: 0,
+          pit: createInitialPitState('medium', tIdx),
+          garageBaySlot: baySlot,
+        });
+        aiIdx++;
+      }
+    }
+
+    // 3. 방장이 결정한 gridOrder 순서대로 22대 배열 정렬 (양측 인덱스 1:1 일치 보장)
+    const ordered: RaceRacer[] = [];
+    for (const id of packet.gridOrder) {
+      const r = racerById.get(id);
+      if (r) {
+        ordered.push(r);
+        racerById.delete(id);
+      }
+    }
+    for (const r of racerById.values()) {
+      ordered.push(r);
+    }
+    ordered.forEach((r, idx) => {
+      r.gridPosition = idx + 1;
+      r.position = idx + 1;
+    });
+
+    this.racers = ordered;
+    if (!this.player && ordered.length > 0) {
+      this.player = ordered[0];
+      this.player.isPlayer = true;
+    }
+
+    // 멀티플레이는 퀄리파잉 없이 즉시 22대 5-레드라이트 본 레이스 그리드 스타트로 진입
+    this.startMainRace();
+  }
+
+  /** 게스트 이탈 시 해당 차량을 AI 주행으로 자동 전환해 레이스를 끊김 없이 유지한다. */
+  public convertRemotePlayerToAi(racerId: string): void {
+    const r = this.racers.find((item) => item.id === racerId);
+    if (!r || !r.isRemotePlayer) return;
+    r.isRemotePlayer = false;
+    r.remotePeerId = undefined;
+    if (!r.ai) {
+      r.ai = new AiDriver(this.track, r.team, r.driver, 0);
+    }
+    this.pushAlert(`${r.driver.code} 연결 해제 · AI가 차량을 인계했습니다`, 'warn', 3.2);
+  }
+
+  /** 방장이 원격 게스트의 피트스톱 예약 토글 명령을 반영한다. */
+  public applyRemotePitToggle(racerId: string): void {
+    const r = this.racers.find((item) => item.id === racerId);
+    if (!r || r.pit.stage !== 'NONE' || r.physics.state.retired || r.physics.state.finished) return;
+    r.pit.requested = !r.pit.requested;
+  }
+
+  /** 방장이 원격 게스트의 다음 피트 타이어 컴파운드 변경을 반영한다. */
+  public applyRemoteNextCompound(racerId: string, compound: TireCompound): void {
+    const r = this.racers.find((item) => item.id === racerId);
+    if (!r) return;
+    r.pit.nextCompound = compound;
+  }
+
+  /** 방장이 원격 게스트의 자동/수동 변속 설정을 반영한다. */
+  public applyRemoteAutoGear(racerId: string, autoGear: boolean): void {
+    const r = this.racers.find((item) => item.id === racerId);
+    if (!r) return;
+    r.physics.state.autoGear = autoGear;
+  }
+
+  /** 방장이 원격 게스트의 트랙 복귀(리셋) 명령을 반영한다. */
+  public resetRacerToTrack(racerId: string): void {
+    const r = this.racers.find((item) => item.id === racerId);
+    if (!r || r.physics.state.retired || r.pit.stage !== 'NONE') return;
+    r.physics.resetToNearestTrackPoint();
+    if (this.phase === 'RACING') {
+      r.physics.state.penaltySeconds += 3;
+    }
+  }
+
+  /** 게스트 전용: 보간된 22대 바이너리 포즈를 로컬 CarState에 직접 반영한다. */
+  public applyGuestPoseSnapshot(cars: readonly DecodedCarPose[]): void {
+    const count = Math.min(cars.length, this.racers.length);
+    for (let i = 0; i < count; i++) {
+      const c = cars[i];
+      const st = this.racers[i].physics.state;
+      st.prevX = c.x;
+      st.prevY = c.y;
+      st.prevZ = c.z;
+      st.prevYaw = c.yaw;
+      st.prevPitch = c.pitch;
+      st.prevRoll = c.roll;
+      st.prevBounceY = c.bounceY;
+      st.prevSteerAngle = c.steerAngle;
+      st.prevWheelSpinAngle = c.wheelSpinAngle;
+      st.x = c.x;
+      st.y = c.y;
+      st.z = c.z;
+      st.yaw = c.yaw;
+      st.pitch = c.pitch;
+      st.roll = c.roll;
+      st.bounceY = c.bounceY;
+      st.steerAngle = c.steerAngle;
+      st.wheelSpinAngle = c.wheelSpinAngle;
+      st.speedMps = c.speedMps;
+      st.forwardSpeed = c.speedMps;
+      st.rpm = c.rpm;
+      st.gear = c.gear;
+      st.drsActive = c.drsActive;
+      st.retired = c.retired;
+      st.finished = c.finished;
+      st.brake = c.brake;
+      st.frontWingDamage = c.frontWingDamage;
+      st.tireCompound = c.tireCompound;
+    }
+  }
+
+  /** 게스트 전용: 방장으로부터 수신한 5Hz 레이스 메타 스냅샷을 반영한다. */
+  public applyGuestRaceMeta(meta: RaceMetaSnapshot): void {
+    this.phase = meta.phase;
+    this.lightsCount = meta.lightsCount;
+    this.raceElapsedSec = meta.raceElapsedSec;
+    this.sectorYellowFlags = [...meta.sectorYellowFlags] as [boolean, boolean, boolean];
+    this.netGuestWeatherOverride = { ...meta.weather };
+    this.netGuestTeamPitCrewStates = meta.teamPitCrewStates.map((s) => ({ ...s }));
+    this.netGuestPodiumEntries = meta.podiumEntries.length > 0 ? meta.podiumEntries : null;
+
+    const metaById = new Map(meta.racers.map((m) => [m.id, m]));
+    for (const r of this.racers) {
+      const m = metaById.get(r.id);
+      if (!m) continue;
+      r.position = m.position;
+      r.gapToLeaderSec = m.gapToLeaderSec;
+      r.intervalSec = m.intervalSec;
+      r.physics.state.lap = m.lap;
+      r.physics.state.tireLife = m.tireLife;
+      r.physics.state.tireCompound = m.tireCompound;
+      r.physics.state.frontWingDamage = m.frontWingDamage;
+      r.physics.state.chassisDamage = m.chassisDamage;
+      r.physics.state.penaltySeconds = m.penaltySeconds;
+      r.physics.state.retired = m.retired;
+      r.physics.state.finished = m.finished;
+      r.pit.stage = m.pitStage;
+      r.pit.requested = m.pitRequested;
+      r.pit.nextCompound = m.nextCompound;
+      r.pit.jackLiftM = m.jackLiftM;
+      r.pit.wheelDetachM = m.wheelDetachM;
+    }
+  }
+
+  /** 게스트 전용: 방장으로부터 전달받은 이산 SFX 이벤트를 재생 큐에 추가한다. */
+  public pushExternalSfxEvent(ev: RaceSfxEvent): void {
+    this.sfxEvents.push(ev);
+  }
+
   /** S/F 기준 부호 있는 거리(sSigned)에서의 트랙 포즈(위치·접선·우측벡터·피트폭·경사)를 보간한다. */
   private sampleTrackPoseAtS(sSigned: number) {
     const total = this.track.totalLength;
@@ -1902,13 +2204,15 @@ export class RaceSessionManager {
       r.physics.placeAtTrackS(total - slotDistBehind, lateral, 0, -slotDistBehind);
       let startTire: TireCompound = r.isPlayer
         ? this.playerStartCompound
-        : this.mode === 'FULL_RACE'
-          ? aiCompounds[idx % aiCompounds.length]
-          : 'medium';
+        : r.isRemotePlayer
+          ? r.physics.state.tireCompound
+          : this.mode === 'FULL_RACE'
+            ? aiCompounds[idx % aiCompounds.length]
+            : 'medium';
       if (initWet >= 0.65) {
-        if (!r.isPlayer || !isWetTire(startTire)) startTire = 'wet';
+        if ((!r.isPlayer && !r.isRemotePlayer) || !isWetTire(startTire)) startTire = 'wet';
       } else if (initWet >= 0.22) {
-        if (!r.isPlayer || !isWetTire(startTire)) startTire = 'intermediate';
+        if ((!r.isPlayer && !r.isRemotePlayer) || !isWetTire(startTire)) startTire = 'intermediate';
       }
       if (this.isMultiCarRace() && r.isPlayer) {
         const equipped =
@@ -2079,7 +2383,12 @@ export class RaceSessionManager {
     this.alert = { text, tone, ttl };
   }
 
-  public step(dt: number, playerInput: ControlInput): void {
+  public step(
+    dt: number,
+    playerInput: ControlInput,
+    remoteInputs?: Map<string, ControlInput>
+  ): void {
+    this.remoteInputs = remoteInputs ?? null;
     this.collisionSoundCooldown = Math.max(0, this.collisionSoundCooldown - dt);
     this.aiPenaltyAlertCooldown = Math.max(0, this.aiPenaltyAlertCooldown - dt);
     this.yellowOvertakeCooldown = Math.max(0, this.yellowOvertakeCooldown - dt);
@@ -2285,11 +2594,12 @@ export class RaceSessionManager {
 
       for (const r of this.racers) {
         if (r.isPlayer) continue;
+        const remoteIn = r.isRemotePlayer ? this.remoteInputs?.get(r.id) : undefined;
         r.physics.step(
           dt,
           {
             steer: 0,
-            throttle: 0.75,
+            throttle: remoteIn ? remoteIn.throttle : 0.75,
             brake: 0,
             shiftUpPressed: false,
             shiftDownPressed: false,
@@ -2469,6 +2779,7 @@ export class RaceSessionManager {
       if (
         pitStopsEnabled &&
         !r.isPlayer &&
+        !r.isRemotePlayer &&
         !st.finished &&
         r.pit.stage === 'NONE' &&
         !r.pit.requested &&
@@ -2620,6 +2931,37 @@ export class RaceSessionManager {
           );
         } else {
           input = playerInput;
+        }
+      } else if (r.isRemotePlayer) {
+        // 원격 게스트 차량은 WebRTC로 수신한 입력을 그대로 적용(완주 후에는 자동 서행)
+        if (st.finished) {
+          if (!r.ai) {
+            r.ai = new AiDriver(this.track, r.team, r.driver, 0);
+          }
+          input = r.ai.computeInput(
+            dt,
+            st,
+            neighbors,
+            this.difficulty,
+            yellowInSector,
+            false,
+            currentWetness
+          );
+        } else {
+          input = this.remoteInputs?.get(r.id) ?? {
+            steer: 0,
+            throttle: 0,
+            brake: 0,
+            shiftUpPressed: false,
+            shiftDownPressed: false,
+            cameraTogglePressed: false,
+            lineTogglePressed: false,
+            gearModeTogglePressed: false,
+            resetPressed: false,
+            pausePressed: false,
+            activeDevice: 'keyboard',
+            anyInputTriggered: false,
+          };
         }
       } else {
         const reactionDelay = this.aiStartReactionDelay.get(r.id) ?? 0;
@@ -5795,13 +6137,14 @@ export class RaceSessionManager {
       proximityBlips: this.computeProximityBlips(),
       pitCrewApproach01,
       pitCrewGreenLight,
-      teamPitCrewStates,
-      weather: this.weatherManager.getState(),
+      teamPitCrewStates: this.netGuestTeamPitCrewStates ?? teamPitCrewStates,
+      weather: this.netGuestWeatherOverride ?? this.weatherManager.getState(),
       spectateRacerId: this.spectateRacerId,
       finishedCount: this.racers.filter((r) => r.physics.state.finished).length,
       activeRacersCount: this.racers.filter((r) => !r.physics.state.retired).length,
       podiumEntries:
-        this.phase === 'PODIUM' || this.phase === 'RACE_RESULTS' ? this.buildPodiumEntries() : [],
+        this.netGuestPodiumEntries ??
+        (this.phase === 'PODIUM' || this.phase === 'RACE_RESULTS' ? this.buildPodiumEntries() : []),
       qualiState: { ...this.qualiState },
       weekendTires: this.mode === 'FULL_RACE' ? this.tireInventory.getSets() : [],
       weekendTireSummary: this.isMultiCarRace() ? this.tireInventory.getCompoundSummaries() : null,

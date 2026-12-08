@@ -9,6 +9,17 @@ import { GamepadHaptics } from './input/GamepadHaptics';
 import { GamepadMenuNavigator } from './input/GamepadMenuNavigator';
 import { InputManager } from './input/InputManager';
 import { loadKeyBindings } from './input/KeyBindings';
+import { GuestInterpolator } from './net/GuestInterpolator';
+import { HostAuthority } from './net/HostAuthority';
+import {
+  generateRoomCode,
+  type NetRole,
+  type PlayerProfile,
+  type RaceStartPacket,
+  type RoomLobbyState,
+  type RoomRaceSettings,
+} from './net/Protocol';
+import { RoomClient } from './net/RoomClient';
 import { computeWetTireFactors, type TireCompound } from './physics/CarPhysics';
 import { RaceSessionManager, type WeatherPreset } from './race/RaceSessionManager';
 import { CameraController, type CameraTargetPose } from './render/CameraController';
@@ -640,6 +651,9 @@ async function bootstrap(): Promise<void> {
   };
 
   const returnToLobby = (): void => {
+    if (netRole !== 'solo') {
+      void leaveMultiplayerRoom(true);
+    }
     haptics.stopTestSequence();
     hud.closeAllMenus();
     inputManager.resetState();
@@ -650,9 +664,291 @@ async function bootstrap(): Promise<void> {
     podiumStartedForSession = false;
     trackVisuals.setGantryLights(0);
     hud.setMuteButtonState(audioEngine.muted);
-  hud.setVisible(false);
+    hud.setVisible(false);
     lobbyController.setScreenMode('lobby');
     menuNavigator.syncButtons();
+  };
+
+  // ===== 멀티플레이 커스텀 룸 상태 및 제어 =====
+  let netRole: NetRole = 'solo';
+  let roomClient: RoomClient | null = null;
+  let hostAuthority: HostAuthority | null = null;
+  const guestInterpolator = new GuestInterpolator(85);
+  let guestHostPeerId = '';
+  let guestReady = false;
+  let guestInputSeq = 0;
+  let guestInputAccumSec = 0;
+  let guestPendingPitToggle = false;
+  let guestPendingNextCompound: TireCompound | null = null;
+  let guestPendingReset = false;
+  let guestAutoGear = true;
+  let latestLobbyState: RoomLobbyState | null = null;
+  let hostPendingBroadcastDt = 0;
+  let hostForceMetaBroadcast = false;
+  let guestHelloRetryTimer: number | null = null;
+
+  const stopGuestHelloRetry = (): void => {
+    if (guestHelloRetryTimer !== null) {
+      window.clearInterval(guestHelloRetryTimer);
+      guestHelloRetryTimer = null;
+    }
+  };
+
+  const leaveMultiplayerRoom = async (notifyHostClose = true): Promise<void> => {
+    stopGuestHelloRetry();
+    if (hostAuthority) {
+      hostAuthority.dispose(notifyHostClose);
+      hostAuthority = null;
+    }
+    if (roomClient) {
+      const clientToClose = roomClient;
+      roomClient = null;
+      await clientToClose.leave();
+    }
+    netRole = 'solo';
+    guestHostPeerId = '';
+    guestReady = false;
+    guestInterpolator.reset();
+    latestLobbyState = null;
+    guestPendingPitToggle = false;
+    guestPendingNextCompound = null;
+    guestPendingReset = false;
+    lobbyController?.renderMultiRoomState('solo', '', null, '', '');
+  };
+
+  const enterMultiplayerRace = async (
+    packet: RaceStartPacket,
+    isGuest: boolean
+  ): Promise<void> => {
+    if (isStartingSession) return;
+    isStartingSession = true;
+    try {
+      stopGuestHelloRetry();
+      const ok = await ensureTrackLoaded(packet.settings.trackId);
+      if (!ok) return;
+      lobbyController.setScreenMode('race', false);
+      haptics.stopTestSequence();
+      podiumCeremony.setVisible(false);
+      podiumStartedForSession = false;
+      audioEngine.stopPodiumAudio();
+      guestInterpolator.reset();
+      guestInputSeq = 0;
+      guestInputAccumSec = 0;
+      guestPendingPitToggle = false;
+      guestPendingNextCompound = null;
+      guestPendingReset = false;
+      guestAutoGear = true;
+      hostPendingBroadcastDt = 0;
+      hostForceMetaBroadcast = true;
+
+      const selfPeerId = roomClient?.getSelfPeerId() ?? '';
+      const selfAssign = isGuest
+        ? packet.assignments.find((a) => a.peerId === selfPeerId) ?? packet.assignments[0]
+        : packet.assignments.find((a) => a.isHost) ?? packet.assignments[0];
+      const localRacerId = selfAssign?.racerId ?? 'player';
+
+      raceManager.startMultiplayerRace(packet, localRacerId, isGuest);
+      applyRacingLineForTeam(raceManager.player.team);
+      syncCarPoolToRacers();
+      trackVisuals.setGantryLights(0);
+      trackVisuals.setTeamPitCrewStates([]);
+      hud.closeAllMenus();
+      hud.setTeamDisplay(
+        raceManager.player.team.shortName,
+        raceManager.player.driver.code,
+        raceManager.player.team.colors.primary
+      );
+      hud.setVisible(true);
+      unlockAudioOnce();
+      audioEngine.setActive(true);
+      inputManager.resetState();
+      inputManager.syncGamepadButtons();
+      menuNavigator.syncButtons();
+      inputManager.setInputPaused(false);
+    } finally {
+      isStartingSession = false;
+    }
+  };
+
+  const createMultiplayerRoom = async (
+    profile: PlayerProfile,
+    settings: RoomRaceSettings
+  ): Promise<void> => {
+    await leaveMultiplayerRoom(false);
+    const code = generateRoomCode();
+    netRole = 'host';
+    lobbyController.renderMultiRoomState('host', code, null, '', '방 생성 중...');
+
+    const client = new RoomClient(code, {
+      onPeerJoin: (peerId) => {
+        hostAuthority?.handlePeerJoin(peerId);
+      },
+      onPeerLeave: (peerId) => {
+        hostAuthority?.handlePeerLeave(peerId);
+      },
+      onGuestHello: (packet, peerId) => {
+        hostAuthority?.handleGuestHello(peerId, packet);
+      },
+      onGuestInput: (packet, peerId) => {
+        hostAuthority?.handleGuestInput(peerId, packet);
+      },
+      onError: (msg) => {
+        lobbyController.showToast(`네트워크 알림: ${msg}`);
+      },
+    });
+    roomClient = client;
+
+    try {
+      const selfPeerId = await client.waitReady();
+      if (roomClient !== client) return;
+      hostAuthority = new HostAuthority(
+        client,
+        selfPeerId,
+        teamsData.teams,
+        profile,
+        settings,
+        (state) => {
+          latestLobbyState = state;
+          const guestCount = Math.max(0, state.participants.length - 1);
+          lobbyController.renderMultiRoomState(
+            'host',
+            code,
+            state,
+            selfPeerId,
+            guestCount > 0 ? `게스트 ${guestCount}명 연결됨` : '친구 초대 대기 중'
+          );
+        },
+        (_peerId, racerId) => {
+          if (racerId) {
+            raceManager.convertRemotePlayerToAi(racerId);
+          }
+        }
+      );
+      latestLobbyState = hostAuthority.getLobbyState();
+      lobbyController.renderMultiRoomState(
+        'host',
+        code,
+        latestLobbyState,
+        selfPeerId,
+        '친구 초대 대기 중'
+      );
+      lobbyController.showToast(`방 생성 완료! 코드: ${code}`);
+    } catch {
+      await leaveMultiplayerRoom(false);
+      lobbyController.showToast('방을 생성하지 못했습니다. 네트워크 상태를 확인해 주세요.');
+    }
+  };
+
+  const joinMultiplayerRoom = async (
+    roomCode: string,
+    _profile: PlayerProfile
+  ): Promise<void> => {
+    await leaveMultiplayerRoom(false);
+    netRole = 'guest';
+    guestReady = false;
+    guestHostPeerId = '';
+    lobbyController.renderMultiRoomState('guest', roomCode, null, '', '방장 찾는 중...');
+
+    const sendHello = (): void => {
+      if (!roomClient || netRole !== 'guest') return;
+      const latestProfile = lobbyController.getMultiProfile();
+      roomClient.sendGuestHello(
+        {
+          fullName: latestProfile.fullName,
+          shortCode: latestProfile.shortCode,
+          teamId: latestProfile.teamId,
+          driverIndex: latestProfile.driverIndex,
+          startCompound: latestProfile.startCompound,
+          ready: guestReady,
+        },
+        guestHostPeerId || undefined
+      );
+    };
+
+    const client = new RoomClient(roomCode, {
+      onPeerJoin: () => {
+        sendHello();
+      },
+      onPeerLeave: (peerId) => {
+        if (guestHostPeerId && peerId === guestHostPeerId) {
+          lobbyController.showToast('방장과의 연결이 끊어졌습니다.');
+          if (lobbyController.getScreenMode() === 'race') {
+            returnToLobby();
+          } else {
+            void leaveMultiplayerRoom(false);
+          }
+        }
+      },
+      onLobbyState: (state, fromPeerId) => {
+        guestHostPeerId = state.hostPeerId || fromPeerId;
+        latestLobbyState = state;
+        stopGuestHelloRetry();
+        lobbyController.renderMultiRoomState(
+          'guest',
+          state.roomCode,
+          state,
+          client.getSelfPeerId(),
+          state.status === 'RACING' ? '레이스 진행 중' : '방장 연결됨'
+        );
+      },
+      onRaceStart: (packet, fromPeerId) => {
+        if (!guestHostPeerId) guestHostPeerId = fromPeerId;
+        void enterMultiplayerRace(packet, true);
+      },
+      onPoseSnapshot: (snap) => {
+        guestInterpolator.pushSnapshot(snap);
+      },
+      onRaceMeta: (meta) => {
+        raceManager.applyGuestRaceMeta(meta);
+      },
+      onRaceEvent: (ev) => {
+        if (ev.type === 'sfx') {
+          raceManager.pushExternalSfxEvent(ev.event);
+        } else if (ev.type === 'return_to_lobby') {
+          lobbyController.showToast(ev.reason);
+          if (lobbyController.getScreenMode() === 'race') {
+            haptics.stopTestSequence();
+            hud.closeAllMenus();
+            inputManager.resetState();
+            inputManager.setInputPaused(true);
+            audioEngine.setActive(false);
+            audioEngine.stopPodiumAudio();
+            podiumCeremony.setVisible(false);
+            podiumStartedForSession = false;
+            hud.setVisible(false);
+            lobbyController.setScreenMode('multi');
+          }
+        } else if (ev.type === 'host_closing') {
+          lobbyController.showToast(ev.reason);
+          if (lobbyController.getScreenMode() === 'race') {
+            returnToLobby();
+          } else {
+            void leaveMultiplayerRoom(false);
+          }
+        }
+      },
+      onError: (msg) => {
+        lobbyController.showToast(`네트워크 알림: ${msg}`);
+      },
+    });
+    roomClient = client;
+
+    try {
+      await client.waitReady();
+      if (roomClient !== client) return;
+      sendHello();
+      // 초기 시그널링 지연 시 방장 응답이 올 때까지 2초마다 헬로 재전송
+      guestHelloRetryTimer = window.setInterval(() => {
+        if (!guestHostPeerId && netRole === 'guest') {
+          sendHello();
+        } else {
+          stopGuestHelloRetry();
+        }
+      }, 2000);
+    } catch {
+      await leaveMultiplayerRoom(false);
+      lobbyController.showToast('방 입장에 실패했습니다. 코드를 다시 확인해 주세요.');
+    }
   };
 
   const hud = new HudController(
@@ -673,6 +969,11 @@ async function bootstrap(): Promise<void> {
       },
       onToggleGearMode: () => {
         unlockAudioOnce();
+        if (netRole === 'guest') {
+          guestAutoGear = !guestAutoGear;
+          raceManager.player.physics.state.autoGear = guestAutoGear;
+          return;
+        }
         const st = raceManager.player.physics.state;
         st.autoGear = !st.autoGear;
       },
@@ -683,6 +984,10 @@ async function bootstrap(): Promise<void> {
       },
       onReset: () => {
         unlockAudioOnce();
+        if (netRole === 'guest') {
+          guestPendingReset = true;
+          return;
+        }
         raceManager.resetPlayerToTrack();
       },
       onRestartSession: () => {
@@ -765,10 +1070,18 @@ async function bootstrap(): Promise<void> {
       },
       onTogglePitRequest: () => {
         unlockAudioOnce();
+        if (netRole === 'guest') {
+          guestPendingPitToggle = true;
+          return;
+        }
         raceManager.togglePlayerPitRequest();
       },
       onSelectNextPitCompound: (compound) => {
         unlockAudioOnce();
+        if (netRole === 'guest') {
+          guestPendingNextCompound = compound;
+          return;
+        }
         raceManager.setPlayerNextCompound(compound);
       },
       onSelectPitStrategy: (choice) => {
@@ -903,6 +1216,60 @@ async function bootstrap(): Promise<void> {
     },
     onOpenSettings: () => hud.openSettings(),
     isSettingsOpen: () => hud.isSettingsOpen(),
+    onMultiCreateRoom: (profile, settings) => {
+      void createMultiplayerRoom(profile, settings);
+    },
+    onMultiJoinRoom: (roomCode, profile) => {
+      void joinMultiplayerRoom(roomCode, profile);
+    },
+    onMultiLeaveRoom: () => {
+      void leaveMultiplayerRoom(true);
+    },
+    onMultiProfileChanged: (profile) => {
+      if (netRole === 'host' && hostAuthority) {
+        hostAuthority.updateHostProfile(profile);
+      } else if (netRole === 'guest' && roomClient) {
+        roomClient.sendGuestHello(
+          {
+            fullName: profile.fullName,
+            shortCode: profile.shortCode,
+            teamId: profile.teamId,
+            driverIndex: profile.driverIndex,
+            startCompound: profile.startCompound,
+            ready: guestReady,
+          },
+          guestHostPeerId || undefined
+        );
+      }
+    },
+    onMultiSettingsChanged: (patch) => {
+      if (netRole === 'host' && hostAuthority) {
+        hostAuthority.updateSettings(patch);
+      }
+    },
+    onMultiToggleReady: (ready) => {
+      guestReady = ready;
+      if (netRole === 'guest' && roomClient) {
+        const profile = lobbyController.getMultiProfile();
+        roomClient.sendGuestHello(
+          {
+            fullName: profile.fullName,
+            shortCode: profile.shortCode,
+            teamId: profile.teamId,
+            driverIndex: profile.driverIndex,
+            startCompound: profile.startCompound,
+            ready: guestReady,
+          },
+          guestHostPeerId || undefined
+        );
+      }
+    },
+    onMultiStartRace: () => {
+      if (netRole === 'host' && hostAuthority) {
+        const startPacket = hostAuthority.buildAndBroadcastRaceStart();
+        void enterMultiplayerRace(startPacket, false);
+      }
+    },
   });
 
   menuNavigator = new GamepadMenuNavigator({
@@ -1084,15 +1451,36 @@ async function bootstrap(): Promise<void> {
         return;
       }
 
-      // ESC/Start 일시정지 메뉴 또는 조작 설정이 열려 있는 동안 물리 정지 및 패드 메뉴 탐색
-      if (hud.isAnyMenuOpen()) {
+      // ESC/Start 일시정지 메뉴 또는 조작 설정이 열려 있는 동안 솔로 모드는 물리 정지, 멀티플레이는 온라인 유지
+      const menuOpen = hud.isAnyMenuOpen();
+      if (menuOpen && netRole === 'solo') {
         stepIdleHaptics(dt);
         menuNavigator.update(dt);
         return;
       }
 
-      const input = inputManager.poll(dt, raceManager.player.physics.state.speedMps);
+      const rawInput = menuOpen
+        ? {
+            steer: 0,
+            throttle: 0,
+            brake: 0,
+            shiftUpPressed: false,
+            shiftDownPressed: false,
+            cameraTogglePressed: false,
+            lineTogglePressed: false,
+            gearModeTogglePressed: false,
+            resetPressed: false,
+            pausePressed: false,
+            activeDevice: lastDevice,
+            anyInputTriggered: false,
+          }
+        : inputManager.poll(dt, raceManager.player.physics.state.speedMps);
+      const input = rawInput;
       lastDevice = input.activeDevice;
+      if (menuOpen) {
+        stepIdleHaptics(dt);
+        menuNavigator.update(dt);
+      }
 
       if (input.anyInputTriggered) {
         unlockAudioOnce();
@@ -1101,7 +1489,7 @@ async function bootstrap(): Promise<void> {
         hud.togglePauseMenu();
         haptics.stop();
         menuNavigator.syncButtons();
-        return;
+        if (netRole === 'solo') return;
       }
       if (input.cameraTogglePressed) {
         cameraController.cycleMode();
@@ -1112,24 +1500,94 @@ async function bootstrap(): Promise<void> {
       const allowPitShortcuts =
         raceManager.phase === 'RACING' && !raceManager.player.pit.qte.active;
       if (allowPitShortcuts && input.pitTirePressed) {
-        raceManager.cyclePlayerNextCompound();
+        if (netRole === 'guest') {
+          const order: TireCompound[] = ['soft', 'medium', 'hard', 'intermediate', 'wet'];
+          const curIdx = order.indexOf(raceManager.player.pit.nextCompound);
+          guestPendingNextCompound = order[(curIdx + 1) % order.length];
+        } else {
+          raceManager.cyclePlayerNextCompound();
+        }
       }
       if (allowPitShortcuts && input.pitBoxPressed) {
-        raceManager.togglePlayerPitRequest();
+        if (netRole === 'guest') {
+          guestPendingPitToggle = true;
+        } else {
+          raceManager.togglePlayerPitRequest();
+        }
       }
-      if (allowPitShortcuts && input.strategy1Pressed) {
+      if (allowPitShortcuts && input.strategy1Pressed && netRole !== 'guest') {
         raceManager.selectPlayerStrategy(1);
       }
-      if (allowPitShortcuts && input.strategy2Pressed) {
+      if (allowPitShortcuts && input.strategy2Pressed && netRole !== 'guest') {
         raceManager.selectPlayerStrategy(2);
       }
+      if (input.resetPressed && netRole === 'guest') {
+        guestPendingReset = true;
+      }
+      if (input.gearModeTogglePressed && netRole === 'guest') {
+        guestAutoGear = !guestAutoGear;
+        raceManager.player.physics.state.autoGear = guestAutoGear;
+      }
 
-      raceManager.step(dt, input);
+      if (netRole === 'guest') {
+        // 게스트: 30Hz(약 33ms) 주기로 조작 입력 패킷을 방장에게 전송
+        guestInputAccumSec += dt;
+        const hasInstantCmd =
+          input.shiftUpPressed ||
+          input.shiftDownPressed ||
+          guestPendingPitToggle ||
+          guestPendingNextCompound !== null ||
+          guestPendingReset;
+        if (roomClient && (guestInputAccumSec >= 0.033 || hasInstantCmd)) {
+          guestInputAccumSec = 0;
+          guestInputSeq++;
+          roomClient.sendGuestInput(
+            {
+              seq: guestInputSeq,
+              steer: input.steer,
+              throttle: input.throttle,
+              brake: input.brake,
+              shiftUp: input.shiftUpPressed,
+              shiftDown: input.shiftDownPressed,
+              autoGear: guestAutoGear,
+              pitToggle: guestPendingPitToggle,
+              nextCompound: guestPendingNextCompound,
+              resetPressed: guestPendingReset,
+            },
+            guestHostPeerId || undefined
+          );
+          guestPendingPitToggle = false;
+          guestPendingNextCompound = null;
+          guestPendingReset = false;
+        }
+      } else if (netRole === 'host' && hostAuthority) {
+        // 방장: 원격 게스트 입력과 피트/리셋 명령을 반영해 22대 권위 시뮬레이션 실행
+        const remote = hostAuthority.consumeRemoteCommands();
+        for (const [racerId, autoG] of remote.autoGearOverrides.entries()) {
+          raceManager.applyRemoteAutoGear(racerId, autoG);
+        }
+        for (const racerId of remote.pitToggles) {
+          raceManager.applyRemotePitToggle(racerId);
+        }
+        for (const item of remote.nextCompounds) {
+          raceManager.applyRemoteNextCompound(item.racerId, item.compound);
+        }
+        for (const racerId of remote.resets) {
+          raceManager.resetRacerToTrack(racerId);
+        }
+        raceManager.step(dt, input, remote.inputs);
+        hostPendingBroadcastDt += dt;
+      } else {
+        raceManager.step(dt, input);
+      }
 
       if (raceManager.phase !== prevSessionPhase) {
         if (raceManager.phase === 'POST_RACE_SPECTATE') {
           audioEngine.stopRadioVoice();
           haptics.stop();
+        }
+        if (netRole === 'host') {
+          hostForceMetaBroadcast = true;
         }
         prevSessionPhase = raceManager.phase;
       }
@@ -1150,7 +1608,25 @@ async function bootstrap(): Promise<void> {
       }
     },
     (alpha, renderDt) => {
+      if (netRole === 'guest' && lobbyController.getScreenMode() === 'race') {
+        const interpCars = guestInterpolator.sample(performance.now());
+        if (interpCars) {
+          raceManager.applyGuestPoseSnapshot(interpCars);
+        }
+      }
       const snapshot = raceManager.consumeSnapshot();
+      if (netRole === 'host' && hostAuthority && lobbyController.getScreenMode() === 'race') {
+        if (hostPendingBroadcastDt > 0 || hostForceMetaBroadcast || snapshot.sfxEvents.length > 0) {
+          hostAuthority.broadcastSimulationTick(
+            hostPendingBroadcastDt,
+            snapshot,
+            snapshot.sfxEvents,
+            hostForceMetaBroadcast
+          );
+          hostPendingBroadcastDt = 0;
+          hostForceMetaBroadcast = false;
+        }
+      }
       const mode = lobbyController.getScreenMode();
       const pausedOrStatic =
         mode !== 'race' ||

@@ -40,9 +40,9 @@
               <button type="button" class="menu-btn" id="btn-menu-multi">
                 <div class="menu-btn-head">
                   <span class="menu-btn-title">멀티 (MULTIPLAYER)</span>
-                  <span class="soon-badge">예정</span>
+                  <span class="live-badge">P2P ROOM</span>
                 </div>
-                <span class="menu-btn-desc">온라인 매치 &amp; 친구와 커스텀 룸</span>
+                <span class="menu-btn-desc">방 코드로 친구와 커스텀 룸 · 빈 슬롯 AI 22대 레이스</span>
               </button>
 
               <button type="button" class="menu-btn" id="btn-menu-garage">
@@ -185,6 +185,192 @@
               </div>
               <span class="menu-btn-desc" id="setup-start-desc">선택한 설정으로 서킷에 진입합니다</span>
             </button>
+          </div>
+        </div>
+
+        <!-- 2.8 Multiplayer Custom Room View (방 코드 생성 / 참여 / 대기실) -->
+        <div class="menu-view hidden" id="view-multi">
+          <div class="lobby-panel multi-panel">
+            <div class="subview-header">
+              <button type="button" class="back-btn" id="btn-multi-back">← 로비</button>
+              <div>
+                <span class="label">MULTIPLAYER · WEBRTC CUSTOM ROOM</span>
+                <h2>친구와 멀티플레이</h2>
+              </div>
+            </div>
+
+            <!-- 공통: 내 드라이버 닉네임 설정 (풀네임 + 3자리 요약 코드) -->
+            <div class="circuit-picker-box multi-profile-box">
+              <span class="label">DRIVER PROFILE (닉네임 · 3자리 요약 코드)</span>
+              <div class="multi-nickname-grid">
+                <label class="multi-field">
+                  <span class="opt-label">풀네임 (표시 이름)</span>
+                  <input
+                    type="text"
+                    id="multi-input-fullname"
+                    class="multi-text-input"
+                    maxlength="20"
+                    placeholder="예: Gyumin Kim"
+                    autocomplete="off"
+                  />
+                </label>
+                <label class="multi-field multi-field-code">
+                  <span class="opt-label">3자리 요약</span>
+                  <input
+                    type="text"
+                    id="multi-input-shortcode"
+                    class="multi-text-input multi-code-input"
+                    maxlength="3"
+                    placeholder="GYM"
+                    autocomplete="off"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <!-- 단계 A: 방 만들기 / 방 코드로 참여 -->
+            <div id="multi-entry-panel">
+              <button type="button" class="menu-btn primary multi-action-btn" id="btn-multi-create">
+                <div class="menu-btn-head">
+                  <span class="menu-btn-title">방 만들기 (HOST)</span>
+                  <span class="live-badge">CREATE</span>
+                </div>
+                <span class="menu-btn-desc">6자리 방 코드를 발급하고 친구들을 초대합니다 (나머지 슬롯 AI 자동 채움)</span>
+              </button>
+
+              <div class="circuit-picker-box multi-join-box">
+                <span class="label">JOIN WITH ROOM CODE (방 코드로 참여)</span>
+                <div class="multi-join-row">
+                  <input
+                    type="text"
+                    id="multi-input-code"
+                    class="multi-text-input multi-room-code-input"
+                    maxlength="6"
+                    placeholder="6자리 코드 입력"
+                    autocomplete="off"
+                  />
+                  <button type="button" class="opt-pill active multi-join-btn" id="btn-multi-join">
+                    입장 →
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 단계 B: 대기실 (HOST / GUEST 공통) -->
+            <div id="multi-room-panel" class="hidden">
+              <div class="multi-room-banner">
+                <div class="multi-room-code-wrap">
+                  <span class="label" id="multi-role-label">HOST ROOM CODE</span>
+                  <div class="multi-room-code-line">
+                    <strong class="multi-room-code-val" id="multi-room-code-display">------</strong>
+                    <button type="button" class="opt-pill" id="btn-multi-copy-code">코드 복사</button>
+                  </div>
+                </div>
+                <button type="button" class="back-btn multi-leave-btn" id="btn-multi-leave">방 나가기</button>
+              </div>
+
+              <div class="multi-grid-summary" id="multi-grid-summary">
+                참여자 1명 + AI 21대 = 총 22대 그리드
+              </div>
+
+              <!-- 내 차량 & 시작 타이어 빠른 선택 -->
+              <div class="circuit-picker-box setup-car-box">
+                <div class="setup-car-head">
+                  <span class="label">MY CAR &amp; TIRE (내 차량 · 시작 타이어)</span>
+                </div>
+                <div class="setup-car-row">
+                  <button type="button" class="opt-pill setup-arrow-btn" id="btn-multi-team-prev" aria-label="이전 팀">◀</button>
+                  <div class="setup-car-summary">
+                    <span class="selected-swatch setup-swatch" id="multi-team-swatch"></span>
+                    <div class="setup-car-meta">
+                      <strong id="multi-team-name">Papaya Apex GP</strong>
+                      <span id="multi-team-slot">시트 #1</span>
+                    </div>
+                  </div>
+                  <button type="button" class="opt-pill setup-arrow-btn" id="btn-multi-team-next" aria-label="다음 팀">▶</button>
+                </div>
+                <div class="opt-pills multi-seat-tire-row">
+                  <button type="button" class="opt-pill active" id="btn-multi-seat-0">시트 1</button>
+                  <button type="button" class="opt-pill" id="btn-multi-seat-1">시트 2</button>
+                  <span class="multi-divider"></span>
+                  <button type="button" class="opt-pill tire-opt-s" data-mtire="soft">S</button>
+                  <button type="button" class="opt-pill tire-opt-m active" data-mtire="medium">M</button>
+                  <button type="button" class="opt-pill tire-opt-h" data-mtire="hard">H</button>
+                  <button type="button" class="opt-pill tire-opt-i" data-mtire="intermediate">I</button>
+                  <button type="button" class="opt-pill tire-opt-w" data-mtire="wet">W</button>
+                </div>
+              </div>
+
+              <!-- 참가자 목록 -->
+              <div class="circuit-picker-box">
+                <div class="setup-car-head">
+                  <span class="label">PARTICIPANTS (참가자 목록)</span>
+                  <span class="multi-conn-status" id="multi-conn-status">대기 중</span>
+                </div>
+                <div class="multi-participants-list" id="multi-participants-list"></div>
+              </div>
+
+              <!-- 방장 레이스 설정 (게스트는 읽기 전용 요약으로 표시) -->
+              <div class="circuit-picker-box" id="multi-host-settings">
+                <span class="label">RACE SETTINGS (방장 레이스 설정)</span>
+                <div class="circuit-pills" id="multi-circuit-pills"></div>
+                <div class="setup-ai-grid multi-settings-grid">
+                  <div class="opt-group">
+                    <span class="opt-label">랩 수</span>
+                    <div class="opt-pills" id="multi-laps-pills"></div>
+                  </div>
+                  <div class="opt-group">
+                    <span class="opt-label">AI 난이도</span>
+                    <div class="opt-pills" id="multi-diff-pills">
+                      <button type="button" class="opt-pill" data-mdiff="easy">쉬움</button>
+                      <button type="button" class="opt-pill active" data-mdiff="normal">보통</button>
+                      <button type="button" class="opt-pill" data-mdiff="hard">어려움</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="setup-ai-grid multi-settings-grid">
+                  <div class="opt-group">
+                    <span class="opt-label">날씨</span>
+                    <div class="opt-pills" id="multi-weather-pills">
+                      <button type="button" class="opt-pill active" data-mweather="dry">☀ 맑음</button>
+                      <button type="button" class="opt-pill" data-mweather="wet">🌧 우천</button>
+                      <button type="button" class="opt-pill" data-mweather="dynamic">🌦 동적</button>
+                    </div>
+                  </div>
+                  <div class="opt-group">
+                    <span class="opt-label">충돌</span>
+                    <div class="opt-pills" id="multi-ghost-pills">
+                      <button type="button" class="opt-pill active" data-mghost="off">💥 실물리</button>
+                      <button type="button" class="opt-pill" data-mghost="on">👻 고스트</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="circuit-picker-box hidden" id="multi-guest-settings-summary">
+                <span class="label">ROOM RACE SETTINGS (방장 설정)</span>
+                <p class="multi-guest-summary-text" id="multi-guest-summary-text">
+                  방장 연결 대기 중...
+                </p>
+              </div>
+
+              <!-- 하단 출발 / 준비 버튼 -->
+              <button type="button" class="menu-btn primary setup-start-btn" id="btn-multi-start">
+                <div class="menu-btn-head">
+                  <span class="menu-btn-title">22대 멀티 레이스 출발 →</span>
+                  <span class="live-badge">HOST START</span>
+                </div>
+                <span class="menu-btn-desc" id="multi-start-desc">참가자 + 나머지 AI 22대가 동시에 그리드 스타트합니다</span>
+              </button>
+
+              <button type="button" class="menu-btn primary setup-start-btn hidden" id="btn-multi-ready">
+                <div class="menu-btn-head">
+                  <span class="menu-btn-title" id="multi-ready-title">준비 완료 (READY)</span>
+                  <span class="live-badge" id="multi-ready-badge">WAIT</span>
+                </div>
+                <span class="menu-btn-desc">방장이 레이스를 시작하면 자동으로 서킷에 진입합니다</span>
+              </button>
+            </div>
           </div>
         </div>
 
