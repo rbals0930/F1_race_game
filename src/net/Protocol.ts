@@ -1,4 +1,5 @@
 import type { AiDifficulty } from '../ai/AiDriver';
+import type { DrivingAssistLevel } from '../input/DrivingAssistConfig';
 import type { TireCompound } from '../physics/CarPhysics';
 import type {
   PitStopStage,
@@ -29,6 +30,8 @@ export interface PlayerProfile {
 
 /** 대기실 참가자 1명의 동기화 정보 */
 export interface RoomParticipant {
+  /** 브라우저 세션 동안 변하지 않는 고유 참가자 식별자 (재연결 시 제어권 복구 키) */
+  clientId: string;
   peerId: string;
   isHost: boolean;
   fullName: string;
@@ -61,6 +64,7 @@ export interface RoomLobbyState {
 
 /** 게스트 → 방장: 로비 참가/프로필 변경 요청 */
 export interface GuestHelloPacket {
+  clientId: string;
   fullName: string;
   shortCode: string;
   teamId: string;
@@ -71,6 +75,7 @@ export interface GuestHelloPacket {
 
 /** 게스트 → 방장: 30~60Hz 주행 입력 패킷 */
 export interface GuestInputPacket {
+  clientId: string;
   seq: number;
   steer: number;
   throttle: number;
@@ -78,6 +83,7 @@ export interface GuestInputPacket {
   shiftUp: boolean;
   shiftDown: boolean;
   autoGear: boolean;
+  drivingAssist: DrivingAssistLevel;
   pitToggle: boolean;
   nextCompound: TireCompound | null;
   resetPressed: boolean;
@@ -85,6 +91,7 @@ export interface GuestInputPacket {
 
 /** 레이스 시작 시 참가자-차량 매핑 정보 */
 export interface MultiplayerRacerAssignment {
+  clientId: string;
   peerId: string;
   racerId: string;
   teamId: string;
@@ -156,10 +163,12 @@ export interface DecodedCarPose {
   wheelSpinAngle: number;
   speedMps: number;
   rpm: number;
+  trackProgressT: number;
   gear: number;
   drsActive: boolean;
   retired: boolean;
   finished: boolean;
+  throttle: number;
   brake: number;
   frontWingDamage: number;
   tireCompound: TireCompound;
@@ -173,7 +182,7 @@ export interface DecodedPoseSnapshot {
 
 const COMPOUND_LIST: readonly TireCompound[] = ['soft', 'medium', 'hard', 'intermediate', 'wet'];
 const POSE_HEADER_FLOATS = 3;
-const FLOATS_PER_CAR = 12;
+const FLOATS_PER_CAR = 13;
 
 function compoundToIndex(c: TireCompound): number {
   const idx = COMPOUND_LIST.indexOf(c);
@@ -209,8 +218,9 @@ export function encodePoseSnapshot(
     buf[base + 8] = c.wheelSpinAngle;
     buf[base + 9] = c.speedMps;
     buf[base + 10] = c.rpm;
+    buf[base + 11] = c.trackProgressT;
 
-    // 기어(-1..8 -> 0..9), DRS, 리타이어, 완주, 브레이크(0..15), 윙 파손(0..15), 컴파운드(0..4)를 20비트에 패킹
+    // 기어(-1..8 -> 0..9), DRS, 리타이어, 완주, 브레이크(0..15), 윙 파손(0..15), 컴파운드(0..4), 스로틀(0..15)을 22비트에 패킹 (Float32 무손실)
     const gearBits = Math.max(0, Math.min(15, Math.round(c.gear) + 1));
     const drsBit = c.drsActive ? 1 << 4 : 0;
     const retBit = c.retired ? 1 << 5 : 0;
@@ -218,7 +228,8 @@ export function encodePoseSnapshot(
     const brakeBits = Math.max(0, Math.min(15, Math.round(c.brake * 15))) << 7;
     const dmgBits = Math.max(0, Math.min(15, Math.round((c.frontWingDamage / 0.4) * 15))) << 11;
     const compBits = (compoundToIndex(c.tireCompound) & 0x7) << 15;
-    buf[base + 11] = gearBits | drsBit | retBit | finBit | brakeBits | dmgBits | compBits;
+    const throttleBits = Math.max(0, Math.min(15, Math.round(c.throttle * 15))) << 18;
+    buf[base + 12] = gearBits | drsBit | retBit | finBit | brakeBits | dmgBits | compBits | throttleBits;
   }
   return buf;
 }
@@ -243,7 +254,7 @@ export function decodePoseSnapshot(raw: ArrayBuffer | ArrayBufferView): DecodedP
   const cars: DecodedCarPose[] = new Array(count);
   for (let i = 0; i < count; i++) {
     const base = POSE_HEADER_FLOATS + i * FLOATS_PER_CAR;
-    const flags = Math.round(buf[base + 11]);
+    const flags = Math.round(buf[base + 12]);
     cars[i] = {
       x: buf[base],
       y: buf[base + 1],
@@ -256,6 +267,7 @@ export function decodePoseSnapshot(raw: ArrayBuffer | ArrayBufferView): DecodedP
       wheelSpinAngle: buf[base + 8],
       speedMps: buf[base + 9],
       rpm: buf[base + 10],
+      trackProgressT: buf[base + 11],
       gear: (flags & 0xf) - 1,
       drsActive: (flags & (1 << 4)) !== 0,
       retired: (flags & (1 << 5)) !== 0,
@@ -263,9 +275,18 @@ export function decodePoseSnapshot(raw: ArrayBuffer | ArrayBufferView): DecodedP
       brake: ((flags >> 7) & 0xf) / 15,
       frontWingDamage: (((flags >> 11) & 0xf) / 15) * 0.4,
       tireCompound: indexToCompound((flags >> 15) & 0x7),
+      throttle: ((flags >> 18) & 0xf) / 15,
     };
   }
   return { seq, serverTimeMs, cars };
+}
+
+/** 재연결 시에도 참가자 슬롯을 확정 식별하기 위한 세션 고유 clientId를 생성한다. */
+export function generateClientId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /** 헷갈리는 문자(0/O, 1/I)를 제외한 6자리 대문자 방 코드를 생성한다. */

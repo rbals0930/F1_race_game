@@ -1,6 +1,7 @@
+import { DEFAULT_DRIVING_ASSIST, type DrivingAssistLevel } from '../input/DrivingAssistConfig';
 import type { ControlInput } from '../input/InputManager';
 import type { TireCompound } from '../physics/CarPhysics';
-import type { RaceSfxEvent, SessionSnapshot } from '../race/RaceSessionManager';
+import type { RaceRacer, RaceSfxEvent, SessionSnapshot } from '../race/RaceSessionManager';
 import type { TeamDef } from '../track/types';
 import {
   MAX_ROOM_PLAYERS,
@@ -20,12 +21,15 @@ import {
 } from './Protocol';
 import type { RoomClient } from './RoomClient';
 
+const DISCONNECT_AI_GRACE_MS = 6000;
+
 interface BufferedGuestInput {
   seq: number;
   steer: number;
   throttle: number;
   brake: number;
   autoGear: boolean;
+  drivingAssist: DrivingAssistLevel;
   /** 원샷 버튼은 방장 시뮬레이션 틱이 소비할 때까지 래치한다. */
   pendingShiftUp: boolean;
   pendingShiftDown: boolean;
@@ -38,6 +42,7 @@ interface BufferedGuestInput {
 export interface ConsumedRemoteCommands {
   inputs: Map<string, ControlInput>;
   autoGearOverrides: Map<string, boolean>;
+  drivingAssists: Map<string, DrivingAssistLevel>;
   pitToggles: string[];
   nextCompounds: Array<{ racerId: string; compound: TireCompound }>;
   resets: string[];
@@ -45,16 +50,22 @@ export interface ConsumedRemoteCommands {
 
 /**
  * 방장(Host) 전용 권위 컨트롤러.
- * - 대기실 참가자 목록 및 팀/드라이버 중복 배정 관리
+ * - 대기실 참가자 목록 및 팀/드라이버 중복 배정 관리 (세션 고유 clientId 기반)
  * - 게스트 입력 패킷 수신·래치 및 방장 시뮬레이션 주입용 변환
- * - 20Hz 바이너리 포즈 스냅샷 + 5Hz 레이스 메타 + 즉시 이벤트 브로드캐스트
+ * - 일시 연결 끊김 유예(6초) 및 재연결 시 제어권 즉시 복구
+ * - 고정 불변 슬롯 순서 20Hz 바이너리 포즈 스냅샷 + 5~10Hz 레이스 메타 + 즉시 이벤트 브로드캐스트
  */
 export class HostAuthority {
   private readonly client: RoomClient;
   private readonly teams: readonly TeamDef[];
   private lobbyState: RoomLobbyState;
+
+  private readonly peerToClientId = new Map<string, string>();
+  private readonly clientToRacerId = new Map<string, string>();
   private readonly guestInputs = new Map<string, BufferedGuestInput>();
-  private readonly peerToRacerId = new Map<string, string>();
+  private readonly disconnectedSinceMs = new Map<string, number>();
+  private readonly convertedToAiClients = new Set<string>();
+  private lastStartPacket: RaceStartPacket | null = null;
 
   private poseSeq = 0;
   private metaSeq = 0;
@@ -62,23 +73,30 @@ export class HostAuthority {
   private metaAccumSec = 0;
   private pingTimer: number | null = null;
   private onLobbyChanged: (state: RoomLobbyState) => void;
-  private onGuestDisconnectedInRace: (peerId: string, racerId: string | null) => void;
+  private onGuestDisconnectedInRace: (clientId: string, racerId: string | null) => void;
+  private onGuestReconnectedInRace: (clientId: string, racerId: string) => void;
 
   constructor(
     client: RoomClient,
     hostPeerId: string,
+    hostClientId: string,
     teams: readonly TeamDef[],
     hostProfile: PlayerProfile,
     initialSettings: RoomRaceSettings,
     onLobbyChanged: (state: RoomLobbyState) => void,
-    onGuestDisconnectedInRace: (peerId: string, racerId: string | null) => void
+    onGuestDisconnectedInRace: (clientId: string, racerId: string | null) => void,
+    onGuestReconnectedInRace: (clientId: string, racerId: string) => void
   ) {
     this.client = client;
     this.teams = teams;
     this.onLobbyChanged = onLobbyChanged;
     this.onGuestDisconnectedInRace = onGuestDisconnectedInRace;
+    this.onGuestReconnectedInRace = onGuestReconnectedInRace;
+
+    this.peerToClientId.set(hostPeerId, hostClientId);
 
     const hostEntry: RoomParticipant = {
+      clientId: hostClientId,
       peerId: hostPeerId,
       isHost: true,
       fullName: sanitizeFullName(hostProfile.fullName, 'Host'),
@@ -115,7 +133,7 @@ export class HostAuthority {
     if (!host) return;
     host.fullName = sanitizeFullName(profile.fullName, 'Host');
     host.shortCode = sanitizeShortCode(profile.shortCode, 'HST');
-    const resolved = this.resolveAvailableSlot(profile.teamId, profile.driverIndex, host.peerId);
+    const resolved = this.resolveAvailableSlot(profile.teamId, profile.driverIndex, host.clientId);
     host.teamId = resolved.teamId;
     host.driverIndex = resolved.driverIndex;
     host.startCompound = profile.startCompound;
@@ -133,17 +151,46 @@ export class HostAuthority {
     this.client.sendLobbyState(this.lobbyState, peerId);
   }
 
-  /** 게스트로부터 로비 참가/프로필 업데이트 패킷을 수신한다. */
+  /** 게스트로부터 로비 참가/프로필 업데이트 또는 레이스 중 재연결 패킷을 수신한다. */
   public handleGuestHello(peerId: string, packet: GuestHelloPacket): void {
+    const clientId = packet.clientId || peerId;
+    this.peerToClientId.set(peerId, clientId);
+
     if (this.lobbyState.status === 'RACING') {
-      // 이미 레이스 진행 중이면 관전/중도 입장 미지원 안내
+      const existingRacerId = this.clientToRacerId.get(clientId);
+      if (existingRacerId) {
+        // 일시 끊김 후 재연결된 기존 레이스 참가자: peerId 갱신 및 제어권 즉시 복구
+        const participant = this.lobbyState.participants.find((p) => p.clientId === clientId);
+        if (participant) {
+          participant.peerId = peerId;
+        }
+        this.disconnectedSinceMs.delete(clientId);
+        if (this.convertedToAiClients.delete(clientId)) {
+          this.onGuestReconnectedInRace(clientId, existingRacerId);
+        }
+        this.client.sendLobbyState(this.lobbyState, peerId);
+        if (this.lastStartPacket) {
+          // 시작 패킷 재전송 시 최신 peerId도 반영
+          const updatedAssigns = this.lastStartPacket.assignments.map((a) =>
+            a.clientId === clientId ? { ...a, peerId } : a
+          );
+          this.lastStartPacket = { ...this.lastStartPacket, assignments: updatedAssigns };
+          this.client.sendRaceStart(this.lastStartPacket, peerId);
+        }
+        return;
+      }
+      // 이미 레이스 진행 중인 신규 외부 피어는 대기실 상태만 안내
       this.client.sendLobbyState(this.lobbyState, peerId);
       return;
     }
 
-    const existing = this.lobbyState.participants.find((p) => p.peerId === peerId);
-    const resolved = this.resolveAvailableSlot(packet.teamId, packet.driverIndex, peerId);
+    const existing = this.lobbyState.participants.find(
+      (p) => p.clientId === clientId || p.peerId === peerId
+    );
+    const resolved = this.resolveAvailableSlot(packet.teamId, packet.driverIndex, clientId);
     if (existing) {
+      existing.clientId = clientId;
+      existing.peerId = peerId;
       existing.fullName = sanitizeFullName(packet.fullName, 'Guest');
       existing.shortCode = sanitizeShortCode(packet.shortCode, 'GST');
       existing.teamId = resolved.teamId;
@@ -156,6 +203,7 @@ export class HostAuthority {
         return;
       }
       this.lobbyState.participants.push({
+        clientId,
         peerId,
         isHost: false,
         fullName: sanitizeFullName(packet.fullName, 'Guest'),
@@ -171,35 +219,71 @@ export class HostAuthority {
     this.broadcastLobbyState();
   }
 
-  /** 피어 연결 해제 시 대기실 제거 또는 레이스 중 AI 인계를 처리한다. */
+  /**
+   * 피어 연결 해제 처리:
+   * - LOBBY에서는 즉시 대기실에서 제거
+   * - RACING 중에는 즉시 AI에 넘기지 않고 6초 유예 타이머만 시작(재연결 허용)
+   */
   public handlePeerLeave(peerId: string): void {
-    this.guestInputs.delete(peerId);
-    const racerId = this.peerToRacerId.get(peerId) ?? null;
-    this.peerToRacerId.delete(peerId);
+    const clientId =
+      this.peerToClientId.get(peerId) ??
+      this.lobbyState.participants.find((p) => p.peerId === peerId)?.clientId ??
+      peerId;
+    this.peerToClientId.delete(peerId);
 
-    const beforeLen = this.lobbyState.participants.length;
-    this.lobbyState.participants = this.lobbyState.participants.filter((p) => p.peerId !== peerId);
     if (this.lobbyState.status === 'RACING') {
-      this.onGuestDisconnectedInRace(peerId, racerId);
+      // 동일 clientId가 이미 새 peerId로 재연결되었으면 이전 peerId 종료는 무시
+      const activeParticipant = this.lobbyState.participants.find((p) => p.clientId === clientId);
+      if (activeParticipant && activeParticipant.peerId !== peerId) {
+        return;
+      }
+      if (this.clientToRacerId.has(clientId) && !this.disconnectedSinceMs.has(clientId)) {
+        this.disconnectedSinceMs.set(clientId, performance.now());
+      }
+      return;
     }
+
+    this.guestInputs.delete(clientId);
+    const beforeLen = this.lobbyState.participants.length;
+    this.lobbyState.participants = this.lobbyState.participants.filter(
+      (p) => p.clientId !== clientId && p.peerId !== peerId
+    );
     if (this.lobbyState.participants.length !== beforeLen) {
       this.broadcastLobbyState();
     }
   }
 
-  /** 게스트로부터 주행 입력 패킷을 수신해 버퍼에 저장한다. */
+  /** 게스트로부터 주행 입력 패킷을 수신해 clientId 버퍼에 저장한다. */
   public handleGuestInput(peerId: string, packet: GuestInputPacket): void {
-    const prev = this.guestInputs.get(peerId);
+    const clientId = packet.clientId || this.peerToClientId.get(peerId) || peerId;
+    this.peerToClientId.set(peerId, clientId);
+    this.disconnectedSinceMs.delete(clientId);
+
+    // 유예 기간 이후 AI로 전환됐더라도 입력이 다시 들어오면 즉시 플레이어 제어권 복구
+    if (this.convertedToAiClients.delete(clientId)) {
+      const rid = this.clientToRacerId.get(clientId);
+      if (rid) {
+        this.onGuestReconnectedInRace(clientId, rid);
+      }
+    }
+
+    const participant = this.lobbyState.participants.find((p) => p.clientId === clientId);
+    if (participant && participant.peerId !== peerId) {
+      participant.peerId = peerId;
+    }
+
+    const prev = this.guestInputs.get(clientId);
     if (prev && packet.seq < prev.seq) {
       // 오래된 패킷은 무시하되 원샷 버튼만 보존
       return;
     }
-    this.guestInputs.set(peerId, {
+    this.guestInputs.set(clientId, {
       seq: packet.seq,
       steer: Math.max(-1, Math.min(1, packet.steer)),
       throttle: Math.max(0, Math.min(1, packet.throttle)),
       brake: Math.max(0, Math.min(1, packet.brake)),
       autoGear: packet.autoGear,
+      drivingAssist: packet.drivingAssist ?? DEFAULT_DRIVING_ASSIST,
       pendingShiftUp: (prev?.pendingShiftUp ?? false) || packet.shiftUp,
       pendingShiftDown: (prev?.pendingShiftDown ?? false) || packet.shiftDown,
       pendingPitToggle: (prev?.pendingPitToggle ?? false) || packet.pitToggle,
@@ -214,8 +298,10 @@ export class HostAuthority {
    */
   public buildAndBroadcastRaceStart(): RaceStartPacket {
     this.lobbyState.status = 'RACING';
-    this.peerToRacerId.clear();
+    this.clientToRacerId.clear();
     this.guestInputs.clear();
+    this.disconnectedSinceMs.clear();
+    this.convertedToAiClients.clear();
     this.poseSeq = 0;
     this.metaSeq = 0;
     this.poseAccumSec = 0;
@@ -237,15 +323,16 @@ export class HostAuthority {
       }
       usedSlots.add(key);
 
-      const racerId = p.isHost ? 'player' : `remote_${p.peerId}`;
+      const racerId = p.isHost ? 'player' : `remote_${p.clientId}`;
       p.teamId = teamId;
       p.driverIndex = driverIndex;
       p.racerId = racerId;
       if (!p.isHost) {
-        this.peerToRacerId.set(p.peerId, racerId);
+        this.clientToRacerId.set(p.clientId, racerId);
       }
 
       assignments.push({
+        clientId: p.clientId,
         peerId: p.peerId,
         racerId,
         teamId,
@@ -292,6 +379,7 @@ export class HostAuthority {
       assignments,
       gridOrder,
     };
+    this.lastStartPacket = startPacket;
 
     this.client.sendRaceStart(startPacket);
     this.broadcastLobbyState();
@@ -302,13 +390,28 @@ export class HostAuthority {
   public consumeRemoteCommands(): ConsumedRemoteCommands {
     const inputs = new Map<string, ControlInput>();
     const autoGearOverrides = new Map<string, boolean>();
+    const drivingAssists = new Map<string, DrivingAssistLevel>();
     const pitToggles: string[] = [];
     const nextCompounds: Array<{ racerId: string; compound: TireCompound }> = [];
     const resets: string[] = [];
     const now = performance.now();
 
-    for (const [peerId, racerId] of this.peerToRacerId.entries()) {
-      const buf = this.guestInputs.get(peerId);
+    for (const [clientId, racerId] of this.clientToRacerId.entries()) {
+      const disconnAt = this.disconnectedSinceMs.get(clientId);
+      if (
+        disconnAt !== undefined &&
+        now - disconnAt >= DISCONNECT_AI_GRACE_MS &&
+        !this.convertedToAiClients.has(clientId)
+      ) {
+        this.convertedToAiClients.add(clientId);
+        this.onGuestDisconnectedInRace(clientId, racerId);
+      }
+
+      if (this.convertedToAiClients.has(clientId)) {
+        continue;
+      }
+
+      const buf = this.guestInputs.get(clientId);
       // 1.5초 이상 입력이 끊기면 안전하게 중립(코스팅) 처리
       const stale = !buf || now - buf.lastReceivedMs > 1500;
       const steer = stale ? 0 : buf.steer;
@@ -334,6 +437,7 @@ export class HostAuthority {
 
       if (buf) {
         autoGearOverrides.set(racerId, buf.autoGear);
+        drivingAssists.set(racerId, buf.drivingAssist);
         if (buf.pendingPitToggle) {
           pitToggles.push(racerId);
           buf.pendingPitToggle = false;
@@ -351,28 +455,30 @@ export class HostAuthority {
       }
     }
 
-    return { inputs, autoGearOverrides, pitToggles, nextCompounds, resets };
+    return { inputs, autoGearOverrides, drivingAssists, pitToggles, nextCompounds, resets };
   }
 
   /**
-   * 방장 고정 틱 이후 호출되어 20Hz 포즈 스냅샷, 5Hz 레이스 메타, 즉시 SFX 이벤트를 브로드캐스트한다.
+   * 방장 고정 틱 이후 호출되어 고정 불변 슬롯 순서(racersInFixedSlotOrder) 기준
+   * 20Hz 포즈 스냅샷, 5Hz(GRID_LIGHTS 중 10Hz) 레이스 메타, 즉시 SFX 이벤트를 브로드캐스트한다.
    */
   public broadcastSimulationTick(
     dt: number,
     snapshot: SessionSnapshot,
+    racersInFixedSlotOrder: readonly RaceRacer[],
     sfxEvents: readonly RaceSfxEvent[],
     forceMeta = false
   ): void {
-    if (this.peerToRacerId.size === 0) return;
+    if (this.clientToRacerId.size === 0) return;
 
     this.poseAccumSec += dt;
     this.metaAccumSec += dt;
 
-    // 1) 20Hz(50ms) 바이너리 차량 포즈 브로드캐스트
+    // 1) 20Hz(50ms) 바이너리 차량 포즈 브로드캐스트 — 반드시 고정 불변 슬롯 순서 사용
     if (this.poseAccumSec >= 0.05) {
       this.poseAccumSec = 0;
       this.poseSeq++;
-      const cars: DecodedCarPose[] = snapshot.racers.map((r) => {
+      const cars: DecodedCarPose[] = racersInFixedSlotOrder.map((r) => {
         const st = r.physics.state;
         return {
           x: st.x,
@@ -386,10 +492,12 @@ export class HostAuthority {
           wheelSpinAngle: st.wheelSpinAngle,
           speedMps: st.speedMps,
           rpm: st.rpm,
+          trackProgressT: st.trackProgressT,
           gear: st.gear,
           drsActive: st.drsActive,
           retired: st.retired,
           finished: st.finished,
+          throttle: st.throttle,
           brake: st.brake,
           frontWingDamage: st.frontWingDamage,
           tireCompound: st.tireCompound,
@@ -398,8 +506,9 @@ export class HostAuthority {
       this.client.sendPoseSnapshot(this.poseSeq, performance.now(), cars);
     }
 
-    // 2) 5Hz(200ms) 또는 상태 변경 시 레이스 메타 브로드캐스트
-    if (forceMeta || this.metaAccumSec >= 0.2) {
+    // 2) GRID_LIGHTS 중 10Hz(100ms), 일반 레이스 5Hz(200ms) 또는 상태 변경 시 메타 브로드캐스트
+    const metaInterval = snapshot.phase === 'GRID_LIGHTS' ? 0.1 : 0.2;
+    if (forceMeta || this.metaAccumSec >= metaInterval) {
       this.metaAccumSec = 0;
       this.metaSeq++;
       const racersMeta: NetRacerMeta[] = snapshot.racers.map((r) => ({
@@ -430,9 +539,10 @@ export class HostAuthority {
         weather: snapshot.weather,
         racers: racersMeta,
         teamPitCrewStates: snapshot.teamPitCrewStates,
-        podiumEntries: snapshot.phase === 'PODIUM' || snapshot.phase === 'RACE_RESULTS'
-          ? snapshot.podiumEntries
-          : [],
+        podiumEntries:
+          snapshot.phase === 'PODIUM' || snapshot.phase === 'RACE_RESULTS'
+            ? snapshot.podiumEntries
+            : [],
       };
       this.client.sendRaceMeta(meta);
     }
@@ -448,8 +558,11 @@ export class HostAuthority {
   /** 레이스 종료 후 대기실 상태로 복귀한다. */
   public returnToRoomLobby(reason = '방장이 대기실로 돌아갔습니다.'): void {
     this.lobbyState.status = 'LOBBY';
-    this.peerToRacerId.clear();
+    this.clientToRacerId.clear();
     this.guestInputs.clear();
+    this.disconnectedSinceMs.clear();
+    this.convertedToAiClients.clear();
+    this.lastStartPacket = null;
     for (const p of this.lobbyState.participants) {
       p.racerId = null;
     }
@@ -479,11 +592,11 @@ export class HostAuthority {
   private resolveAvailableSlot(
     preferredTeamId: string,
     preferredDriverIndex: 0 | 1,
-    selfPeerId: string
+    selfClientId: string
   ): { teamId: string; driverIndex: 0 | 1 } {
     const used = new Set<string>();
     for (const p of this.lobbyState.participants) {
-      if (p.peerId === selfPeerId) continue;
+      if (p.clientId === selfClientId) continue;
       used.add(`${p.teamId}_${p.driverIndex}`);
     }
     const validTeam = this.teams.some((t) => t.id === preferredTeamId)

@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import type { AiDifficulty } from './ai/AiDriver';
 import { AudioEngine } from './audio/AudioEngine';
 import { GameLoop } from './core/GameLoop';
-import { loadDrivingAssist } from './input/DrivingAssistConfig';
+import { loadDrivingAssist, type DrivingAssistLevel } from './input/DrivingAssistConfig';
 import { loadGamepadSettings } from './input/GamepadConfig';
 import { GamepadHaptics } from './input/GamepadHaptics';
 import { GamepadMenuNavigator } from './input/GamepadMenuNavigator';
@@ -12,9 +12,11 @@ import { loadKeyBindings } from './input/KeyBindings';
 import { GuestInterpolator } from './net/GuestInterpolator';
 import { HostAuthority } from './net/HostAuthority';
 import {
+  generateClientId,
   generateRoomCode,
   type NetRole,
   type PlayerProfile,
+  type RaceMetaSnapshot,
   type RaceStartPacket,
   type RoomLobbyState,
   type RoomRaceSettings,
@@ -670,6 +672,8 @@ async function bootstrap(): Promise<void> {
   };
 
   // ===== 멀티플레이 커스텀 룸 상태 및 제어 =====
+  const localClientId = generateClientId();
+  let currentDrivingAssist: DrivingAssistLevel = initialDrivingAssist;
   let netRole: NetRole = 'solo';
   let roomClient: RoomClient | null = null;
   let hostAuthority: HostAuthority | null = null;
@@ -686,6 +690,8 @@ async function bootstrap(): Promise<void> {
   let hostPendingBroadcastDt = 0;
   let hostForceMetaBroadcast = false;
   let guestHelloRetryTimer: number | null = null;
+  let isRaceReadyForGuest = false;
+  let pendingGuestMeta: RaceMetaSnapshot | null = null;
 
   const stopGuestHelloRetry = (): void => {
     if (guestHelloRetryTimer !== null) {
@@ -708,6 +714,8 @@ async function bootstrap(): Promise<void> {
     netRole = 'solo';
     guestHostPeerId = '';
     guestReady = false;
+    isRaceReadyForGuest = false;
+    pendingGuestMeta = null;
     guestInterpolator.reset();
     latestLobbyState = null;
     guestPendingPitToggle = false;
@@ -722,6 +730,7 @@ async function bootstrap(): Promise<void> {
   ): Promise<void> => {
     if (isStartingSession) return;
     isStartingSession = true;
+    isRaceReadyForGuest = false;
     try {
       stopGuestHelloRetry();
       const ok = await ensureTrackLoaded(packet.settings.trackId);
@@ -743,11 +752,20 @@ async function bootstrap(): Promise<void> {
 
       const selfPeerId = roomClient?.getSelfPeerId() ?? '';
       const selfAssign = isGuest
-        ? packet.assignments.find((a) => a.peerId === selfPeerId) ?? packet.assignments[0]
+        ? packet.assignments.find((a) => a.clientId === localClientId) ??
+          packet.assignments.find((a) => a.peerId === selfPeerId) ??
+          packet.assignments[0]
         : packet.assignments.find((a) => a.isHost) ?? packet.assignments[0];
       const localRacerId = selfAssign?.racerId ?? 'player';
 
       raceManager.startMultiplayerRace(packet, localRacerId, isGuest);
+      if (isGuest) {
+        isRaceReadyForGuest = true;
+        if (pendingGuestMeta) {
+          raceManager.applyGuestRaceMeta(pendingGuestMeta);
+          pendingGuestMeta = null;
+        }
+      }
       applyRacingLineForTeam(raceManager.player.team);
       syncCarPoolToRacers();
       trackVisuals.setGantryLights(0);
@@ -777,7 +795,7 @@ async function bootstrap(): Promise<void> {
     await leaveMultiplayerRoom(false);
     const code = generateRoomCode();
     netRole = 'host';
-    lobbyController.renderMultiRoomState('host', code, null, '', '방 생성 중...');
+    lobbyController.renderMultiRoomState('host', code, null, localClientId, '방 생성 중...');
 
     const client = new RoomClient(code, {
       onPeerJoin: (peerId) => {
@@ -804,6 +822,7 @@ async function bootstrap(): Promise<void> {
       hostAuthority = new HostAuthority(
         client,
         selfPeerId,
+        localClientId,
         teamsData.teams,
         profile,
         settings,
@@ -814,14 +833,17 @@ async function bootstrap(): Promise<void> {
             'host',
             code,
             state,
-            selfPeerId,
+            localClientId,
             guestCount > 0 ? `게스트 ${guestCount}명 연결됨` : '친구 초대 대기 중'
           );
         },
-        (_peerId, racerId) => {
+        (_clientId, racerId) => {
           if (racerId) {
             raceManager.convertRemotePlayerToAi(racerId);
           }
+        },
+        (_clientId, racerId) => {
+          raceManager.restoreRemotePlayerFromAi(racerId);
         }
       );
       latestLobbyState = hostAuthority.getLobbyState();
@@ -829,7 +851,7 @@ async function bootstrap(): Promise<void> {
         'host',
         code,
         latestLobbyState,
-        selfPeerId,
+        localClientId,
         '친구 초대 대기 중'
       );
       lobbyController.showToast(`방 생성 완료! 코드: ${code}`);
@@ -847,13 +869,16 @@ async function bootstrap(): Promise<void> {
     netRole = 'guest';
     guestReady = false;
     guestHostPeerId = '';
-    lobbyController.renderMultiRoomState('guest', roomCode, null, '', '방장 찾는 중...');
+    isRaceReadyForGuest = false;
+    pendingGuestMeta = null;
+    lobbyController.renderMultiRoomState('guest', roomCode, null, localClientId, '방장 찾는 중...');
 
     const sendHello = (): void => {
       if (!roomClient || netRole !== 'guest') return;
       const latestProfile = lobbyController.getMultiProfile();
       roomClient.sendGuestHello(
         {
+          clientId: localClientId,
           fullName: latestProfile.fullName,
           shortCode: latestProfile.shortCode,
           teamId: latestProfile.teamId,
@@ -883,22 +908,31 @@ async function bootstrap(): Promise<void> {
         guestHostPeerId = state.hostPeerId || fromPeerId;
         latestLobbyState = state;
         stopGuestHelloRetry();
-        lobbyController.renderMultiRoomState(
-          'guest',
-          state.roomCode,
-          state,
-          client.getSelfPeerId(),
-          state.status === 'RACING' ? '레이스 진행 중' : '방장 연결됨'
-        );
+        if (lobbyController.getScreenMode() !== 'race') {
+          lobbyController.renderMultiRoomState(
+            'guest',
+            state.roomCode,
+            state,
+            localClientId,
+            state.status === 'RACING' ? '레이스 진행 중' : '방장 연결됨'
+          );
+        }
       },
       onRaceStart: (packet, fromPeerId) => {
         if (!guestHostPeerId) guestHostPeerId = fromPeerId;
+        if (lobbyController.getScreenMode() === 'race' && isRaceReadyForGuest) {
+          return;
+        }
         void enterMultiplayerRace(packet, true);
       },
       onPoseSnapshot: (snap) => {
         guestInterpolator.pushSnapshot(snap);
       },
       onRaceMeta: (meta) => {
+        if (!isRaceReadyForGuest) {
+          pendingGuestMeta = meta;
+          return;
+        }
         raceManager.applyGuestRaceMeta(meta);
       },
       onRaceEvent: (ev) => {
@@ -1130,6 +1164,7 @@ async function bootstrap(): Promise<void> {
         haptics.setSettings(nextSettings);
       },
       onDrivingAssistChanged: (level) => {
+        currentDrivingAssist = level;
         inputManager.setDrivingAssist(level);
         raceManager.setDrivingAssist(level);
       },
@@ -1231,6 +1266,7 @@ async function bootstrap(): Promise<void> {
       } else if (netRole === 'guest' && roomClient) {
         roomClient.sendGuestHello(
           {
+            clientId: localClientId,
             fullName: profile.fullName,
             shortCode: profile.shortCode,
             teamId: profile.teamId,
@@ -1253,6 +1289,7 @@ async function bootstrap(): Promise<void> {
         const profile = lobbyController.getMultiProfile();
         roomClient.sendGuestHello(
           {
+            clientId: localClientId,
             fullName: profile.fullName,
             shortCode: profile.shortCode,
             teamId: profile.teamId,
@@ -1383,6 +1420,7 @@ async function bootstrap(): Promise<void> {
   let menuOrbitAngle = 0.65;
   let garageCameraElapsed = 0;
   let prevSessionPhase = raceManager.phase;
+  let prevLightsCount = raceManager.lightsCount;
 
   // 로비·메뉴·일시정지 상태에서 테스트 시퀀스가 실행 중이면 중단하지 않고 재생을 이어간다.
   const stepIdleHaptics = (dt: number): void => {
@@ -1543,6 +1581,7 @@ async function bootstrap(): Promise<void> {
           guestInputSeq++;
           roomClient.sendGuestInput(
             {
+              clientId: localClientId,
               seq: guestInputSeq,
               steer: input.steer,
               throttle: input.throttle,
@@ -1550,6 +1589,7 @@ async function bootstrap(): Promise<void> {
               shiftUp: input.shiftUpPressed,
               shiftDown: input.shiftDownPressed,
               autoGear: guestAutoGear,
+              drivingAssist: currentDrivingAssist,
               pitToggle: guestPendingPitToggle,
               nextCompound: guestPendingNextCompound,
               resetPressed: guestPendingReset,
@@ -1561,10 +1601,13 @@ async function bootstrap(): Promise<void> {
           guestPendingReset = false;
         }
       } else if (netRole === 'host' && hostAuthority) {
-        // 방장: 원격 게스트 입력과 피트/리셋 명령을 반영해 22대 권위 시뮬레이션 실행
+        // 방장: 원격 게스트 입력과 피트/리셋/주행보조 명령을 반영해 22대 권위 시뮬레이션 실행
         const remote = hostAuthority.consumeRemoteCommands();
         for (const [racerId, autoG] of remote.autoGearOverrides.entries()) {
           raceManager.applyRemoteAutoGear(racerId, autoG);
+        }
+        for (const [racerId, assist] of remote.drivingAssists.entries()) {
+          raceManager.applyRemoteDrivingAssist(racerId, assist);
         }
         for (const racerId of remote.pitToggles) {
           raceManager.applyRemotePitToggle(racerId);
@@ -1581,6 +1624,12 @@ async function bootstrap(): Promise<void> {
         raceManager.step(dt, input);
       }
 
+      if (raceManager.lightsCount !== prevLightsCount) {
+        if (netRole === 'host') {
+          hostForceMetaBroadcast = true;
+        }
+        prevLightsCount = raceManager.lightsCount;
+      }
       if (raceManager.phase !== prevSessionPhase) {
         if (raceManager.phase === 'POST_RACE_SPECTATE') {
           audioEngine.stopRadioVoice();
@@ -1620,6 +1669,7 @@ async function bootstrap(): Promise<void> {
           hostAuthority.broadcastSimulationTick(
             hostPendingBroadcastDt,
             snapshot,
+            raceManager.getRacersInNetSlotOrder(),
             snapshot.sfxEvents,
             hostForceMetaBroadcast
           );

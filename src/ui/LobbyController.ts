@@ -1102,7 +1102,7 @@ export class LobbyController {
     role: NetRole,
     roomCode: string,
     lobbyState: RoomLobbyState | null,
-    selfPeerId: string,
+    selfId: string,
     statusText: string
   ): void {
     this.multiRole = role;
@@ -1139,9 +1139,10 @@ export class LobbyController {
     // 참가자 목록 렌더링 (풀네임 + 3자리 요약 코드 + 팀/타이어/핑/준비)
     this.multiParticipantsList.innerHTML = '';
     for (const p of participants) {
+      const isSelf = p.clientId === selfId || p.peerId === selfId;
       const team = this.teams.find((t) => t.id === p.teamId) ?? this.teams[0];
       const row = document.createElement('div');
-      row.className = `multi-participant-row${p.peerId === selfPeerId ? ' is-self' : ''}`;
+      row.className = `multi-participant-row${isSelf ? ' is-self' : ''}`;
 
       const left = document.createElement('div');
       left.className = 'multi-p-left';
@@ -1159,7 +1160,7 @@ export class LobbyController {
 
       const fullEl = document.createElement('span');
       fullEl.className = 'multi-p-fullname';
-      fullEl.textContent = p.fullName + (p.peerId === selfPeerId ? ' (나)' : '');
+      fullEl.textContent = p.fullName + (isSelf ? ' (나)' : '');
 
       const teamEl = document.createElement('span');
       teamEl.className = 'multi-p-team';

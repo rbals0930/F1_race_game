@@ -16,6 +16,16 @@ function lerpAngle(a: number, b: number, t: number): number {
   return a + diff * t;
 }
 
+function lerpWrap01(a: number, b: number, t: number): number {
+  let diff = b - a;
+  if (diff > 0.5) diff -= 1;
+  if (diff < -0.5) diff += 1;
+  let val = a + diff * t;
+  if (val < 0) val += 1;
+  if (val >= 1) val -= 1;
+  return val;
+}
+
 /**
  * 게스트(Guest) 전용 22대 포즈 보간기.
  * 20Hz(50ms)로 도착하는 방장 스냅샷을 약 85ms 보간 버퍼로 부드럽게 연결해
@@ -107,10 +117,12 @@ export class GuestInterpolator {
         wheelSpinAngle: lerpAngle(a.wheelSpinAngle, b.wheelSpinAngle, clampedT),
         speedMps: lerp(a.speedMps, b.speedMps, clampedT),
         rpm: lerp(a.rpm, b.rpm, clampedT),
+        trackProgressT: lerpWrap01(a.trackProgressT, b.trackProgressT, clampedT),
         gear: b.gear,
         drsActive: b.drsActive,
         retired: b.retired,
         finished: b.finished,
+        throttle: lerp(a.throttle, b.throttle, clampedT),
         brake: lerp(a.brake, b.brake, clampedT),
         frontWingDamage: b.frontWingDamage,
         tireCompound: b.tireCompound,
