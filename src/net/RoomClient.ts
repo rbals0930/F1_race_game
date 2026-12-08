@@ -46,6 +46,9 @@ export class RoomClient {
   private sendPoseFn: ((data: Uint8Array, target?: string) => Promise<void>) | null = null;
   private sendMetaFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
   private sendEventFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
+  /** 혼잡 시 오래된 포즈를 버리고 최신 1프레임만 대기시키기 위한 백프레셔 상태 */
+  private poseSendInFlight = false;
+  private pendingPoseFrame: { bytes: Uint8Array; target?: string } | null = null;
 
   constructor(roomCode: string, handlers: RoomClientHandlers) {
     this.roomCode = normalizeRoomCode(roomCode);
@@ -190,7 +193,27 @@ export class RoomClient {
     if (this.closed || !this.sendPoseFn) return;
     const f32 = encodePoseSnapshot(seq, serverTimeMs, cars);
     const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
-    void this.sendPoseFn(bytes, targetPeerId).catch(() => {});
+    if (this.poseSendInFlight) {
+      // 이전 포즈 전송이 아직 진행 중이면 오래된 중간 포즈는 덮어써 큐 누적을 방지
+      this.pendingPoseFrame = { bytes, target: targetPeerId };
+      return;
+    }
+    this.dispatchPoseFrame(bytes, targetPeerId);
+  }
+
+  private dispatchPoseFrame(bytes: Uint8Array, targetPeerId?: string): void {
+    if (this.closed || !this.sendPoseFn) return;
+    this.poseSendInFlight = true;
+    void this.sendPoseFn(bytes, targetPeerId)
+      .catch(() => {})
+      .finally(() => {
+        this.poseSendInFlight = false;
+        const queued = this.pendingPoseFrame;
+        this.pendingPoseFrame = null;
+        if (queued && !this.closed) {
+          this.dispatchPoseFrame(queued.bytes, queued.target);
+        }
+      });
   }
 
   public sendRaceMeta(meta: RaceMetaSnapshot, targetPeerId?: string): void {
@@ -206,6 +229,8 @@ export class RoomClient {
   public async leave(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.poseSendInFlight = false;
+    this.pendingPoseFrame = null;
     for (const unsub of this.unsubscribers) {
       try {
         unsub();

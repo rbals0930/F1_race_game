@@ -677,11 +677,14 @@ async function bootstrap(): Promise<void> {
   let netRole: NetRole = 'solo';
   let roomClient: RoomClient | null = null;
   let hostAuthority: HostAuthority | null = null;
-  const guestInterpolator = new GuestInterpolator(85);
+  const guestInterpolator = new GuestInterpolator(65);
   let guestHostPeerId = '';
   let guestReady = false;
   let guestInputSeq = 0;
   let guestInputAccumSec = 0;
+  let guestLastSentSteer = 0;
+  let guestLastSentThrottle = 0;
+  let guestLastSentBrake = 0;
   let guestPendingPitToggle = false;
   let guestPendingPitRequested: boolean | null = null;
   let guestPitSyncHoldSec = 0;
@@ -722,6 +725,10 @@ async function bootstrap(): Promise<void> {
     hud?.setMultiplayerRole('solo');
     guestHostPeerId = '';
     guestReady = false;
+    guestInputAccumSec = 0;
+    guestLastSentSteer = 0;
+    guestLastSentThrottle = 0;
+    guestLastSentBrake = 0;
     isRaceReadyForGuest = false;
     pendingGuestMeta = null;
     guestInterpolator.reset();
@@ -759,6 +766,9 @@ async function bootstrap(): Promise<void> {
       guestInterpolator.reset();
       guestInputSeq = 0;
       guestInputAccumSec = 0;
+      guestLastSentSteer = 0;
+      guestLastSentThrottle = 0;
+      guestLastSentBrake = 0;
       guestPendingPitToggle = false;
       guestPendingPitRequested = null;
       guestPitSyncHoldSec = 0;
@@ -929,7 +939,10 @@ async function bootstrap(): Promise<void> {
     await leaveMultiplayerRoom(false);
     netRole = 'guest';
     hud.setMultiplayerRole('guest');
-    guestReady = false;
+    guestInputAccumSec = 0;
+    guestLastSentSteer = 0;
+    guestLastSentThrottle = 0;
+    guestLastSentBrake = 0;
     guestHostPeerId = '';
     isRaceReadyForGuest = false;
     pendingGuestMeta = null;
@@ -1777,8 +1790,12 @@ async function bootstrap(): Promise<void> {
           guestPendingNextCompound = autoPit.nextCompound;
           guestPitSyncHoldSec = 0.45;
         }
-        // 게스트: 30Hz(약 33ms) 주기로 조작 입력 패킷을 방장에게 전송
+        // 게스트: 조향/페달 급변 시 50Hz(20ms), 일반 주행 시 30Hz(33ms)로 조작 입력 전송
         guestInputAccumSec += dt;
+        const axisDelta =
+          Math.abs(input.steer - guestLastSentSteer) > 0.04 ||
+          Math.abs(input.throttle - guestLastSentThrottle) > 0.04 ||
+          Math.abs(input.brake - guestLastSentBrake) > 0.04;
         const hasInstantCmd =
           input.shiftUpPressed ||
           input.shiftDownPressed ||
@@ -1792,9 +1809,13 @@ async function bootstrap(): Promise<void> {
           guestPendingQualiTireSetId !== null ||
           guestPendingQualiSkipVoteToggle ||
           guestPendingRestartVote !== null;
-        if (roomClient && (guestInputAccumSec >= 0.033 || hasInstantCmd)) {
+        const minInterval = axisDelta ? 0.02 : 0.033;
+        if (roomClient && (guestInputAccumSec >= minInterval || hasInstantCmd)) {
           guestInputAccumSec = 0;
           guestInputSeq++;
+          guestLastSentSteer = input.steer;
+          guestLastSentThrottle = input.throttle;
+          guestLastSentBrake = input.brake;
           roomClient.sendGuestInput(
             {
               clientId: localClientId,

@@ -85,6 +85,8 @@ export class HostAuthority {
   private metaSeq = 0;
   private poseAccumSec = 0;
   private metaAccumSec = 0;
+  private poseEpochMs = performance.now();
+  private lastSentWeekendTiresKey = new Map<string, string>();
   private pingTimer: number | null = null;
   private activeRestartVote: {
     initiatorCode: string;
@@ -433,6 +435,8 @@ export class HostAuthority {
     this.metaSeq = 0;
     this.poseAccumSec = 0;
     this.metaAccumSec = 0;
+    this.poseEpochMs = performance.now();
+    this.lastSentWeekendTiresKey.clear();
     this.startIdSeq++;
 
     // 1. 참가자 슬롯 확정 (중복 방지 재검증)
@@ -637,9 +641,10 @@ export class HostAuthority {
     this.poseAccumSec += dt;
     this.metaAccumSec += dt;
 
-    // 1) 20Hz(50ms) 바이너리 차량 포즈 브로드캐스트 — 반드시 고정 불변 슬롯 순서 사용
-    if (this.poseAccumSec >= 0.05) {
-      this.poseAccumSec = 0;
+    // 1) 30Hz(33.3ms) 바이너리 차량 포즈 브로드캐스트 — 상대 시각(poseEpochMs) 전송으로 Float32 정밀도 유지
+    const POSE_INTERVAL_SEC = 1 / 30;
+    if (this.poseAccumSec >= POSE_INTERVAL_SEC) {
+      this.poseAccumSec = Math.min(POSE_INTERVAL_SEC, this.poseAccumSec - POSE_INTERVAL_SEC);
       this.poseSeq++;
       const cars: DecodedCarPose[] = racersInFixedSlotOrder.map((r) => {
         const st = r.physics.state;
@@ -666,109 +671,167 @@ export class HostAuthority {
           tireCompound: st.tireCompound,
         };
       });
-      this.client.sendPoseSnapshot(this.poseSeq, performance.now(), cars);
+      this.client.sendPoseSnapshot(this.poseSeq, performance.now() - this.poseEpochMs, cars);
     }
 
-    // 2) GRID_LIGHTS / QUALI_RESULTS / 재시작 투표 중 150ms, 일반 레이스 200ms 또는 상태 변경 시 메타 브로드캐스트
+    // 2) 경량 메타 브로드캐스트 (항상 16KB WebRTC 인라인 단일 프레임 이내로 유지)
     const restartVote = this.getRestartVoteSnapshot();
-    const metaInterval =
-      snapshot.phase === 'GRID_LIGHTS' ||
-      snapshot.phase === 'QUALI_RESULTS' ||
-      restartVote !== null
+    const anyRemoteQteActive = snapshot.racers.some(
+      (r) => (r.isRemotePlayer || (!r.isPlayer && !r.id.startsWith('ai_'))) && r.pit.qte.active
+    );
+    const metaInterval = anyRemoteQteActive
+      ? 0.1
+      : snapshot.phase === 'GRID_LIGHTS' || snapshot.phase === 'QUALI_RESULTS' || restartVote !== null
         ? 0.15
-        : 0.2;
+        : 0.25;
     if (forceMeta || this.metaAccumSec >= metaInterval) {
       this.metaAccumSec = 0;
       this.metaSeq++;
+      const r2 = (n: number): number => Math.round(n * 100) / 100;
+      const r3 = (n: number): number => Math.round(n * 1000) / 1000;
+      const inQuali = snapshot.phase === 'QUALIFYING';
       const racersMeta: NetRacerMeta[] = snapshot.racers.map((r) => {
         const st = r.physics.state;
         const rq = extras?.remoteQualiStates.get(r.id);
         const js = extras?.remoteJumpStarts.get(r.id);
         const isRemoteHuman = r.isRemotePlayer || (!r.isPlayer && !r.id.startsWith('ai_'));
-        return {
+        const entry: NetRacerMeta = {
           id: r.id,
           position: r.position,
           lap: st.lap,
-          gapToLeaderSec: r.gapToLeaderSec,
-          intervalSec: r.intervalSec,
-          tireLife: st.tireLife,
+          tireLife: r3(st.tireLife),
           tireCompound: st.tireCompound,
-          frontWingDamage: st.frontWingDamage,
-          chassisDamage: st.chassisDamage,
-          penaltySeconds: st.penaltySeconds,
-          retired: st.retired,
-          finished: st.finished,
-          pitStage: r.pit.stage,
-          pitRequested: r.pit.requested,
-          nextCompound: r.pit.nextCompound,
-          jackLiftM: r.pit.jackLiftM,
-          wheelDetachM: r.pit.wheelDetachM,
-          pitStopsCompleted: r.pit.pitStopsCompleted,
-          mandatoryPitLap: r.pit.mandatoryPitLap,
-          serviceTimer: r.pit.serviceTimer,
-          serviceDuration: r.pit.serviceDuration,
-          preWorkDuration: r.pit.preWorkDuration,
-          unscheduled: r.pit.unscheduled,
-          servedPenaltySec: r.pit.servedPenaltySec,
-          aquaplaning: st.aquaplaning,
-          tireDirt: st.tireDirt,
-          dirtyAir: st.dirtyAir,
-          qualiTimeSec: r.qualiTimeSec,
-          qualiEliminatedRound: r.qualiEliminatedRound,
-          gridPosition: r.gridPosition,
-          bestLapTime: st.bestLapTime,
-          qualiSubPhase: rq?.subPhase ?? (r.isPlayer ? snapshot.qualiState.subPhase : 'ON_TRACK'),
-          qualiRunStage: rq?.runStage ?? r.qualiRunStage ?? 'FLYING_LAP',
-          qualiOnTrack: rq?.qualiOnTrack ?? Boolean(r.qualiOnTrack),
-          qualiInPitExit: rq?.qualiInPitExit ?? Boolean(r.qualiInPitExit),
-          garageExitProgress: rq?.garageExitProgress ?? 0,
-          garageReturnProgress: rq?.garageReturnProgress ?? 0,
-          fittedTireSetId: rq?.fittedTireSetId ?? null,
-          currentLapTime: st.currentLapTime,
-          lastLapTime: st.lastLapTime,
-          sectorTimes: [...st.sectorTimes] as [number | null, number | null, number | null],
-          lastCompletedSectors: [...st.lastCompletedSectors] as [
-            number | null,
-            number | null,
-            number | null,
-          ],
-          trackLimitWarnings: st.trackLimitWarnings,
-          currentLapInvalid: st.currentLapInvalid,
-          surface: st.surface,
-          slipRatio: st.slipRatio,
-          kerbIntensity: st.kerbIntensity,
-          blueFlag: extras?.remoteBlueFlags.get(r.id) ?? false,
-          jumpStartTriggered: js?.triggered ?? false,
-          jumpStartPenaltySec: js?.penaltySec ?? 0,
-          slowdownRemainingSec: extras?.remoteSlowdowns.get(r.id) ?? 0,
-          qte: isRemoteHuman ? { ...r.pit.qte, sequence: [...r.pit.qte.sequence] } : undefined,
-          weekendTires: isRemoteHuman ? extras?.remoteWeekendTires.get(r.id) : undefined,
         };
+        if (r.gapToLeaderSec > 0) entry.gapToLeaderSec = r3(r.gapToLeaderSec);
+        if (r.intervalSec > 0) entry.intervalSec = r3(r.intervalSec);
+        if (st.penaltySeconds > 0) entry.penaltySeconds = r2(st.penaltySeconds);
+        if (st.retired) entry.retired = true;
+        if (st.finished) entry.finished = true;
+        if (r.pit.stage !== 'NONE') entry.pitStage = r.pit.stage;
+        if (r.pit.pitStopsCompleted > 0) entry.pitStopsCompleted = r.pit.pitStopsCompleted;
+        if (r.qualiTimeSec !== null) entry.qualiTimeSec = r3(r.qualiTimeSec);
+        if (r.qualiEliminatedRound > 0) entry.qualiEliminatedRound = r.qualiEliminatedRound;
+        if (r.gridPosition !== r.position) entry.gridPosition = r.gridPosition;
+        if (st.bestLapTime !== null) entry.bestLapTime = r3(st.bestLapTime);
+        if (st.frontWingDamage > 0.005) entry.frontWingDamage = r3(st.frontWingDamage);
+        if (st.chassisDamage > 0.005) entry.chassisDamage = r3(st.chassisDamage);
+
+        if (isRemoteHuman || r.pit.stage !== 'NONE' || r.pit.requested) {
+          if (r.pit.requested) entry.pitRequested = true;
+          entry.nextCompound = r.pit.nextCompound;
+          if (r.pit.stage !== 'NONE') {
+            if (r.pit.jackLiftM > 0.001) entry.jackLiftM = r3(r.pit.jackLiftM);
+            if (r.pit.wheelDetachM > 0.001) entry.wheelDetachM = r3(r.pit.wheelDetachM);
+            entry.serviceTimer = r2(r.pit.serviceTimer);
+            entry.serviceDuration = r2(r.pit.serviceDuration);
+            if (r.pit.preWorkDuration > 0) entry.preWorkDuration = r2(r.pit.preWorkDuration);
+            if (r.pit.unscheduled) entry.unscheduled = true;
+            if (r.pit.servedPenaltySec > 0) entry.servedPenaltySec = r2(r.pit.servedPenaltySec);
+          }
+        }
+        if (inQuali) {
+          const onTrk = rq?.qualiOnTrack ?? Boolean(r.qualiOnTrack);
+          const inExit = rq?.qualiInPitExit ?? Boolean(r.qualiInPitExit);
+          const rStage = rq?.runStage ?? r.qualiRunStage ?? 'FLYING_LAP';
+          if (onTrk) entry.qualiOnTrack = true;
+          if (inExit) entry.qualiInPitExit = true;
+          if (rStage !== 'GARAGE') entry.qualiRunStage = rStage;
+        }
+        if (isRemoteHuman) {
+          entry.mandatoryPitLap = r.pit.mandatoryPitLap;
+          entry.aquaplaning = r3(st.aquaplaning);
+          entry.tireDirt = r3(st.tireDirt);
+          entry.dirtyAir = r3(st.dirtyAir);
+          entry.qualiSubPhase = rq?.subPhase ?? 'GARAGE';
+          entry.garageExitProgress = r3(rq?.garageExitProgress ?? 0);
+          entry.garageReturnProgress = r3(rq?.garageReturnProgress ?? 0);
+          entry.fittedTireSetId = rq?.fittedTireSetId ?? null;
+          entry.currentLapTime = r3(st.currentLapTime);
+          entry.lastLapTime = st.lastLapTime !== null ? r3(st.lastLapTime) : null;
+          entry.sectorTimes = st.sectorTimes.map((v) => (v !== null ? r3(v) : null)) as [
+            number | null,
+            number | null,
+            number | null,
+          ];
+          entry.lastCompletedSectors = st.lastCompletedSectors.map((v) =>
+            v !== null ? r3(v) : null
+          ) as [number | null, number | null, number | null];
+          entry.trackLimitWarnings = st.trackLimitWarnings;
+          entry.currentLapInvalid = st.currentLapInvalid;
+          entry.surface = st.surface;
+          entry.slipRatio = r3(st.slipRatio);
+          entry.kerbIntensity = r3(st.kerbIntensity);
+          entry.blueFlag = extras?.remoteBlueFlags.get(r.id) ?? false;
+          entry.jumpStartTriggered = js?.triggered ?? false;
+          entry.jumpStartPenaltySec = js?.penaltySec ?? 0;
+          entry.slowdownRemainingSec = r2(extras?.remoteSlowdowns.get(r.id) ?? 0);
+          if (r.pit.qte.active) {
+            entry.qte = { ...r.pit.qte, sequence: [...r.pit.qte.sequence] };
+          }
+          const sets = extras?.remoteWeekendTires.get(r.id);
+          if (sets) {
+            const tireKey = sets
+              .map((s) => `${s.id}:${s.fitted ? 1 : 0}:${s.used ? 1 : 0}:${Math.round(s.life * 100)}:${s.lapsRun}`)
+              .join('|');
+            if (forceMeta || this.lastSentWeekendTiresKey.get(r.id) !== tireKey) {
+              this.lastSentWeekendTiresKey.set(r.id, tireKey);
+              entry.weekendTires = sets;
+            }
+          }
+        }
+        return entry;
       });
+
+      const hasPitCrew = snapshot.teamPitCrewStates.some(
+        (c) => c.approach01 > 0.005 || c.greenLight || c.scrambling01 < 0.995
+      );
+      const skipVotes = extras?.qualiSkipVoteIds ?? [];
       const meta: RaceMetaSnapshot = {
         seq: this.metaSeq,
         phase: snapshot.phase,
         qualiRound: snapshot.qualiRound,
         qualiMode: snapshot.qualiState.mode,
-        qualiTimeRemainingSec: snapshot.qualiState.timeRemainingSec,
-        qualiTotalDurationSec: snapshot.qualiState.totalDurationSec,
-        trackEvolution01: snapshot.qualiState.trackEvolution01,
+        qualiTimeRemainingSec: r2(snapshot.qualiState.timeRemainingSec),
+        qualiTotalDurationSec: Math.round(snapshot.qualiState.totalDurationSec),
+        trackEvolution01: r3(snapshot.qualiState.trackEvolution01),
         carsOnTrackCount: snapshot.qualiState.carsOnTrackCount,
-        qualiSkipVoteIds: extras?.qualiSkipVoteIds ?? [],
         qualiSkipRequired: extras?.qualiSkipRequired ?? 1,
         playerCanAdvanceQuali: snapshot.playerCanAdvanceQuali,
         lightsCount: snapshot.lightsCount,
-        raceElapsedSec: snapshot.raceElapsedSec,
+        raceElapsedSec: r2(snapshot.raceElapsedSec),
         sectorYellowFlags: snapshot.sectorYellowFlags,
-        weather: snapshot.weather,
+        weather: {
+          ...snapshot.weather,
+          rainIntensity: r3(snapshot.weather.rainIntensity),
+          trackWetness: r3(snapshot.weather.trackWetness),
+          cloudCover: r3(snapshot.weather.cloudCover),
+          forecast: {
+            ...snapshot.weather.forecast,
+            etaSec:
+              snapshot.weather.forecast.etaSec !== null
+                ? r2(snapshot.weather.forecast.etaSec)
+                : null,
+          },
+        },
         racers: racersMeta,
-        teamPitCrewStates: snapshot.teamPitCrewStates,
-        podiumEntries:
-          snapshot.phase === 'PODIUM' || snapshot.phase === 'RACE_RESULTS'
-            ? snapshot.podiumEntries
-            : [],
-        restartVote,
       };
+      if (skipVotes.length > 0) meta.qualiSkipVoteIds = skipVotes;
+      if (hasPitCrew) {
+        meta.teamPitCrewStates = snapshot.teamPitCrewStates.map((c) => ({
+          approach01: r2(c.approach01),
+          greenLight: c.greenLight,
+          scrambling01: r2(c.scrambling01),
+        }));
+      }
+      if (snapshot.phase === 'PODIUM' || snapshot.phase === 'RACE_RESULTS') {
+        meta.podiumEntries = snapshot.podiumEntries;
+      }
+      if (restartVote !== null) {
+        meta.restartVote = {
+          ...restartVote,
+          remainingSec: r2(restartVote.remainingSec),
+        };
+      }
       this.client.sendRaceMeta(meta);
     }
 
@@ -803,6 +866,7 @@ export class HostAuthority {
     this.convertedToAiClients.clear();
     this.activeRestartVote = null;
     this.lastStartPacket = null;
+    this.lastSentWeekendTiresKey.clear();
     for (const p of this.lobbyState.participants) {
       p.racerId = null;
     }

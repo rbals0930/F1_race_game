@@ -162,64 +162,64 @@ export interface RaceStartPacket {
   gridOrder: string[];
 }
 
-/** 5Hz로 동기화되는 차량별 레이스 메타 상태 */
+/** 레이스 진행 중 동기화되는 차량별 경량 메타 상태 (기본값 0/false/null 생략으로 6KB 미만 유지) */
 export interface NetRacerMeta {
   id: string;
   position: number;
   lap: number;
-  gapToLeaderSec: number;
-  intervalSec: number;
   tireLife: number;
   tireCompound: TireCompound;
-  frontWingDamage: number;
-  chassisDamage: number;
-  penaltySeconds: number;
-  retired: boolean;
-  finished: boolean;
-  pitStage: PitStopStage;
-  pitRequested: boolean;
-  nextCompound: TireCompound;
-  jackLiftM: number;
-  wheelDetachM: number;
-  pitStopsCompleted: number;
-  mandatoryPitLap: number;
-  serviceTimer: number;
-  serviceDuration: number;
-  preWorkDuration: number;
-  unscheduled: boolean;
-  servedPenaltySec: number;
-  aquaplaning: number;
-  tireDirt: number;
-  dirtyAir: number;
-  qualiTimeSec: number | null;
-  qualiEliminatedRound: 0 | 1 | 2;
-  gridPosition: number;
-  bestLapTime: number | null;
-  qualiSubPhase: QualiSubPhase;
-  qualiRunStage: QualiRunStage;
-  qualiOnTrack: boolean;
-  qualiInPitExit: boolean;
-  garageExitProgress: number;
-  garageReturnProgress: number;
-  fittedTireSetId: string | null;
-  currentLapTime: number;
-  lastLapTime: number | null;
-  sectorTimes: [number | null, number | null, number | null];
-  lastCompletedSectors: [number | null, number | null, number | null];
-  trackLimitWarnings: number;
-  currentLapInvalid: boolean;
-  surface: SurfaceType;
-  slipRatio: number;
-  kerbIntensity: number;
-  blueFlag: boolean;
-  jumpStartTriggered: boolean;
-  jumpStartPenaltySec: number;
-  slowdownRemainingSec: number;
+  gapToLeaderSec?: number;
+  intervalSec?: number;
+  penaltySeconds?: number;
+  retired?: boolean;
+  finished?: boolean;
+  pitStage?: PitStopStage;
+  pitStopsCompleted?: number;
+  qualiTimeSec?: number | null;
+  qualiEliminatedRound?: 0 | 1 | 2;
+  gridPosition?: number;
+  bestLapTime?: number | null;
+  frontWingDamage?: number;
+  chassisDamage?: number;
+  pitRequested?: boolean;
+  nextCompound?: TireCompound;
+  jackLiftM?: number;
+  wheelDetachM?: number;
+  mandatoryPitLap?: number;
+  serviceTimer?: number;
+  serviceDuration?: number;
+  preWorkDuration?: number;
+  unscheduled?: boolean;
+  servedPenaltySec?: number;
+  aquaplaning?: number;
+  tireDirt?: number;
+  dirtyAir?: number;
+  qualiSubPhase?: QualiSubPhase;
+  qualiRunStage?: QualiRunStage;
+  qualiOnTrack?: boolean;
+  qualiInPitExit?: boolean;
+  garageExitProgress?: number;
+  garageReturnProgress?: number;
+  fittedTireSetId?: string | null;
+  currentLapTime?: number;
+  lastLapTime?: number | null;
+  sectorTimes?: [number | null, number | null, number | null];
+  lastCompletedSectors?: [number | null, number | null, number | null];
+  trackLimitWarnings?: number;
+  currentLapInvalid?: boolean;
+  surface?: SurfaceType;
+  slipRatio?: number;
+  kerbIntensity?: number;
+  blueFlag?: boolean;
+  jumpStartTriggered?: boolean;
+  jumpStartPenaltySec?: number;
+  slowdownRemainingSec?: number;
   qte?: PitQteState;
   weekendTires?: TireSetItem[];
 }
 
-/** 방장 → 게스트: 5Hz 레이스 진행 메타 스냅샷 */
+/** 방장 → 게스트: 레이스 진행 메타 스냅샷 */
 export interface RaceMetaSnapshot {
   seq: number;
   phase: SessionPhase;
@@ -229,7 +229,7 @@ export interface RaceMetaSnapshot {
   qualiTotalDurationSec: number;
   trackEvolution01: number;
   carsOnTrackCount: number;
-  qualiSkipVoteIds: string[];
+  qualiSkipVoteIds?: string[];
   qualiSkipRequired: number;
   playerCanAdvanceQuali: boolean;
   lightsCount: number;
@@ -237,9 +237,9 @@ export interface RaceMetaSnapshot {
   sectorYellowFlags: [boolean, boolean, boolean];
   weather: WeatherState;
   racers: NetRacerMeta[];
-  teamPitCrewStates: Array<{ approach01: number; greenLight: boolean; scrambling01: number }>;
-  podiumEntries: PodiumEntry[];
-  restartVote: RestartVoteState | null;
+  teamPitCrewStates?: Array<{ approach01: number; greenLight: boolean; scrambling01: number }>;
+  podiumEntries?: PodiumEntry[];
+  restartVote?: RestartVoteState | null;
 }
 
 /** 방장 → 게스트: 즉시 전달할 이산 이벤트 */

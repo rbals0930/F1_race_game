@@ -2213,9 +2213,12 @@ export class RaceSessionManager {
     this.raceElapsedSec = meta.raceElapsedSec;
     this.sectorYellowFlags = [...meta.sectorYellowFlags] as [boolean, boolean, boolean];
     this.netGuestWeatherOverride = { ...meta.weather };
-    this.netGuestTeamPitCrewStates = meta.teamPitCrewStates.map((s) => ({ ...s }));
-    this.netGuestPodiumEntries = meta.podiumEntries.length > 0 ? meta.podiumEntries : null;
-    this.netGuestQualiSkipVoteIds = [...meta.qualiSkipVoteIds];
+    this.netGuestTeamPitCrewStates = meta.teamPitCrewStates
+      ? meta.teamPitCrewStates.map((s) => ({ ...s }))
+      : null;
+    this.netGuestPodiumEntries =
+      meta.podiumEntries && meta.podiumEntries.length > 0 ? meta.podiumEntries : null;
+    this.netGuestQualiSkipVoteIds = meta.qualiSkipVoteIds ? [...meta.qualiSkipVoteIds] : [];
     this.netGuestQualiSkipRequired = Math.max(1, meta.qualiSkipRequired);
 
     const metaById = new Map(meta.racers.map((m) => [m.id, m]));
@@ -2223,75 +2226,88 @@ export class RaceSessionManager {
       const m = metaById.get(r.id);
       if (!m) continue;
       r.position = m.position;
-      r.gapToLeaderSec = m.gapToLeaderSec;
-      r.intervalSec = m.intervalSec;
-      r.qualiTimeSec = m.qualiTimeSec;
-      r.qualiEliminatedRound = m.qualiEliminatedRound;
-      r.gridPosition = m.gridPosition;
-      r.qualiOnTrack = m.qualiOnTrack;
-      r.qualiInPitExit = m.qualiInPitExit;
-      r.qualiRunStage = m.qualiRunStage;
+      r.gapToLeaderSec = m.gapToLeaderSec ?? 0;
+      r.intervalSec = m.intervalSec ?? 0;
+      r.qualiTimeSec = m.qualiTimeSec ?? null;
+      r.qualiEliminatedRound = m.qualiEliminatedRound ?? 0;
+      r.gridPosition = m.gridPosition ?? m.position;
+      r.qualiOnTrack = m.qualiOnTrack ?? false;
+      r.qualiInPitExit = m.qualiInPitExit ?? false;
+      r.qualiRunStage = m.qualiRunStage ?? (meta.phase === 'QUALIFYING' && meta.qualiMode === 'TIMED' ? 'GARAGE' : 'FLYING_LAP');
       r.physics.state.lap = m.lap;
       r.physics.state.tireLife = m.tireLife;
       r.physics.state.tireCompound = m.tireCompound;
-      r.physics.state.frontWingDamage = m.frontWingDamage;
-      r.physics.state.chassisDamage = m.chassisDamage;
-      r.physics.state.penaltySeconds = m.penaltySeconds;
-      r.physics.state.retired = m.retired;
-      r.physics.state.finished = m.finished;
-      r.physics.state.aquaplaning = m.aquaplaning;
-      r.physics.state.tireDirt = m.tireDirt;
-      r.physics.state.dirtyAir = m.dirtyAir;
-      r.physics.state.bestLapTime = m.bestLapTime;
-      r.physics.state.currentLapTime = m.currentLapTime;
-      r.physics.state.lastLapTime = m.lastLapTime;
-      r.physics.state.sectorTimes = [...m.sectorTimes] as [number | null, number | null, number | null];
-      r.physics.state.lastCompletedSectors = [...m.lastCompletedSectors] as [
-        number | null,
-        number | null,
-        number | null,
-      ];
-      r.physics.state.trackLimitWarnings = m.trackLimitWarnings;
-      r.physics.state.currentLapInvalid = m.currentLapInvalid;
-      r.physics.state.surface = m.surface;
-      r.physics.state.slipRatio = m.slipRatio;
-      r.physics.state.kerbIntensity = m.kerbIntensity;
-      r.pit.stage = m.pitStage;
-      if (!(preserveLocalPitRequest && r.isPlayer)) {
-        r.pit.requested = m.pitRequested;
-        r.pit.nextCompound = m.nextCompound;
+      r.physics.state.frontWingDamage = m.frontWingDamage ?? 0;
+      r.physics.state.chassisDamage = m.chassisDamage ?? 0;
+      r.physics.state.penaltySeconds = m.penaltySeconds ?? 0;
+      r.physics.state.retired = m.retired ?? false;
+      r.physics.state.finished = m.finished ?? false;
+      r.physics.state.aquaplaning = m.aquaplaning ?? 0;
+      r.physics.state.tireDirt = m.tireDirt ?? 0;
+      r.physics.state.dirtyAir = m.dirtyAir ?? 0;
+      r.physics.state.bestLapTime = m.bestLapTime ?? null;
+      if (m.currentLapTime !== undefined) r.physics.state.currentLapTime = m.currentLapTime;
+      if (m.lastLapTime !== undefined) r.physics.state.lastLapTime = m.lastLapTime;
+      if (m.sectorTimes) {
+        r.physics.state.sectorTimes = [...m.sectorTimes] as [
+          number | null,
+          number | null,
+          number | null,
+        ];
       }
-      r.pit.jackLiftM = m.jackLiftM;
-      r.pit.wheelDetachM = m.wheelDetachM;
-      r.pit.pitStopsCompleted = m.pitStopsCompleted;
-      r.pit.mandatoryPitLap = m.mandatoryPitLap;
-      r.pit.serviceTimer = m.serviceTimer;
-      r.pit.serviceDuration = m.serviceDuration;
-      r.pit.preWorkDuration = m.preWorkDuration;
-      r.pit.unscheduled = m.unscheduled;
-      r.pit.servedPenaltySec = m.servedPenaltySec;
+      if (m.lastCompletedSectors) {
+        r.physics.state.lastCompletedSectors = [...m.lastCompletedSectors] as [
+          number | null,
+          number | null,
+          number | null,
+        ];
+      }
+      if (m.trackLimitWarnings !== undefined) r.physics.state.trackLimitWarnings = m.trackLimitWarnings;
+      if (m.currentLapInvalid !== undefined) r.physics.state.currentLapInvalid = m.currentLapInvalid;
+      if (m.surface !== undefined) r.physics.state.surface = m.surface;
+      if (m.slipRatio !== undefined) r.physics.state.slipRatio = m.slipRatio;
+      if (m.kerbIntensity !== undefined) r.physics.state.kerbIntensity = m.kerbIntensity;
+      const pitStage = m.pitStage ?? 'NONE';
+      r.pit.stage = pitStage;
+      if (!(preserveLocalPitRequest && r.isPlayer)) {
+        r.pit.requested = m.pitRequested ?? false;
+        if (m.nextCompound) r.pit.nextCompound = m.nextCompound;
+      }
+      r.pit.jackLiftM = m.jackLiftM ?? 0;
+      r.pit.wheelDetachM = m.wheelDetachM ?? 0;
+      r.pit.pitStopsCompleted = m.pitStopsCompleted ?? 0;
+      if (m.mandatoryPitLap !== undefined) r.pit.mandatoryPitLap = m.mandatoryPitLap;
+      r.pit.serviceTimer = m.serviceTimer ?? 0;
+      r.pit.serviceDuration = m.serviceDuration ?? 0;
+      r.pit.preWorkDuration = m.preWorkDuration ?? 0;
+      r.pit.unscheduled = m.unscheduled ?? false;
+      r.pit.servedPenaltySec = m.servedPenaltySec ?? 0;
 
       if (r.isPlayer) {
-        this.playerBlueFlag = m.blueFlag;
+        this.playerBlueFlag = m.blueFlag ?? false;
         this.netGuestJumpStart = {
-          triggered: m.jumpStartTriggered,
-          penaltySec: m.jumpStartPenaltySec,
+          triggered: m.jumpStartTriggered ?? false,
+          penaltySec: m.jumpStartPenaltySec ?? 0,
         };
-        this.netGuestSlowdownSec = m.slowdownRemainingSec;
+        this.netGuestSlowdownSec = m.slowdownRemainingSec ?? 0;
         if (m.qte) {
           r.pit.qte = { ...m.qte, sequence: [...m.qte.sequence] };
+        } else if (pitStage !== 'SERVICING') {
+          r.pit.qte = createInitialPitQteState();
         }
         if (m.weekendTires) {
           this.netGuestWeekendTires = m.weekendTires.map((t) => ({ ...t }));
         }
         // 게스트 본인 섹터 완료 시 로컬 섹터 색상(green/yellow) 동기화
-        for (let sIdx = 0; sIdx < 3; sIdx++) {
-          const stVal = m.sectorTimes[sIdx];
-          if (stVal !== null) {
-            this.playerCurrentSectorStatuses[sIdx] = m.currentLapInvalid ? 'yellow' : 'green';
-          } else if (m.lastCompletedSectors[sIdx] !== null) {
-            this.playerLastLapSectorStatuses[sIdx] = 'green';
-            this.playerCurrentSectorStatuses[sIdx] = 'none';
+        if (m.sectorTimes && m.lastCompletedSectors) {
+          for (let sIdx = 0; sIdx < 3; sIdx++) {
+            const stVal = m.sectorTimes[sIdx];
+            if (stVal !== null) {
+              this.playerCurrentSectorStatuses[sIdx] = m.currentLapInvalid ? 'yellow' : 'green';
+            } else if (m.lastCompletedSectors[sIdx] !== null) {
+              this.playerLastLapSectorStatuses[sIdx] = 'green';
+              this.playerCurrentSectorStatuses[sIdx] = 'none';
+            }
           }
         }
       }
