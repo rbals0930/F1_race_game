@@ -34,6 +34,7 @@ interface BufferedGuestInput {
   pendingShiftUp: boolean;
   pendingShiftDown: boolean;
   pendingPitToggle: boolean;
+  pendingPitRequested: boolean | null;
   pendingNextCompound: TireCompound | null;
   pendingReset: boolean;
   lastReceivedMs: number;
@@ -44,6 +45,7 @@ export interface ConsumedRemoteCommands {
   autoGearOverrides: Map<string, boolean>;
   drivingAssists: Map<string, DrivingAssistLevel>;
   pitToggles: string[];
+  pitRequestedOverrides: Array<{ racerId: string; requested: boolean }>;
   nextCompounds: Array<{ racerId: string; compound: TireCompound }>;
   resets: string[];
 }
@@ -287,6 +289,10 @@ export class HostAuthority {
       pendingShiftUp: (prev?.pendingShiftUp ?? false) || packet.shiftUp,
       pendingShiftDown: (prev?.pendingShiftDown ?? false) || packet.shiftDown,
       pendingPitToggle: (prev?.pendingPitToggle ?? false) || packet.pitToggle,
+      pendingPitRequested:
+        packet.pitRequestedOverride !== null && packet.pitRequestedOverride !== undefined
+          ? packet.pitRequestedOverride
+          : (prev?.pendingPitRequested ?? null),
       pendingNextCompound: packet.nextCompound ?? prev?.pendingNextCompound ?? null,
       pendingReset: (prev?.pendingReset ?? false) || packet.resetPressed,
       lastReceivedMs: performance.now(),
@@ -392,6 +398,7 @@ export class HostAuthority {
     const autoGearOverrides = new Map<string, boolean>();
     const drivingAssists = new Map<string, DrivingAssistLevel>();
     const pitToggles: string[] = [];
+    const pitRequestedOverrides: Array<{ racerId: string; requested: boolean }> = [];
     const nextCompounds: Array<{ racerId: string; compound: TireCompound }> = [];
     const resets: string[] = [];
     const now = performance.now();
@@ -442,6 +449,10 @@ export class HostAuthority {
           pitToggles.push(racerId);
           buf.pendingPitToggle = false;
         }
+        if (buf.pendingPitRequested !== null) {
+          pitRequestedOverrides.push({ racerId, requested: buf.pendingPitRequested });
+          buf.pendingPitRequested = null;
+        }
         if (buf.pendingNextCompound) {
           nextCompounds.push({ racerId, compound: buf.pendingNextCompound });
           buf.pendingNextCompound = null;
@@ -455,7 +466,15 @@ export class HostAuthority {
       }
     }
 
-    return { inputs, autoGearOverrides, drivingAssists, pitToggles, nextCompounds, resets };
+    return {
+      inputs,
+      autoGearOverrides,
+      drivingAssists,
+      pitToggles,
+      pitRequestedOverrides,
+      nextCompounds,
+      resets,
+    };
   }
 
   /**
@@ -506,8 +525,9 @@ export class HostAuthority {
       this.client.sendPoseSnapshot(this.poseSeq, performance.now(), cars);
     }
 
-    // 2) GRID_LIGHTS 중 10Hz(100ms), 일반 레이스 5Hz(200ms) 또는 상태 변경 시 메타 브로드캐스트
-    const metaInterval = snapshot.phase === 'GRID_LIGHTS' ? 0.1 : 0.2;
+    // 2) GRID_LIGHTS / QUALI_RESULTS 중 150ms, 일반 레이스 200ms 또는 상태 변경 시 메타 브로드캐스트
+    const metaInterval =
+      snapshot.phase === 'GRID_LIGHTS' || snapshot.phase === 'QUALI_RESULTS' ? 0.15 : 0.2;
     if (forceMeta || this.metaAccumSec >= metaInterval) {
       this.metaAccumSec = 0;
       this.metaSeq++;
@@ -529,10 +549,26 @@ export class HostAuthority {
         nextCompound: r.pit.nextCompound,
         jackLiftM: r.pit.jackLiftM,
         wheelDetachM: r.pit.wheelDetachM,
+        pitStopsCompleted: r.pit.pitStopsCompleted,
+        mandatoryPitLap: r.pit.mandatoryPitLap,
+        serviceTimer: r.pit.serviceTimer,
+        serviceDuration: r.pit.serviceDuration,
+        preWorkDuration: r.pit.preWorkDuration,
+        unscheduled: r.pit.unscheduled,
+        servedPenaltySec: r.pit.servedPenaltySec,
+        aquaplaning: r.physics.state.aquaplaning,
+        tireDirt: r.physics.state.tireDirt,
+        dirtyAir: r.physics.state.dirtyAir,
+        qualiTimeSec: r.qualiTimeSec,
+        qualiEliminatedRound: r.qualiEliminatedRound,
+        gridPosition: r.gridPosition,
+        bestLapTime: r.physics.state.bestLapTime,
       }));
       const meta: RaceMetaSnapshot = {
         seq: this.metaSeq,
         phase: snapshot.phase,
+        qualiRound: snapshot.qualiRound,
+        playerCanAdvanceQuali: snapshot.playerCanAdvanceQuali,
         lightsCount: snapshot.lightsCount,
         raceElapsedSec: snapshot.raceElapsedSec,
         sectorYellowFlags: snapshot.sectorYellowFlags,

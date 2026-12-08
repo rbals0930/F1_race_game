@@ -683,6 +683,8 @@ async function bootstrap(): Promise<void> {
   let guestInputSeq = 0;
   let guestInputAccumSec = 0;
   let guestPendingPitToggle = false;
+  let guestPendingPitRequested: boolean | null = null;
+  let guestPitSyncHoldSec = 0;
   let guestPendingNextCompound: TireCompound | null = null;
   let guestPendingReset = false;
   let guestAutoGear = true;
@@ -712,6 +714,7 @@ async function bootstrap(): Promise<void> {
       await clientToClose.leave();
     }
     netRole = 'solo';
+    hud?.setMultiplayerRole('solo');
     guestHostPeerId = '';
     guestReady = false;
     isRaceReadyForGuest = false;
@@ -719,6 +722,8 @@ async function bootstrap(): Promise<void> {
     guestInterpolator.reset();
     latestLobbyState = null;
     guestPendingPitToggle = false;
+    guestPendingPitRequested = null;
+    guestPitSyncHoldSec = 0;
     guestPendingNextCompound = null;
     guestPendingReset = false;
     lobbyController?.renderMultiRoomState('solo', '', null, '', '');
@@ -744,11 +749,14 @@ async function bootstrap(): Promise<void> {
       guestInputSeq = 0;
       guestInputAccumSec = 0;
       guestPendingPitToggle = false;
+      guestPendingPitRequested = null;
+      guestPitSyncHoldSec = 0;
       guestPendingNextCompound = null;
       guestPendingReset = false;
       guestAutoGear = true;
       hostPendingBroadcastDt = 0;
       hostForceMetaBroadcast = true;
+      hud.setMultiplayerRole(isGuest ? 'guest' : 'host');
 
       const selfPeerId = roomClient?.getSelfPeerId() ?? '';
       const selfAssign = isGuest
@@ -795,6 +803,7 @@ async function bootstrap(): Promise<void> {
     await leaveMultiplayerRoom(false);
     const code = generateRoomCode();
     netRole = 'host';
+    hud.setMultiplayerRole('host');
     lobbyController.renderMultiRoomState('host', code, null, localClientId, '방 생성 중...');
 
     const client = new RoomClient(code, {
@@ -867,6 +876,7 @@ async function bootstrap(): Promise<void> {
   ): Promise<void> => {
     await leaveMultiplayerRoom(false);
     netRole = 'guest';
+    hud.setMultiplayerRole('guest');
     guestReady = false;
     guestHostPeerId = '';
     isRaceReadyForGuest = false;
@@ -933,7 +943,7 @@ async function bootstrap(): Promise<void> {
           pendingGuestMeta = meta;
           return;
         }
-        raceManager.applyGuestRaceMeta(meta);
+        raceManager.applyGuestRaceMeta(meta, guestPitSyncHoldSec > 0);
       },
       onRaceEvent: (ev) => {
         if (ev.type === 'sfx') {
@@ -1026,6 +1036,12 @@ async function bootstrap(): Promise<void> {
       },
       onRestartSession: () => {
         unlockAudioOnce();
+        if (netRole === 'guest') return;
+        if (netRole === 'host' && hostAuthority) {
+          const startPacket = hostAuthority.buildAndBroadcastRaceStart();
+          void enterMultiplayerRace(startPacket, false);
+          return;
+        }
         if (raceManager.mode === 'TIME_TRIAL') {
           void enterTimeTrialRace(lastTimeTrialWeather, lastTimeTrialCompound);
         } else if (raceManager.phase === 'QUALIFYING') {
@@ -1066,17 +1082,25 @@ async function bootstrap(): Promise<void> {
       onReturnToLobby: returnToLobby,
       onSkipQualifying: () => {
         unlockAudioOnce();
+        if (netRole === 'guest') return;
         haptics.stopTestSequence();
         raceManager.skipQualifying();
+        if (netRole === 'host') {
+          hostForceMetaBroadcast = true;
+        }
         inputManager.setInputPaused(true);
         audioEngine.setActive(false);
         menuNavigator.syncButtons();
       },
       onStartMainRace: () => {
         unlockAudioOnce();
+        if (netRole === 'guest') return;
         haptics.stopTestSequence();
         raceManager.proceedFromQualiResults();
         syncCarPoolToRacers();
+        if (netRole === 'host') {
+          hostForceMetaBroadcast = true;
+        }
         hud.closeAllMenus();
         audioEngine.setActive(true);
         inputManager.resetState();
@@ -1085,6 +1109,12 @@ async function bootstrap(): Promise<void> {
         inputManager.setInputPaused(false);
       },
       onReplayQuickRace: () => {
+        if (netRole === 'guest') return;
+        if (netRole === 'host' && hostAuthority) {
+          const startPacket = hostAuthority.buildAndBroadcastRaceStart();
+          void enterMultiplayerRace(startPacket, false);
+          return;
+        }
         if (raceManager.mode === 'FULL_RACE') {
           void enterFullRace(
             lastFullConfig.difficulty,
@@ -1104,23 +1134,28 @@ async function bootstrap(): Promise<void> {
       },
       onTogglePitRequest: () => {
         unlockAudioOnce();
+        const requested = raceManager.togglePlayerPitRequest();
         if (netRole === 'guest') {
-          guestPendingPitToggle = true;
-          return;
+          guestPendingPitRequested = requested;
+          guestPitSyncHoldSec = 0.45;
         }
-        raceManager.togglePlayerPitRequest();
       },
       onSelectNextPitCompound: (compound) => {
         unlockAudioOnce();
-        if (netRole === 'guest') {
-          guestPendingNextCompound = compound;
-          return;
-        }
         raceManager.setPlayerNextCompound(compound);
+        if (netRole === 'guest') {
+          guestPendingNextCompound = raceManager.player.pit.nextCompound;
+          guestPitSyncHoldSec = 0.45;
+        }
       },
       onSelectPitStrategy: (choice) => {
         unlockAudioOnce();
-        raceManager.selectPlayerStrategy(choice);
+        const applied = raceManager.selectPlayerStrategy(choice);
+        if (applied && netRole === 'guest') {
+          guestPendingPitRequested = raceManager.player.pit.requested;
+          guestPendingNextCompound = raceManager.player.pit.nextCompound;
+          guestPitSyncHoldSec = 0.45;
+        }
       },
       onSpectateCycle: (dir) => {
         unlockAudioOnce();
@@ -1128,15 +1163,23 @@ async function bootstrap(): Promise<void> {
       },
       onFinishToPodium: () => {
         unlockAudioOnce();
+        if (netRole === 'guest') return;
         haptics.stop();
         raceManager.finishRaceToPodium();
+        if (netRole === 'host') {
+          hostForceMetaBroadcast = true;
+        }
         inputManager.setInputPaused(true);
         audioEngine.setActive(false);
         menuNavigator.syncButtons();
       },
       onOpenResultsFromPodium: () => {
         unlockAudioOnce();
+        if (netRole === 'guest') return;
         raceManager.openRaceResultsFromPodium();
+        if (netRole === 'host') {
+          hostForceMetaBroadcast = true;
+        }
         menuNavigator.syncButtons();
       },
       onReopenPodium: () => {
@@ -1482,6 +1525,9 @@ async function bootstrap(): Promise<void> {
         raceManager.phase === 'PODIUM' ||
         raceManager.phase === 'RACE_RESULTS'
       ) {
+        if (netRole === 'host') {
+          hostPendingBroadcastDt += dt;
+        }
         inputManager.setInputPaused(true);
         audioEngine.setActive(false);
         stepIdleHaptics(dt);
@@ -1538,26 +1584,34 @@ async function bootstrap(): Promise<void> {
       const allowPitShortcuts =
         raceManager.phase === 'RACING' && !raceManager.player.pit.qte.active;
       if (allowPitShortcuts && input.pitTirePressed) {
+        raceManager.cyclePlayerNextCompound();
         if (netRole === 'guest') {
-          const order: TireCompound[] = ['soft', 'medium', 'hard', 'intermediate', 'wet'];
-          const curIdx = order.indexOf(raceManager.player.pit.nextCompound);
-          guestPendingNextCompound = order[(curIdx + 1) % order.length];
-        } else {
-          raceManager.cyclePlayerNextCompound();
+          guestPendingNextCompound = raceManager.player.pit.nextCompound;
+          guestPitSyncHoldSec = 0.45;
         }
       }
       if (allowPitShortcuts && input.pitBoxPressed) {
+        const requested = raceManager.togglePlayerPitRequest();
         if (netRole === 'guest') {
-          guestPendingPitToggle = true;
-        } else {
-          raceManager.togglePlayerPitRequest();
+          guestPendingPitRequested = requested;
+          guestPitSyncHoldSec = 0.45;
         }
       }
-      if (allowPitShortcuts && input.strategy1Pressed && netRole !== 'guest') {
-        raceManager.selectPlayerStrategy(1);
+      if (allowPitShortcuts && input.strategy1Pressed) {
+        const applied = raceManager.selectPlayerStrategy(1);
+        if (applied && netRole === 'guest') {
+          guestPendingPitRequested = raceManager.player.pit.requested;
+          guestPendingNextCompound = raceManager.player.pit.nextCompound;
+          guestPitSyncHoldSec = 0.45;
+        }
       }
-      if (allowPitShortcuts && input.strategy2Pressed && netRole !== 'guest') {
-        raceManager.selectPlayerStrategy(2);
+      if (allowPitShortcuts && input.strategy2Pressed) {
+        const applied = raceManager.selectPlayerStrategy(2);
+        if (applied && netRole === 'guest') {
+          guestPendingPitRequested = raceManager.player.pit.requested;
+          guestPendingNextCompound = raceManager.player.pit.nextCompound;
+          guestPitSyncHoldSec = 0.45;
+        }
       }
       if (input.resetPressed && netRole === 'guest') {
         guestPendingReset = true;
@@ -1568,12 +1622,23 @@ async function bootstrap(): Promise<void> {
       }
 
       if (netRole === 'guest') {
+        if (guestPitSyncHoldSec > 0) {
+          guestPitSyncHoldSec = Math.max(0, guestPitSyncHoldSec - dt);
+        }
+        // 게스트 로컬 팀 라디오 & 피트 전략(Plan A/B) 평가
+        const autoPit = raceManager.stepGuestLocalTelemetry(dt);
+        if (autoPit) {
+          guestPendingPitRequested = autoPit.pitRequested;
+          guestPendingNextCompound = autoPit.nextCompound;
+          guestPitSyncHoldSec = 0.45;
+        }
         // 게스트: 30Hz(약 33ms) 주기로 조작 입력 패킷을 방장에게 전송
         guestInputAccumSec += dt;
         const hasInstantCmd =
           input.shiftUpPressed ||
           input.shiftDownPressed ||
           guestPendingPitToggle ||
+          guestPendingPitRequested !== null ||
           guestPendingNextCompound !== null ||
           guestPendingReset;
         if (roomClient && (guestInputAccumSec >= 0.033 || hasInstantCmd)) {
@@ -1591,12 +1656,14 @@ async function bootstrap(): Promise<void> {
               autoGear: guestAutoGear,
               drivingAssist: currentDrivingAssist,
               pitToggle: guestPendingPitToggle,
+              pitRequestedOverride: guestPendingPitRequested,
               nextCompound: guestPendingNextCompound,
               resetPressed: guestPendingReset,
             },
             guestHostPeerId || undefined
           );
           guestPendingPitToggle = false;
+          guestPendingPitRequested = null;
           guestPendingNextCompound = null;
           guestPendingReset = false;
         }
@@ -1611,6 +1678,9 @@ async function bootstrap(): Promise<void> {
         }
         for (const racerId of remote.pitToggles) {
           raceManager.applyRemotePitToggle(racerId);
+        }
+        for (const item of remote.pitRequestedOverrides) {
+          raceManager.applyRemotePitRequested(item.racerId, item.requested);
         }
         for (const item of remote.nextCompounds) {
           raceManager.applyRemoteNextCompound(item.racerId, item.compound);
@@ -1699,12 +1769,15 @@ async function bootstrap(): Promise<void> {
           cv.root.visible = false;
           continue;
         }
+        const isMultiQuali = netRole !== 'solo' && raceManager.phase === 'QUALIFYING';
+        const isAiCar = r.id.startsWith('ai_');
         const hideAi =
           raceManager.mode === 'TIME_TRIAL' ||
           (raceManager.phase === 'QUALIFYING' && snapshot.qualiState.mode === 'ONESHOT');
-        cv.root.visible =
-          (r.isPlayer || !hideAi) &&
-          !(raceManager.phase === 'QUALIFYING' && r.qualiEliminatedRound > 0);
+        cv.root.visible = isMultiQuali
+          ? !isAiCar && r.qualiEliminatedRound === 0
+          : (r.isPlayer || !hideAi) &&
+            !(raceManager.phase === 'QUALIFYING' && r.qualiEliminatedRound > 0);
         if (!cv.root.visible) continue;
         const st = r.physics.state;
         const ix = st.prevX + (st.x - st.prevX) * t;
@@ -1721,7 +1794,7 @@ async function bootstrap(): Promise<void> {
         cv.setDamage(st.frontWingDamage);
         cv.setTireCompound(st.tireCompound);
         cv.setPitAnimation(r.pit.jackLiftM, r.pit.wheelDetachM);
-        cv.setGhostMode(snapshot.ghostMode && !r.isPlayer);
+        cv.setGhostMode((snapshot.ghostMode || (netRole !== 'solo' && raceManager.phase === 'QUALIFYING')) && !r.isPlayer);
         cv.setTelemetryVisuals(
           st.brake,
           st.speedMps,
@@ -1788,7 +1861,11 @@ async function bootstrap(): Promise<void> {
           const camTargetRacer =
             snapshot.phase === 'POST_RACE_SPECTATE' && snapshot.spectateRacerId
               ? (snapshot.racers.find((r) => r.id === snapshot.spectateRacerId) ?? snapshot.player)
-              : snapshot.player;
+              : snapshot.phase === 'QUALIFYING' && snapshot.player.qualiEliminatedRound > 0
+                ? (snapshot.racers.find(
+                    (r) => !r.id.startsWith('ai_') && r.qualiEliminatedRound === 0
+                  ) ?? snapshot.player)
+                : snapshot.player;
           const camSt = camTargetRacer.physics.state;
           const interpTarget: CameraTargetPose = {
             x: camSt.prevX + (camSt.x - camSt.prevX) * t,

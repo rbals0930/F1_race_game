@@ -142,7 +142,10 @@ export class LobbyController {
   private multiFullName = '';
   private multiShortCode = '';
   private multiStartCompound: TireCompound = 'medium';
+  private multiRaceMode: 'QUICK_RACE' | 'FULL_RACE' = 'QUICK_RACE';
+  private multiEnableQualifying = true;
   private multiLapsMode: QuickLapsMode = 'short';
+  private multiFullLapsMode: FullLapsMode = 'short';
   private multiDifficulty: AiDifficulty = 'normal';
   private multiWeather: WeatherPreset = 'dry';
   private multiGhostMode = false;
@@ -842,12 +845,20 @@ export class LobbyController {
   }
 
   private getResolvedMultiLaps(): number {
-    return this.multiLapsMode === 'short' ? 5 : this.getSelectedTrack().quickLaps;
+    const track = this.getSelectedTrack();
+    if (this.multiRaceMode === 'FULL_RACE') {
+      if (this.multiFullLapsMode === 'short') return 12;
+      if (this.multiFullLapsMode === 'half') return Math.max(15, Math.round(track.fullLaps * 0.5));
+      return track.fullLaps;
+    }
+    return this.multiLapsMode === 'short' ? 5 : track.quickLaps;
   }
 
   private buildCurrentMultiSettings(): RoomRaceSettings {
     return {
       trackId: this.selectedTrackId,
+      raceMode: this.multiRaceMode,
+      enableQualifying: this.multiEnableQualifying,
       raceLaps: this.getResolvedMultiLaps(),
       difficulty: this.multiDifficulty,
       weather: this.multiWeather,
@@ -981,6 +992,27 @@ export class LobbyController {
     });
 
     // 방장 전용 레이스 설정 버튼
+    document.querySelectorAll<HTMLButtonElement>('#multi-mode-pills .opt-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rm = btn.dataset.mmode as 'QUICK_RACE' | 'FULL_RACE' | undefined;
+        if (!rm || this.multiRole !== 'host') return;
+        this.multiRaceMode = rm;
+        this.renderMultiHostSettingsPills();
+        this.callbacks.onMultiSettingsChanged({
+          raceMode: rm,
+          raceLaps: this.getResolvedMultiLaps(),
+        });
+      });
+    });
+    document.querySelectorAll<HTMLButtonElement>('#multi-quali-pills .opt-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const q = btn.dataset.mquali;
+        if ((q !== 'on' && q !== 'off') || this.multiRole !== 'host') return;
+        this.multiEnableQualifying = q === 'on';
+        this.renderMultiHostSettingsPills();
+        this.callbacks.onMultiSettingsChanged({ enableQualifying: this.multiEnableQualifying });
+      });
+    });
     document.querySelectorAll<HTMLButtonElement>('#multi-diff-pills .opt-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
         const diff = btn.dataset.mdiff as AiDifficulty | undefined;
@@ -1063,24 +1095,52 @@ export class LobbyController {
     }
 
     this.multiLapsPills.innerHTML = '';
-    const lapOpts: Array<{ mode: QuickLapsMode; label: string }> = [
-      { mode: 'short', label: '5랩 (단축)' },
-      { mode: 'third', label: `${activeTrack.quickLaps}랩 (1/3)` },
-    ];
-    for (const opt of lapOpts) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `opt-pill${this.multiLapsMode === opt.mode ? ' active' : ''}`;
-      btn.textContent = opt.label;
-      btn.addEventListener('click', () => {
-        if (this.multiRole !== 'host') return;
-        this.multiLapsMode = opt.mode;
-        this.renderMultiHostSettingsPills();
-        this.callbacks.onMultiSettingsChanged({ raceLaps: this.getResolvedMultiLaps() });
-      });
-      this.multiLapsPills.appendChild(btn);
+    if (this.multiRaceMode === 'FULL_RACE') {
+      const halfLaps = Math.max(15, Math.round(activeTrack.fullLaps * 0.5));
+      const fullOpts: Array<{ mode: FullLapsMode; label: string }> = [
+        { mode: 'short', label: '12랩 (단축)' },
+        { mode: 'half', label: `${halfLaps}랩 (1/2)` },
+        { mode: 'full', label: `${activeTrack.fullLaps}랩 (풀)` },
+      ];
+      for (const opt of fullOpts) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `opt-pill${this.multiFullLapsMode === opt.mode ? ' active' : ''}`;
+        btn.textContent = opt.label;
+        btn.addEventListener('click', () => {
+          if (this.multiRole !== 'host') return;
+          this.multiFullLapsMode = opt.mode;
+          this.renderMultiHostSettingsPills();
+          this.callbacks.onMultiSettingsChanged({ raceLaps: this.getResolvedMultiLaps() });
+        });
+        this.multiLapsPills.appendChild(btn);
+      }
+    } else {
+      const lapOpts: Array<{ mode: QuickLapsMode; label: string }> = [
+        { mode: 'short', label: '5랩 (단축)' },
+        { mode: 'third', label: `${activeTrack.quickLaps}랩 (1/3)` },
+      ];
+      for (const opt of lapOpts) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `opt-pill${this.multiLapsMode === opt.mode ? ' active' : ''}`;
+        btn.textContent = opt.label;
+        btn.addEventListener('click', () => {
+          if (this.multiRole !== 'host') return;
+          this.multiLapsMode = opt.mode;
+          this.renderMultiHostSettingsPills();
+          this.callbacks.onMultiSettingsChanged({ raceLaps: this.getResolvedMultiLaps() });
+        });
+        this.multiLapsPills.appendChild(btn);
+      }
     }
 
+    document.querySelectorAll<HTMLButtonElement>('#multi-mode-pills .opt-pill').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.mmode === this.multiRaceMode);
+    });
+    document.querySelectorAll<HTMLButtonElement>('#multi-quali-pills .opt-pill').forEach((btn) => {
+      btn.classList.toggle('active', (btn.dataset.mquali === 'on') === this.multiEnableQualifying);
+    });
     document.querySelectorAll<HTMLButtonElement>('#multi-diff-pills .opt-pill').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.mdiff === this.multiDifficulty);
     });
@@ -1194,10 +1254,16 @@ export class LobbyController {
     if (!isHost && lobbyState) {
       const s = lobbyState.settings;
       const trackInfo = this.tracks.find((t) => t.id === s.trackId) ?? this.tracks[0];
+      const modeKo = s.raceMode === 'FULL_RACE' ? '풀 레이스' : '퀵 레이스';
+      const qualiKo = !s.enableQualifying
+        ? '바로 레이스'
+        : s.raceMode === 'FULL_RACE'
+          ? 'Q1~Q3 퀄리'
+          : '원샷 퀄리';
       const diffKo = s.difficulty === 'easy' ? '쉬움' : s.difficulty === 'hard' ? '어려움' : '보통';
       const weatherKo = s.weather === 'wet' ? '🌧 우천' : s.weather === 'dynamic' ? '🌦 동적' : '☀ 맑음';
       const ghostKo = s.ghostMode ? '👻 고스트' : '💥 실물리';
-      this.multiGuestSummaryText.textContent = `${trackInfo.shortName} · ${s.raceLaps}랩 · AI ${diffKo} · ${weatherKo} · ${ghostKo}`;
+      this.multiGuestSummaryText.textContent = `[${modeKo} · ${qualiKo}] ${trackInfo.shortName} · ${s.raceLaps}랩 · AI ${diffKo} · ${weatherKo} · ${ghostKo}`;
     }
   }
 }

@@ -313,6 +313,22 @@
               <!-- 방장 레이스 설정 (게스트는 읽기 전용 요약으로 표시) -->
               <div class="circuit-picker-box" id="multi-host-settings">
                 <span class="label">RACE SETTINGS (방장 레이스 설정)</span>
+                <div class="setup-ai-grid multi-settings-grid">
+                  <div class="opt-group">
+                    <span class="opt-label">레이스 모드</span>
+                    <div class="opt-pills" id="multi-mode-pills">
+                      <button type="button" class="opt-pill active" data-mmode="QUICK_RACE">퀵 레이스</button>
+                      <button type="button" class="opt-pill" data-mmode="FULL_RACE">풀 레이스</button>
+                    </div>
+                  </div>
+                  <div class="opt-group">
+                    <span class="opt-label">퀄리파잉</span>
+                    <div class="opt-pills" id="multi-quali-pills">
+                      <button type="button" class="opt-pill active" data-mquali="on">퀄리 포함</button>
+                      <button type="button" class="opt-pill" data-mquali="off">바로 레이스</button>
+                    </div>
+                  </div>
+                </div>
                 <div class="circuit-pills" id="multi-circuit-pills"></div>
                 <div class="setup-ai-grid multi-settings-grid">
                   <div class="opt-group">

@@ -47,6 +47,8 @@ export interface RoomParticipant {
 /** 방장이 결정하는 멀티 레이스 공통 설정 */
 export interface RoomRaceSettings {
   trackId: string;
+  raceMode: 'QUICK_RACE' | 'FULL_RACE';
+  enableQualifying: boolean;
   raceLaps: number;
   difficulty: AiDifficulty;
   weather: WeatherPreset;
@@ -85,6 +87,7 @@ export interface GuestInputPacket {
   autoGear: boolean;
   drivingAssist: DrivingAssistLevel;
   pitToggle: boolean;
+  pitRequestedOverride: boolean | null;
   nextCompound: TireCompound | null;
   resetPressed: boolean;
 }
@@ -129,12 +132,28 @@ export interface NetRacerMeta {
   nextCompound: TireCompound;
   jackLiftM: number;
   wheelDetachM: number;
+  pitStopsCompleted: number;
+  mandatoryPitLap: number;
+  serviceTimer: number;
+  serviceDuration: number;
+  preWorkDuration: number;
+  unscheduled: boolean;
+  servedPenaltySec: number;
+  aquaplaning: number;
+  tireDirt: number;
+  dirtyAir: number;
+  qualiTimeSec: number | null;
+  qualiEliminatedRound: 0 | 1 | 2;
+  gridPosition: number;
+  bestLapTime: number | null;
 }
 
 /** 방장 → 게스트: 5Hz 레이스 진행 메타 스냅샷 */
 export interface RaceMetaSnapshot {
   seq: number;
   phase: SessionPhase;
+  qualiRound: 0 | 1 | 2 | 3;
+  playerCanAdvanceQuali: boolean;
   lightsCount: number;
   raceElapsedSec: number;
   sectorYellowFlags: [boolean, boolean, boolean];

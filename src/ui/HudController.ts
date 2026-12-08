@@ -31,6 +31,7 @@ import {
   type KeyAction,
   type KeyBindings,
 } from '../input/KeyBindings';
+import type { NetRole } from '../net/Protocol';
 import {
   TIRE_COMPOUND_SPECS,
   type TireCompound,
@@ -275,7 +276,7 @@ export class HudController {
   private readonly summaryTbodyEl = document.getElementById('summary-tbody')!;
   private readonly btnSummaryLobby = document.getElementById('btn-summary-lobby')!;
   private readonly btnSummaryPodium = document.getElementById('btn-summary-podium')!;
-  private readonly btnSummaryPrimary = document.getElementById('btn-summary-primary')!;
+  private readonly btnSummaryPrimary = document.getElementById('btn-summary-primary') as HTMLButtonElement;
 
   private readonly btnCam = document.getElementById('btn-cam')!;
   private readonly btnLine = document.getElementById('btn-line')!;
@@ -397,6 +398,8 @@ export class HudController {
   private readonly callbacks: HudCallbacks;
   private towerTick = 0;
   private lastSummaryPhase: SessionPhase | null = null;
+  private lastSummaryKey = '';
+  private netRole: NetRole = 'solo';
 
   constructor(
     track: TrackSpline,
@@ -471,6 +474,7 @@ export class HudController {
     this.btnQgSkip.addEventListener('click', callbacks.onSkipQualifying);
     this.btnQgGoOut.addEventListener('click', () => callbacks.onQualiLaunchFromGarage());
     this.btnSummaryPrimary.addEventListener('click', () => {
+      if (this.netRole === 'guest') return;
       const phase = this.lastSummaryPhase;
       this.hideSummaryModal();
       if (phase === 'QUALI_RESULTS') {
@@ -885,6 +889,12 @@ export class HudController {
   public hideSummaryModal(): void {
     this.summaryModal.classList.add('hidden');
     this.lastSummaryPhase = null;
+    this.lastSummaryKey = '';
+  }
+
+  /** 멀티플레이 역할(solo | host | guest)에 맞춰 퀄리 스킵 및 결과 모달 진행 권한을 조정한다. */
+  public setMultiplayerRole(role: NetRole): void {
+    this.netRole = role;
   }
 
   public setTeamDisplay(teamShortName: string, driverCode: string, primaryHex: string): void {
@@ -1786,7 +1796,12 @@ export class HudController {
 
     // Qualifying / Race Results Summary Modal
     if (snapshot.phase === 'QUALI_RESULTS' || snapshot.phase === 'RACE_RESULTS') {
-      if (this.lastSummaryPhase !== snapshot.phase) {
+      const summaryKey = `${snapshot.phase}_${snapshot.qualiRound}_${snapshot.racers
+        .slice(0, 5)
+        .map((r) => `${r.id}:${r.qualiTimeSec ?? ''}`)
+        .join(',')}`;
+      if (this.lastSummaryPhase !== snapshot.phase || this.lastSummaryKey !== summaryKey) {
+        this.lastSummaryKey = summaryKey;
         this.openSummaryModal(snapshot);
       }
     } else if (this.lastSummaryPhase !== null) {
@@ -2258,7 +2273,7 @@ export class HudController {
     } else {
       this.rcSessionEl.textContent = `${isFull ? 'FULL RACE' : 'QUICK RACE'} · LAP ${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`;
     }
-    this.btnSkipQuali.classList.toggle('hidden', !isQuali);
+    this.btnSkipQuali.classList.toggle('hidden', !isQuali || this.netRole === 'guest');
     this.rcGhostEl.classList.toggle('hidden', !snapshot.ghostMode);
     this.rcBlueFlagEl.classList.toggle('hidden', !snapshot.playerBlueFlag);
 
@@ -2426,13 +2441,21 @@ export class HudController {
     this.summaryColTimeEl.textContent = isQuali ? 'QUALI TIME' : 'GAP / TIME';
     this.summaryColBestEl.classList.toggle('hidden', isQuali);
     this.btnSummaryPodium.classList.toggle('hidden', isQuali);
-    if (isQuali) {
-      this.btnSummaryPrimary.textContent =
-        isFull && snapshot.playerCanAdvanceQuali && snapshot.qualiRound < 3
-          ? `Q${snapshot.qualiRound + 1} 진출 →`
-          : '본 레이스 출발 →';
+    if (this.netRole === 'guest') {
+      this.btnSummaryPrimary.disabled = true;
+      this.btnSummaryPrimary.textContent = isQuali
+        ? '방장이 다음 세션을 시작할 때까지 대기 중...'
+        : '방장이 다음 레이스를 시작할 때까지 대기 중...';
     } else {
-      this.btnSummaryPrimary.textContent = isFull ? '풀 레이스 다시 도전' : '다시 레이스';
+      this.btnSummaryPrimary.disabled = false;
+      if (isQuali) {
+        this.btnSummaryPrimary.textContent =
+          isFull && snapshot.playerCanAdvanceQuali && snapshot.qualiRound < 3
+            ? `Q${snapshot.qualiRound + 1} 진출 →`
+            : '본 레이스 출발 →';
+      } else {
+        this.btnSummaryPrimary.textContent = isFull ? '풀 레이스 다시 도전' : '다시 레이스';
+      }
     }
 
     // 본 레이스 전체 차량 중 최단 베스트랩(Fastest Lap) 탐색
@@ -2600,10 +2623,16 @@ export class HudController {
 
     const { minX, minZ, scale, offsetX, offsetY } = this.minimapTransform;
 
-    // 본 레이스 및 시간제 퀄리파잉 트랙/피트 출입차 AI 차량 마커 표시
-    if (snapshot.mode !== 'TIME_TRIAL' && (snapshot.phase !== 'QUALIFYING' || inTimedQuali)) {
+    const inMultiShootout = snapshot.phase === 'QUALIFYING' && this.netRole !== 'solo';
+
+    // 본 레이스, 시간제 퀄리파잉, 및 멀티 동시 퀄리파잉 차량 마커 표시
+    if (
+      snapshot.mode !== 'TIME_TRIAL' &&
+      (snapshot.phase !== 'QUALIFYING' || inTimedQuali || inMultiShootout)
+    ) {
       for (const r of snapshot.racers) {
         if (r.isPlayer) continue;
+        if (inMultiShootout && (r.id.startsWith('ai_') || r.qualiEliminatedRound > 0)) continue;
         if (inTimedQuali && !r.qualiOnTrack && !r.qualiInPitExit) continue;
         const px = offsetX + (r.physics.state.x - minX) * scale;
         const py = offsetY + (r.physics.state.z - minZ) * scale;
