@@ -6,7 +6,7 @@ import {
   type DecodedCarPose,
   type DecodedPoseSnapshot,
   type GuestHelloPacket,
-  type GuestInputPacket,
+  type GuestStatePacket,
   type NetRaceEvent,
   type RaceMetaSnapshot,
   type RaceStartPacket,
@@ -21,7 +21,7 @@ export interface RoomClientHandlers {
   onLobbyState?: (state: RoomLobbyState, fromPeerId: string) => void;
   onGuestHello?: (packet: GuestHelloPacket, fromPeerId: string) => void;
   onRaceStart?: (packet: RaceStartPacket, fromPeerId: string) => void;
-  onGuestInput?: (packet: GuestInputPacket, fromPeerId: string) => void;
+  onGuestState?: (packet: GuestStatePacket, fromPeerId: string) => void;
   onPoseSnapshot?: (snapshot: DecodedPoseSnapshot, fromPeerId: string) => void;
   onRaceMeta?: (meta: RaceMetaSnapshot, fromPeerId: string) => void;
   onRaceEvent?: (event: NetRaceEvent, fromPeerId: string) => void;
@@ -42,13 +42,15 @@ export class RoomClient {
   private sendLobbyFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
   private sendHelloFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
   private sendStartFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
-  private sendInputFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
+  private sendGuestStateFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
   private sendPoseFn: ((data: Uint8Array, target?: string) => Promise<void>) | null = null;
   private sendMetaFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
   private sendEventFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
-  /** 혼잡 시 오래된 포즈를 버리고 최신 1프레임만 대기시키기 위한 백프레셔 상태 */
+  /** 혼잡 시 오래된 포즈/상태를 버리고 최신 1프레임만 대기시키기 위한 백프레셔 상태 */
   private poseSendInFlight = false;
   private pendingPoseFrame: { bytes: Uint8Array; target?: string } | null = null;
+  private stateSendInFlight = false;
+  private pendingGuestState: { packet: GuestStatePacket; target?: string } | null = null;
 
   constructor(roomCode: string, handlers: RoomClientHandlers) {
     this.roomCode = normalizeRoomCode(roomCode);
@@ -71,7 +73,7 @@ export class RoomClient {
     const lobbyAct = room.makeAction<JsonValue>('lobby');
     const helloAct = room.makeAction<JsonValue>('hello');
     const startAct = room.makeAction<JsonValue>('start');
-    const inputAct = room.makeAction<JsonValue>('input');
+    const guestStateAct = room.makeAction<JsonValue>('gstate');
     const poseAct = room.makeAction<Uint8Array>('pose');
     const metaAct = room.makeAction<JsonValue>('meta');
     const eventAct = room.makeAction<JsonValue>('event');
@@ -79,7 +81,8 @@ export class RoomClient {
     this.sendLobbyFn = (data, target) => lobbyAct.send(data, target ? { target } : undefined);
     this.sendHelloFn = (data, target) => helloAct.send(data, target ? { target } : undefined);
     this.sendStartFn = (data, target) => startAct.send(data, target ? { target } : undefined);
-    this.sendInputFn = (data, target) => inputAct.send(data, target ? { target } : undefined);
+    this.sendGuestStateFn = (data, target) =>
+      guestStateAct.send(data, target ? { target } : undefined);
     this.sendPoseFn = (data, target) => poseAct.send(data, target ? { target } : undefined);
     this.sendMetaFn = (data, target) => metaAct.send(data, target ? { target } : undefined);
     this.sendEventFn = (data, target) => eventAct.send(data, target ? { target } : undefined);
@@ -111,9 +114,9 @@ export class RoomClient {
           handlers.onRaceStart?.(data as unknown as RaceStartPacket, ctx.peerId);
         }
       }),
-      inputAct.onMessage((data, ctx) => {
+      guestStateAct.onMessage((data, ctx) => {
         if (!this.closed && data && typeof data === 'object') {
-          handlers.onGuestInput?.(data as unknown as GuestInputPacket, ctx.peerId);
+          handlers.onGuestState?.(data as unknown as GuestStatePacket, ctx.peerId);
         }
       }),
       poseAct.onMessage((data, ctx) => {
@@ -179,9 +182,35 @@ export class RoomClient {
     void this.sendStartFn(packet as unknown as JsonValue, targetPeerId).catch(() => {});
   }
 
-  public sendGuestInput(packet: GuestInputPacket, targetPeerId?: string): void {
-    if (this.closed || !this.sendInputFn) return;
-    void this.sendInputFn(packet as unknown as JsonValue, targetPeerId).catch(() => {});
+  public sendGuestState(packet: GuestStatePacket, targetPeerId?: string): void {
+    if (this.closed || !this.sendGuestStateFn) return;
+    if (this.stateSendInFlight) {
+      // 대기 중인 덮어쓰기 시 단발성 투표 명령은 유실되지 않도록 병합 보존
+      const prev = this.pendingGuestState?.packet;
+      const merged: GuestStatePacket = {
+        ...packet,
+        qualiSkipVoteToggle: Boolean(packet.qualiSkipVoteToggle || prev?.qualiSkipVoteToggle),
+        restartVote: packet.restartVote ?? prev?.restartVote ?? null,
+      };
+      this.pendingGuestState = { packet: merged, target: targetPeerId };
+      return;
+    }
+    this.dispatchGuestState(packet, targetPeerId);
+  }
+
+  private dispatchGuestState(packet: GuestStatePacket, targetPeerId?: string): void {
+    if (this.closed || !this.sendGuestStateFn) return;
+    this.stateSendInFlight = true;
+    void this.sendGuestStateFn(packet as unknown as JsonValue, targetPeerId)
+      .catch(() => {})
+      .finally(() => {
+        this.stateSendInFlight = false;
+        const queued = this.pendingGuestState;
+        this.pendingGuestState = null;
+        if (queued && !this.closed) {
+          this.dispatchGuestState(queued.packet, queued.target);
+        }
+      });
   }
 
   public sendPoseSnapshot(
@@ -231,6 +260,8 @@ export class RoomClient {
     this.closed = true;
     this.poseSendInFlight = false;
     this.pendingPoseFrame = null;
+    this.stateSendInFlight = false;
+    this.pendingGuestState = null;
     for (const unsub of this.unsubscribers) {
       try {
         unsub();

@@ -1,9 +1,6 @@
 import type { AiDifficulty } from '../ai/AiDriver';
-import type { DrivingAssistLevel } from '../input/DrivingAssistConfig';
-import type { QteDirection } from '../input/InputManager';
 import type { TireCompound } from '../physics/CarPhysics';
 import type {
-  PitQteState,
   PitStopStage,
   PodiumEntry,
   QualiMode,
@@ -12,11 +9,9 @@ import type {
   RaceControlAlert,
   RaceSfxEvent,
   SessionPhase,
-  TireSetItem,
   WeatherPreset,
   WeatherState,
 } from '../race/RaceSessionManager';
-import type { SurfaceType } from '../track/types';
 
 /** 네트워크 역할 구분 */
 export type NetRole = 'solo' | 'host' | 'guest';
@@ -83,27 +78,52 @@ export interface GuestHelloPacket {
   ready: boolean;
 }
 
-/** 게스트 → 방장: 30~60Hz 주행 입력 패킷 */
-export interface GuestInputPacket {
+/** 게스트 → 방장: 하이브리드 로컬 60fps 물리 계산 후 30Hz로 송신하는 본인 차량 상태 패킷 */
+export interface GuestStatePacket {
   clientId: string;
   seq: number;
-  steer: number;
+  sessionSeq: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  roll: number;
+  bounceY: number;
+  steerAngle: number;
+  wheelSpinAngle: number;
+  speedMps: number;
+  vx: number;
+  vz: number;
+  rpm: number;
+  trackProgressT: number;
+  cumDist: number;
+  latOff: number;
+  gear: number;
   throttle: number;
   brake: number;
-  shiftUp: boolean;
-  shiftDown: boolean;
-  autoGear: boolean;
-  drivingAssist: DrivingAssistLevel;
-  pitToggle: boolean;
-  pitRequestedOverride: boolean | null;
-  nextCompound: TireCompound | null;
-  resetPressed: boolean;
-  qteDirection: QteDirection | null;
-  qteActionPressed: boolean;
-  qualiLaunch: boolean;
-  qualiTireSetId: string | null;
-  qualiSkipVoteToggle: boolean;
-  restartVote: 'propose' | 'yes' | 'no' | null;
+  drsActive: boolean;
+  frontWingDamage: number;
+  chassisDamage: number;
+  tireCompound: TireCompound;
+  tireLife: number;
+  lap: number;
+  penaltySeconds: number;
+  retired: boolean;
+  finished: boolean;
+  finishTime: number | null;
+  bestLapTime: number | null;
+  pitStage: PitStopStage;
+  pitStopsCompleted: number;
+  jackLiftM: number;
+  wheelDetachM: number;
+  qualiSubPhase: QualiSubPhase;
+  qualiRunStage: QualiRunStage;
+  qualiOnTrack: boolean;
+  qualiInPitExit: boolean;
+  qualiTimeSec: number | null;
+  qualiSkipVoteToggle?: boolean;
+  restartVote?: 'propose' | 'yes' | 'no' | null;
 }
 
 /** ESC 레이스/퀄리 재시작 전원 동의 투표 상태 */
@@ -116,27 +136,11 @@ export interface RestartVoteState {
   remainingSec: number;
 }
 
-/** 방장 시뮬레이션의 원격 게스트 개별 시간제 퀄리파잉 스냅샷 */
-export interface RemoteHumanQualiSnapshot {
-  subPhase: QualiSubPhase;
-  runStage: QualiRunStage;
-  qualiOnTrack: boolean;
-  qualiInPitExit: boolean;
-  garageExitProgress: number;
-  garageReturnProgress: number;
-  fittedTireSetId: string | null;
-}
-
 /** 방장이 브로드캐스트할 때 RaceSessionManager에서 수집하는 멀티 확장 상태 */
 export interface HostBroadcastExtras {
+  sessionSeq: number;
   qualiSkipVoteIds: string[];
   qualiSkipRequired: number;
-  remoteQualiStates: Map<string, RemoteHumanQualiSnapshot>;
-  remoteWeekendTires: Map<string, TireSetItem[]>;
-  remoteJumpStarts: Map<string, { triggered: boolean; penaltySec: number }>;
-  remoteBlueFlags: Map<string, boolean>;
-  remoteSlowdowns: Map<string, number>;
-  remoteEvents: Array<{ racerId: string; alert?: RaceControlAlert; sfx?: RaceSfxEvent }>;
 }
 
 /** 레이스 시작 시 참가자-차량 매핑 정보 */
@@ -162,7 +166,7 @@ export interface RaceStartPacket {
   gridOrder: string[];
 }
 
-/** 레이스 진행 중 동기화되는 차량별 경량 메타 상태 (기본값 0/false/null 생략으로 6KB 미만 유지) */
+/** 레이스 진행 중 동기화되는 차량별 초경량 메타 상태 (게스트 본인 HUD/피트/퀄리는 로컬 계산) */
 export interface NetRacerMeta {
   id: string;
   position: number;
@@ -182,46 +186,17 @@ export interface NetRacerMeta {
   bestLapTime?: number | null;
   frontWingDamage?: number;
   chassisDamage?: number;
-  pitRequested?: boolean;
-  nextCompound?: TireCompound;
   jackLiftM?: number;
   wheelDetachM?: number;
-  mandatoryPitLap?: number;
-  serviceTimer?: number;
-  serviceDuration?: number;
-  preWorkDuration?: number;
-  unscheduled?: boolean;
-  servedPenaltySec?: number;
-  aquaplaning?: number;
-  tireDirt?: number;
-  dirtyAir?: number;
-  qualiSubPhase?: QualiSubPhase;
   qualiRunStage?: QualiRunStage;
   qualiOnTrack?: boolean;
   qualiInPitExit?: boolean;
-  garageExitProgress?: number;
-  garageReturnProgress?: number;
-  fittedTireSetId?: string | null;
-  currentLapTime?: number;
-  lastLapTime?: number | null;
-  sectorTimes?: [number | null, number | null, number | null];
-  lastCompletedSectors?: [number | null, number | null, number | null];
-  trackLimitWarnings?: number;
-  currentLapInvalid?: boolean;
-  surface?: SurfaceType;
-  slipRatio?: number;
-  kerbIntensity?: number;
-  blueFlag?: boolean;
-  jumpStartTriggered?: boolean;
-  jumpStartPenaltySec?: number;
-  slowdownRemainingSec?: number;
-  qte?: PitQteState;
-  weekendTires?: TireSetItem[];
 }
 
 /** 방장 → 게스트: 레이스 진행 메타 스냅샷 */
 export interface RaceMetaSnapshot {
   seq: number;
+  sessionSeq: number;
   phase: SessionPhase;
   qualiRound: 0 | 1 | 2 | 3;
   qualiMode: QualiMode;
