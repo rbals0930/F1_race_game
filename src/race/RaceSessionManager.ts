@@ -3,8 +3,10 @@ import { DEFAULT_DRIVING_ASSIST, type DrivingAssistLevel } from '../input/Drivin
 import type { ControlInput, QteDirection } from '../input/InputManager';
 import type {
   DecodedCarPose,
+  HostBroadcastExtras,
   RaceMetaSnapshot,
   RaceStartPacket,
+  RemoteHumanQualiSnapshot,
 } from '../net/Protocol';
 import { CarPhysics, type TireCompound } from '../physics/CarPhysics';
 import type { PodiumEntry } from '../render/PodiumCeremony';
@@ -528,9 +530,35 @@ export interface SessionSnapshot {
   qualiState: QualiSessionState;
   weekendTires: TireSetItem[];
   weekendTireSummary: Record<TireCompound, CompoundStockSummary> | null;
+  /** 멀티플레이 퀄리파잉 전원 동의 스킵 투표 현황 */
+  qualiSkipVoteCount: number;
+  qualiSkipRequired: number;
+  playerVotedQualiSkip: boolean;
   /** 고스트 모드 활성 여부 (true면 차량 간 충돌 OFF 및 AI 반투명 표시) */
   ghostMode: boolean;
   sfxEvents: RaceSfxEvent[];
+}
+
+interface HumanTimedQualiState {
+  subPhase: QualiSubPhase;
+  runStage: QualiRunStage;
+  pitSubStage:
+    | 'GARAGE_EXIT'
+    | 'EXITING'
+    | 'ENTERING'
+    | 'TO_BOX_STOP'
+    | 'BOX_STOP_HOLD'
+    | 'PUSH_TO_GARAGE';
+  pitTimer: number;
+  pitSPos: number;
+  pitLat: number;
+  pitEntryStartS: number;
+  pitEntryStartLat: number;
+  pitEntrySlope: number;
+  pitSpeed: number;
+  garageExitProgress: number;
+  garageReturnProgress: number;
+  fittedTireSetId: string | null;
 }
 
 function isWetTire(c: TireCompound): boolean {
@@ -609,9 +637,21 @@ export class RaceSessionManager {
   /** 멀티플레이 고정 슬롯 순서 (순위 정렬 시에도 포즈 패킷 1:1 매핑을 유지) */
   private netSlotOrder: string[] = [];
   private netRacerById = new Map<string, RaceRacer>();
-  /** 멀티플레이 방장 시뮬레이션 시 원격 게스트 입력 및 주행 보조 맵 */
+  /** 멀티플레이 방장 시뮬레이션 시 원격 게스트 입력 및 주행 보조/퀄리/타이어/점프스타트 맵 */
   private remoteInputs: Map<string, ControlInput> | null = null;
   private remoteDrivingAssists = new Map<string, DrivingAssistLevel>();
+  private remoteHumanQualiStates = new Map<string, HumanTimedQualiState>();
+  private remoteTireInventories = new Map<string, TireInventory>();
+  private remoteJumpStartStates = new Map<
+    string,
+    { triggered: boolean; severe: boolean; penaltySec: number; initialGridCum: number }
+  >();
+  private remoteBlueFlags = new Map<string, boolean>();
+  private remoteYellowPrevAhead = new Map<string, Map<string, boolean>>();
+  private remoteYellowOvertakeCooldowns = new Map<string, number>();
+  private remoteDrsOpen = new Map<string, boolean>();
+  private remotePlayerEvents: Array<{ racerId: string; alert?: RaceControlAlert; sfx?: RaceSfxEvent }> = [];
+  private qualiSkipVoteIds = new Set<string>();
   /** 멀티플레이 게스트 모드에서 방장 메타 스냅샷으로 덮어쓰는 상태 */
   private netGuestWeatherOverride: WeatherState | null = null;
   private netGuestTeamPitCrewStates: Array<{
@@ -620,6 +660,11 @@ export class RaceSessionManager {
     scrambling01: number;
   }> | null = null;
   private netGuestPodiumEntries: PodiumEntry[] | null = null;
+  private netGuestWeekendTires: TireSetItem[] | null = null;
+  private netGuestJumpStart = { triggered: false, penaltySec: 0 };
+  private netGuestSlowdownSec = 0;
+  private netGuestQualiSkipVoteIds: string[] = [];
+  private netGuestQualiSkipRequired = 1;
 
   private resetMultiplayerState(): void {
     this.isMultiplayerSession = false;
@@ -627,14 +672,58 @@ export class RaceSessionManager {
     this.netRacerById.clear();
     this.remoteInputs = null;
     this.remoteDrivingAssists.clear();
+    this.remoteHumanQualiStates.clear();
+    this.remoteTireInventories.clear();
+    this.remoteJumpStartStates.clear();
+    this.remoteBlueFlags.clear();
+    this.remoteYellowPrevAhead.clear();
+    this.remoteYellowOvertakeCooldowns.clear();
+    this.remoteDrsOpen.clear();
+    this.remotePlayerEvents = [];
+    this.qualiSkipVoteIds.clear();
     this.netGuestWeatherOverride = null;
     this.netGuestTeamPitCrewStates = null;
     this.netGuestPodiumEntries = null;
+    this.netGuestWeekendTires = null;
+    this.netGuestJumpStart = { triggered: false, penaltySec: 0 };
+    this.netGuestSlowdownSec = 0;
+    this.netGuestQualiSkipVoteIds = [];
+    this.netGuestQualiSkipRequired = 1;
   }
 
   /** 게스트 환경에서는 방장 메타의 날씨/예보 스냅샷을 우선 반환한다. */
   private getActiveWeatherState(): WeatherState {
     return this.netGuestWeatherOverride ?? this.weatherManager.getState();
+  }
+
+  /** 호스트는 로컬 알림으로, 원격 게스트는 개인 이벤트 큐로 알림을 전달한다. */
+  private pushRacerAlert(
+    r: RaceRacer,
+    text: string,
+    tone: RaceControlAlert['tone'],
+    ttl = 3.0
+  ): void {
+    if (r.isPlayer) {
+      this.pushAlert(text, tone, ttl);
+    } else if (r.isRemotePlayer) {
+      this.remotePlayerEvents.push({ racerId: r.id, alert: { text, tone, ttl } });
+    }
+  }
+
+  /** 관전 포커스 대상은 로컬 오디오로, 원격 게스트 본인 효과음은 해당 게스트 클라이언트로 전달한다. */
+  private pushRacerSfx(r: RaceRacer, event: RaceSfxEvent): void {
+    const focusId = this.getAudioFocusRacerId();
+    if (r.id === focusId) {
+      this.sfxEvents.push(event);
+    }
+    if (r.isRemotePlayer) {
+      this.remotePlayerEvents.push({ racerId: r.id, sfx: event });
+    }
+  }
+
+  /** 게스트 전용: 방장으로부터 전달받은 개인 알림을 즉시 표시한다. */
+  public pushExternalAlert(alert: RaceControlAlert): void {
+    this.alert = { ...alert };
   }
 
   private lightsTimer = 0;
@@ -1255,8 +1344,12 @@ export class RaceSessionManager {
     return true;
   }
 
-  /** 풀 레이스 시간제 퀄리파잉 개러지 대기 중 시뮬레이션 배속(x1 / x5 / x15)을 설정한다. */
+  /** 풀 레이스 시간제 퀄리파잉 개러지 대기 중 시뮬레이션 배속(x1 / x5 / x15)을 설정한다(멀티플레이는 x1 고정). */
   public setQualiTimeScale(scale: 1 | 5 | 15): void {
+    if (this.isMultiplayerSession) {
+      this.qualiState.timeScale = 1;
+      return;
+    }
     if (
       this.mode !== 'FULL_RACE' ||
       this.phase !== 'QUALIFYING' ||
@@ -1268,9 +1361,183 @@ export class RaceSessionManager {
     this.qualiState.timeScale = scale;
   }
 
+  /** 멀티플레이 원격 게스트의 개러지 주말 타이어 세트를 선택·장착한다. */
+  public selectRemoteQualiTireSet(racerId: string, setId: string): boolean {
+    const r = this.racers.find((item) => item.id === racerId);
+    const hq = this.remoteHumanQualiStates.get(racerId);
+    const inv = this.remoteTireInventories.get(racerId);
+    if (
+      !r ||
+      !hq ||
+      !inv ||
+      this.mode !== 'FULL_RACE' ||
+      this.phase !== 'QUALIFYING' ||
+      this.qualiState.mode !== 'TIMED' ||
+      hq.subPhase !== 'GARAGE'
+    ) {
+      return false;
+    }
+    const equipped = inv.equipSet(setId, false);
+    if (!equipped) return false;
+    r.physics.setTireSet(equipped.compound, equipped.life);
+    hq.fittedTireSetId = equipped.id;
+    const lifePct = Math.round(equipped.life * 100);
+    this.pushRacerAlert(
+      r,
+      `타이어 장착: ${equipped.label} ${equipped.compound.toUpperCase()} (${equipped.used ? `중고 ${lifePct}%` : '새 타이어 100%'})`,
+      'info',
+      2.2
+    );
+    return true;
+  }
+
+  /** 멀티플레이 원격 게스트를 개러지에서 피트레인을 거쳐 트랙으로 직접 출차시킨다. */
+  public launchRemoteFromGarage(racerId: string): boolean {
+    const r = this.racers.find((item) => item.id === racerId);
+    const hq = this.remoteHumanQualiStates.get(racerId);
+    const inv = this.remoteTireInventories.get(racerId);
+    if (
+      !r ||
+      !hq ||
+      r.qualiEliminatedRound > 0 ||
+      this.mode !== 'FULL_RACE' ||
+      this.phase !== 'QUALIFYING' ||
+      this.qualiState.mode !== 'TIMED' ||
+      hq.subPhase !== 'GARAGE' ||
+      this.qualiState.timeRemainingSec <= 2
+    ) {
+      return false;
+    }
+    const fitted = inv?.getFittedSet();
+    if (inv && fitted) {
+      inv.equipSet(fitted.id, true);
+      hq.fittedTireSetId = fitted.id;
+    }
+    const pitSign = this.track.getPitSideSign();
+    const gPose = this.getTeamGaragePose(r.pit.teamIndex, r.garageBaySlot);
+    hq.subPhase = 'PIT_OUT';
+    hq.runStage = 'OUT_LAP';
+    hq.garageExitProgress = 0;
+    hq.garageReturnProgress = 0;
+    hq.pitSubStage = 'GARAGE_EXIT';
+    hq.pitTimer = 0;
+    hq.pitSPos = gPose.bayS;
+    hq.pitLat = pitSign * (gPose.pitEdgeW + 19.4);
+    hq.pitSpeed = 0;
+    r.qualiOnTrack = false;
+    r.qualiInPitExit = true;
+    r.qualiRunStage = 'OUT_LAP';
+    this.pushRacerAlert(
+      r,
+      'PIT EXIT · 개러지에서 피트레인으로 직접 출차합니다 (80 km/h 리미터)',
+      'info',
+      2.8
+    );
+    return true;
+  }
+
+  /** 멀티플레이 퀄리파잉 중 생존 인간 참가자의 스킵 동의 투표를 토글하고 전원 동의 시 즉시 스킵한다. */
+  public toggleQualiSkipVote(racerId: string): { agreed: number; required: number; triggered: boolean } {
+    if (this.phase !== 'QUALIFYING') {
+      return { agreed: 0, required: 1, triggered: false };
+    }
+    if (!this.isMultiplayerSession) {
+      this.skipQualifying();
+      return { agreed: 1, required: 1, triggered: true };
+    }
+    const activeHumans = this.racers.filter(
+      (r) => (r.isPlayer || r.isRemotePlayer) && r.qualiEliminatedRound === 0
+    );
+    const required = Math.max(1, activeHumans.length);
+    const voter = activeHumans.find((r) => r.id === racerId);
+    if (!voter) {
+      return { agreed: this.qualiSkipVoteIds.size, required, triggered: false };
+    }
+    if (this.qualiSkipVoteIds.has(racerId)) {
+      this.qualiSkipVoteIds.delete(racerId);
+    } else {
+      this.qualiSkipVoteIds.add(racerId);
+    }
+
+    const activeIds = new Set(activeHumans.map((r) => r.id));
+    for (const id of [...this.qualiSkipVoteIds]) {
+      if (!activeIds.has(id)) this.qualiSkipVoteIds.delete(id);
+    }
+
+    const agreed = this.qualiSkipVoteIds.size;
+    if (agreed >= required) {
+      this.qualiSkipVoteIds.clear();
+      this.skipQualifying();
+      return { agreed, required, triggered: true };
+    }
+
+    for (const h of activeHumans) {
+      this.pushRacerAlert(
+        h,
+        `${voter.driver.code} 퀄리 스킵 동의 (${agreed}/${required}) · 전원 동의 시 즉시 스킵`,
+        'info',
+        2.6
+      );
+    }
+    return { agreed, required, triggered: false };
+  }
+
+  /** 멀티플레이 ESC 전원 동의 재시작 시 현재 퀄리파잉 라운드를 처음부터 다시 시작한다. */
+  public restartCurrentQualifying(): void {
+    if (!this.isMultiCarRace()) return;
+    this.startQualifyingRound();
+  }
+
+  /** 방장 브로드캐스트용 확장 메타 및 게스트 개인 이벤트 큐를 수집·비움 처리한다. */
+  public getHostBroadcastExtras(): HostBroadcastExtras {
+    const activeHumans = this.racers.filter(
+      (r) => (r.isPlayer || r.isRemotePlayer) && r.qualiEliminatedRound === 0
+    );
+    const remoteQualiStates = new Map<string, RemoteHumanQualiSnapshot>();
+    for (const [id, hq] of this.remoteHumanQualiStates.entries()) {
+      const r = this.racers.find((item) => item.id === id);
+      remoteQualiStates.set(id, {
+        subPhase: hq.subPhase,
+        runStage: hq.runStage,
+        qualiOnTrack: Boolean(r?.qualiOnTrack),
+        qualiInPitExit: Boolean(r?.qualiInPitExit),
+        garageExitProgress: hq.garageExitProgress,
+        garageReturnProgress: hq.garageReturnProgress,
+        fittedTireSetId: hq.fittedTireSetId,
+      });
+    }
+    const remoteWeekendTires = new Map<string, TireSetItem[]>();
+    for (const [id, inv] of this.remoteTireInventories.entries()) {
+      remoteWeekendTires.set(id, inv.getSets());
+    }
+    const remoteJumpStarts = new Map<string, { triggered: boolean; penaltySec: number }>();
+    for (const [id, js] of this.remoteJumpStartStates.entries()) {
+      remoteJumpStarts.set(id, { triggered: js.triggered, penaltySec: js.penaltySec });
+    }
+    const remoteSlowdowns = new Map<string, number>();
+    for (const r of this.racers) {
+      if (r.isRemotePlayer) {
+        remoteSlowdowns.set(r.id, this.racerSlowdownTimers.get(r.id) ?? 0);
+      }
+    }
+    const events = this.remotePlayerEvents;
+    this.remotePlayerEvents = [];
+    return {
+      qualiSkipVoteIds: Array.from(this.qualiSkipVoteIds),
+      qualiSkipRequired: Math.max(1, activeHumans.length),
+      remoteQualiStates,
+      remoteWeekendTires,
+      remoteJumpStarts,
+      remoteBlueFlags: new Map(this.remoteBlueFlags),
+      remoteSlowdowns,
+      remoteEvents: events,
+    };
+  }
+
   /** 풀 레이스 시간제 퀄리파잉 중 개러지 내부에서 피트레인을 거쳐 트랙으로 직접 출차한다. */
   public launchPlayerFromGarage(): boolean {
     if (
+      this.player.qualiEliminatedRound > 0 ||
       this.mode !== 'FULL_RACE' ||
       this.phase !== 'QUALIFYING' ||
       this.qualiState.mode !== 'TIMED' ||
@@ -1666,6 +1933,10 @@ export class RaceSessionManager {
       racerById.set(racer.id, racer);
       if (isLocalPlayer) {
         this.player = racer;
+      } else if (!isGuest) {
+        const remoteInv = new TireInventory();
+        remoteInv.reset(isFullMode ? WEEKEND_TIRE_ALLOCATION : QUICK_RACE_TIRE_ALLOCATION);
+        this.remoteTireInventories.set(racer.id, remoteInv);
       }
     }
 
@@ -1944,6 +2215,8 @@ export class RaceSessionManager {
     this.netGuestWeatherOverride = { ...meta.weather };
     this.netGuestTeamPitCrewStates = meta.teamPitCrewStates.map((s) => ({ ...s }));
     this.netGuestPodiumEntries = meta.podiumEntries.length > 0 ? meta.podiumEntries : null;
+    this.netGuestQualiSkipVoteIds = [...meta.qualiSkipVoteIds];
+    this.netGuestQualiSkipRequired = Math.max(1, meta.qualiSkipRequired);
 
     const metaById = new Map(meta.racers.map((m) => [m.id, m]));
     for (const r of this.racers) {
@@ -1955,6 +2228,9 @@ export class RaceSessionManager {
       r.qualiTimeSec = m.qualiTimeSec;
       r.qualiEliminatedRound = m.qualiEliminatedRound;
       r.gridPosition = m.gridPosition;
+      r.qualiOnTrack = m.qualiOnTrack;
+      r.qualiInPitExit = m.qualiInPitExit;
+      r.qualiRunStage = m.qualiRunStage;
       r.physics.state.lap = m.lap;
       r.physics.state.tireLife = m.tireLife;
       r.physics.state.tireCompound = m.tireCompound;
@@ -1967,6 +2243,19 @@ export class RaceSessionManager {
       r.physics.state.tireDirt = m.tireDirt;
       r.physics.state.dirtyAir = m.dirtyAir;
       r.physics.state.bestLapTime = m.bestLapTime;
+      r.physics.state.currentLapTime = m.currentLapTime;
+      r.physics.state.lastLapTime = m.lastLapTime;
+      r.physics.state.sectorTimes = [...m.sectorTimes] as [number | null, number | null, number | null];
+      r.physics.state.lastCompletedSectors = [...m.lastCompletedSectors] as [
+        number | null,
+        number | null,
+        number | null,
+      ];
+      r.physics.state.trackLimitWarnings = m.trackLimitWarnings;
+      r.physics.state.currentLapInvalid = m.currentLapInvalid;
+      r.physics.state.surface = m.surface;
+      r.physics.state.slipRatio = m.slipRatio;
+      r.physics.state.kerbIntensity = m.kerbIntensity;
       r.pit.stage = m.pitStage;
       if (!(preserveLocalPitRequest && r.isPlayer)) {
         r.pit.requested = m.pitRequested;
@@ -1981,10 +2270,55 @@ export class RaceSessionManager {
       r.pit.preWorkDuration = m.preWorkDuration;
       r.pit.unscheduled = m.unscheduled;
       r.pit.servedPenaltySec = m.servedPenaltySec;
+
+      if (r.isPlayer) {
+        this.playerBlueFlag = m.blueFlag;
+        this.netGuestJumpStart = {
+          triggered: m.jumpStartTriggered,
+          penaltySec: m.jumpStartPenaltySec,
+        };
+        this.netGuestSlowdownSec = m.slowdownRemainingSec;
+        if (m.qte) {
+          r.pit.qte = { ...m.qte, sequence: [...m.qte.sequence] };
+        }
+        if (m.weekendTires) {
+          this.netGuestWeekendTires = m.weekendTires.map((t) => ({ ...t }));
+        }
+        // 게스트 본인 섹터 완료 시 로컬 섹터 색상(green/yellow) 동기화
+        for (let sIdx = 0; sIdx < 3; sIdx++) {
+          const stVal = m.sectorTimes[sIdx];
+          if (stVal !== null) {
+            this.playerCurrentSectorStatuses[sIdx] = m.currentLapInvalid ? 'yellow' : 'green';
+          } else if (m.lastCompletedSectors[sIdx] !== null) {
+            this.playerLastLapSectorStatuses[sIdx] = 'green';
+            this.playerCurrentSectorStatuses[sIdx] = 'none';
+          }
+        }
+      }
     }
 
     // 타이밍 타워 및 결과표가 호스트 순위와 일치하도록 position 기준 정렬
     this.racers.sort((a, b) => a.position - b.position);
+
+    // 게스트 본인 퀄리파잉 상태 동기화 (풀 레이스 시간제 / 퀵 레이스 원샷 모두 지원)
+    const selfMeta = this.player ? metaById.get(this.player.id) : undefined;
+    this.qualiState = {
+      ...this.qualiState,
+      mode: meta.qualiMode,
+      round: meta.qualiRound,
+      subPhase: selfMeta?.qualiSubPhase ?? 'ON_TRACK',
+      runStage: selfMeta?.qualiRunStage ?? 'FLYING_LAP',
+      timeRemainingSec: meta.qualiTimeRemainingSec,
+      totalDurationSec: meta.qualiTotalDurationSec,
+      timeScale: 1,
+      trackEvolution01: meta.trackEvolution01,
+      carsOnTrackCount: meta.carsOnTrackCount,
+      bestLapSec: this.player?.qualiTimeSec ?? null,
+      lastLapSec: selfMeta?.lastLapTime ?? null,
+      fittedTireSetId: selfMeta?.fittedTireSetId ?? this.qualiState.fittedTireSetId,
+      garageExitProgress: selfMeta?.garageExitProgress ?? 0,
+      garageReturnProgress: selfMeta?.garageReturnProgress ?? 0,
+    };
 
     // 호스트가 먼저 완주해 POST_RACE_SPECTATE에 들어가도 아직 주행 중인 게스트 화면은 RACING 유지
     const localPlayerDone = Boolean(
@@ -2007,14 +2341,14 @@ export class RaceSessionManager {
               : 'dry';
       }
       if (meta.phase === 'QUALIFYING') {
-        this.qualiState.mode = 'ONESHOT';
-        this.qualiState.round = meta.qualiRound;
         if (prevPhase !== 'QUALIFYING' || prevQualiRound !== meta.qualiRound) {
           this.alert = null;
           this.pushAlert(
-            meta.qualiRound > 0
-              ? `멀티 Q${meta.qualiRound} 슛아웃 시작! (1랩 타임어택)`
-              : '멀티 원샷 퀄리파잉 시작! (1랩 타임어택)',
+            meta.qualiMode === 'TIMED'
+              ? `Q${Math.max(1, meta.qualiRound)} 시간제 퀄리파잉 시작 · 개러지에서 출차하세요!`
+              : meta.qualiRound > 0
+                ? `멀티 Q${meta.qualiRound} 슛아웃 시작! (1랩 타임어택)`
+                : '멀티 원샷 퀄리파잉 시작! (1랩 타임어택)',
             'info',
             4.2
           );
@@ -2150,6 +2484,8 @@ export class RaceSessionManager {
   private startQualifyingRound(): void {
     this.phase = 'QUALIFYING';
     this.lightsCount = 0;
+    this.qualiSkipVoteIds.clear();
+    this.remoteHumanQualiStates.clear();
     this.resetYellowFlagState();
     this.resetPenaltyState();
     const qWet = this.weatherManager.getState().trackWetness;
@@ -2162,8 +2498,8 @@ export class RaceSessionManager {
             ? 'soft'
             : 'medium';
 
-    if (this.isMultiplayerSession) {
-      // 멀티플레이 퀵(원샷)/풀(Q1·Q2·Q3) 퀄리파잉: 생존 인간 참가자 전원 동시 1랩 슛아웃
+    if (this.isMultiplayerSession && (this.mode !== 'FULL_RACE' || this.qualiRound === 0)) {
+      // 멀티플레이 퀵(원샷) 퀄리파잉: 참가자 전원 동시 1랩 슛아웃
       const startS = this.track.totalLength * 0.94;
       const initCum = -(this.track.totalLength * 0.06);
       let activeCount = 0;
@@ -2276,7 +2612,7 @@ export class RaceSessionManager {
     // 피트 출구(teamIndex 큰 순서)에 가까운 AI부터 순차 출차 스케줄을 배정해 피트 트래픽 겹침 없이 실물리 주행 개시
     this.aiQualiStates.clear();
     const activeAis = this.racers
-      .filter((r) => !r.isPlayer && r.qualiEliminatedRound === 0)
+      .filter((r) => !r.isPlayer && !r.isRemotePlayer && r.qualiEliminatedRound === 0)
       .sort((a, b) => b.pit.teamIndex - a.pit.teamIndex || a.garageBaySlot - b.garageBaySlot);
 
     for (const r of this.racers) {
@@ -2284,6 +2620,33 @@ export class RaceSessionManager {
         r.qualiTimeSec = null;
       }
       this.placeRacerInGarage(r);
+      if (r.isRemotePlayer) {
+        const inv = this.remoteTireInventories.get(r.id);
+        const remoteEquip =
+          inv?.equipBestAvailable(qualiTire, false) ??
+          inv?.equipBestAvailable('soft', false) ??
+          inv?.equipBestAvailable('medium', false);
+        if (remoteEquip) {
+          r.physics.setTireSet(remoteEquip.compound, remoteEquip.life);
+        } else {
+          r.physics.setTireCompound(qualiTire);
+        }
+        this.remoteHumanQualiStates.set(r.id, {
+          subPhase: 'GARAGE',
+          runStage: 'GARAGE',
+          pitSubStage: 'GARAGE_EXIT',
+          pitTimer: 0,
+          pitSPos: 0,
+          pitLat: 0,
+          pitSpeed: 0,
+          pitEntryStartS: -252,
+          pitEntryStartLat: 0,
+          pitEntrySlope: 0,
+          fittedTireSetId: remoteEquip?.id ?? null,
+          garageExitProgress: 0,
+          garageReturnProgress: 0,
+        });
+      }
     }
 
     const refSec = this.getReferenceLapSec();
@@ -2325,7 +2688,26 @@ export class RaceSessionManager {
         : this.qualiRound === 2
           ? 'Q2 개러지 대기 (4분) · 상위 10위 이내 진출 시 Q3 진출!'
           : 'Q3 파이널 슛아웃 (3분) · 폴 포지션에 도전하세요!';
-    this.pushAlert(targetMsg, 'info', 4.5);
+    if (this.player.qualiEliminatedRound > 0) {
+      this.pushAlert(`Q${this.qualiRound} 관전 모드 · Q${this.player.qualiEliminatedRound}에서 탈락하여 개러지 대기`, 'info', 4.0);
+    } else {
+      this.pushAlert(targetMsg, 'info', 4.5);
+    }
+    if (this.isMultiplayerSession) {
+      for (const r of this.racers) {
+        if (!r.isRemotePlayer) continue;
+        if (r.qualiEliminatedRound > 0) {
+          this.pushRacerAlert(
+            r,
+            `Q${this.qualiRound} 관전 모드 · Q${r.qualiEliminatedRound} 탈락 (다른 참가자 진행 중)`,
+            'info',
+            4.0
+          );
+        } else {
+          this.pushRacerAlert(r, targetMsg, 'info', 4.5);
+        }
+      }
+    }
   }
 
   public skipQualifying(): void {
@@ -2473,6 +2855,14 @@ export class RaceSessionManager {
     this.aiWetCrossoverBias.clear();
 
     // 22대 차량을 2x2 F1 스탠딩 그리드 위치에 정렬하고 날씨에 맞춘 본선 타이어 장착
+    this.qualiSkipVoteIds.clear();
+    this.remoteHumanQualiStates.clear();
+    this.remoteJumpStartStates.clear();
+    this.remoteBlueFlags.clear();
+    this.remoteYellowPrevAhead.clear();
+    this.remoteYellowOvertakeCooldowns.clear();
+    this.remoteDrsOpen.clear();
+
     const sortedByGrid = [...this.racers].sort((a, b) => a.gridPosition - b.gridPosition);
     const aiCompounds: TireCompound[] = ['soft', 'medium', 'medium', 'hard'];
     let aiStratIdx = 0;
@@ -2507,6 +2897,28 @@ export class RaceSessionManager {
         this.playerWearAnchorDist = r.physics.state.cumulativeDistance;
         this.playerWearAnchorLife = r.physics.state.tireLife;
         this.playerObservedWearPerLap = null;
+      } else if (this.isMultiCarRace() && r.isRemotePlayer) {
+        const remoteInv = this.remoteTireInventories.get(r.id);
+        const equipped =
+          remoteInv?.equipBestAvailable(startTire, true) ??
+          remoteInv?.equipBestAvailable('medium', true) ??
+          remoteInv?.equipBestAvailable('soft', true) ??
+          remoteInv?.equipBestAvailable('hard', true);
+        if (equipped) {
+          startTire = equipped.compound;
+          r.physics.setTireSet(equipped.compound, equipped.life);
+        } else {
+          r.physics.setTireCompound(startTire);
+        }
+        this.remoteJumpStartStates.set(r.id, {
+          triggered: false,
+          severe: false,
+          penaltySec: 0,
+          initialGridCum: -slotDistBehind,
+        });
+        this.remoteBlueFlags.set(r.id, false);
+        this.remoteYellowOvertakeCooldowns.set(r.id, 0);
+        this.remoteDrsOpen.set(r.id, false);
       } else {
         r.physics.setTireCompound(startTire);
       }
@@ -2519,6 +2931,13 @@ export class RaceSessionManager {
         if (!this.tireInventory.hasAvailableForPit(r.pit.nextCompound)) {
           const order: TireCompound[] = ['hard', 'medium', 'soft', 'intermediate', 'wet'];
           const fallback = order.find((c) => this.tireInventory.hasAvailableForPit(c));
+          if (fallback) r.pit.nextCompound = fallback;
+        }
+      } else if (r.isRemotePlayer && this.isMultiCarRace()) {
+        const remoteInv = this.remoteTireInventories.get(r.id);
+        if (remoteInv?.hasAnyAvailableForPit() && !remoteInv.hasAvailableForPit(r.pit.nextCompound)) {
+          const order: TireCompound[] = ['hard', 'medium', 'soft', 'intermediate', 'wet'];
+          const fallback = order.find((c) => remoteInv.hasAvailableForPit(c));
           if (fallback) r.pit.nextCompound = fallback;
         }
       }
@@ -2670,6 +3089,9 @@ export class RaceSessionManager {
     this.collisionSoundCooldown = Math.max(0, this.collisionSoundCooldown - dt);
     this.aiPenaltyAlertCooldown = Math.max(0, this.aiPenaltyAlertCooldown - dt);
     this.yellowOvertakeCooldown = Math.max(0, this.yellowOvertakeCooldown - dt);
+    for (const [rid, cd] of this.remoteYellowOvertakeCooldowns) {
+      this.remoteYellowOvertakeCooldowns.set(rid, Math.max(0, cd - dt));
+    }
     this.radioDirtCooldown = Math.max(0, this.radioDirtCooldown - dt);
     this.radioDirtyAirCooldown = Math.max(0, this.radioDirtyAirCooldown - dt);
     this.radioAquaCooldown = Math.max(0, this.radioAquaCooldown - dt);
@@ -2767,7 +3189,7 @@ export class RaceSessionManager {
     }
 
     if (this.phase === 'QUALIFYING') {
-      if (this.isMultiplayerSession) {
+      if (this.isMultiplayerSession && this.qualiState.mode === 'ONESHOT') {
         this.weatherManager.step(dt, false);
         const qWetness = this.weatherManager.getState().trackWetness;
         const participants = this.racers.filter(
@@ -2831,15 +3253,15 @@ export class RaceSessionManager {
           });
           if (ev?.type === 'corner_cut_penalty') {
             this.applyRacerSlowdown(r.id, 1.5, 44.4);
-            if (r.isPlayer) {
-              this.pushAlert(
-                `CORNER CUTTING! +${ev.addedPenaltySec ?? 3}.0s · 1.5초 출력 제한 (총 +${ev.penaltySeconds}s)`,
-                'penalty',
-                3.0
-              );
-            }
-          } else if (ev?.type === 'track_limit_penalty' && r.isPlayer) {
-            this.pushAlert(
+            this.pushRacerAlert(
+              r,
+              `CORNER CUTTING! +${ev.addedPenaltySec ?? 3}.0s · 1.5초 출력 제한 (총 +${ev.penaltySeconds}s)`,
+              'penalty',
+              3.0
+            );
+          } else if (ev?.type === 'track_limit_penalty') {
+            this.pushRacerAlert(
+              r,
               `QUALI TRACK LIMITS! +${ev.addedPenaltySec ?? 2}.0s (총 +${ev.penaltySeconds}s)`,
               'penalty',
               2.8
@@ -2856,13 +3278,12 @@ export class RaceSessionManager {
               this.recordSector(r, 2, s3);
             }
             r.qualiTimeSec = ev.lapTime + r.physics.state.penaltySeconds;
-            if (r.isPlayer) {
-              this.pushAlert(
-                `퀄리 랩 완주: ${r.qualiTimeSec.toFixed(3)}s · 다른 참가자 완주 대기 중`,
-                'info',
-                3.5
-              );
-            }
+            this.pushRacerAlert(
+              r,
+              `퀄리 랩 완주: ${r.qualiTimeSec.toFixed(3)}s · 다른 참가자 완주 대기 중`,
+              'info',
+              3.5
+            );
           }
         }
         if (participants.length === 0 || participants.every((r) => r.qualiTimeSec !== null)) {
@@ -2976,12 +3397,68 @@ export class RaceSessionManager {
 
       for (const r of this.racers) {
         if (r.isPlayer) continue;
-        const remoteIn = r.isRemotePlayer ? this.remoteInputs?.get(r.id) : undefined;
+        if (r.isRemotePlayer) {
+          const remoteIn: ControlInput = this.remoteInputs?.get(r.id) ?? {
+            steer: 0,
+            throttle: 0,
+            brake: 0,
+            shiftUpPressed: false,
+            shiftDownPressed: false,
+            cameraTogglePressed: false,
+            lineTogglePressed: false,
+            gearModeTogglePressed: false,
+            resetPressed: false,
+            pausePressed: false,
+            activeDevice: 'keyboard',
+            anyInputTriggered: false,
+          };
+          const js = this.remoteJumpStartStates.get(r.id);
+          const assist = this.remoteDrivingAssists.get(r.id) ?? DEFAULT_DRIVING_ASSIST;
+          r.physics.step(dt, remoteIn, {
+            holdOnGrid: false,
+            gridStandingAssist: true,
+            trackLimitsEnabled: false,
+            speedCapMps: js?.triggered ? 15.0 : undefined,
+            drivingAssist: assist,
+          });
+          if (js) {
+            const rGridSt = r.physics.state;
+            if (
+              !js.triggered &&
+              (rGridSt.forwardSpeed > 0.8 || rGridSt.cumulativeDistance > js.initialGridCum + 0.6)
+            ) {
+              js.triggered = true;
+              const severe = remainingToGo >= 1.5 || rGridSt.cumulativeDistance >= 0;
+              js.severe = severe;
+              js.penaltySec = severe ? 20 : 15;
+              rGridSt.penaltySeconds += js.penaltySec;
+              this.pushRacerAlert(
+                r,
+                severe
+                  ? 'SEVERE JUMP START! +20.0s · 출발 후 6.0초 출력 제한'
+                  : 'JUMP START! +15.0s · 출발 후 4.5초 출력 제한',
+                'penalty',
+                4.5
+              );
+            } else if (js.triggered && !js.severe && rGridSt.cumulativeDistance >= 0) {
+              js.severe = true;
+              js.penaltySec = 20;
+              rGridSt.penaltySeconds += 5;
+              this.pushRacerAlert(
+                r,
+                'SEVERE JUMP START! +20.0s · 출발 후 6.0초 출력 제한',
+                'penalty',
+                4.5
+              );
+            }
+          }
+          continue;
+        }
         r.physics.step(
           dt,
           {
             steer: 0,
-            throttle: remoteIn ? remoteIn.throttle : 0.75,
+            throttle: 0.75,
             brake: 0,
             shiftUpPressed: false,
             shiftDownPressed: false,
@@ -3014,6 +3491,28 @@ export class RaceSessionManager {
           );
         } else {
           this.pushAlert('LIGHTS OUT AND AWAY WE GO!', 'info', 2.5);
+        }
+        if (this.isMultiplayerSession) {
+          for (const r of this.racers) {
+            if (!r.isRemotePlayer) continue;
+            this.pushRacerSfx(r, { type: 'light_beep', isGo: true });
+            const js = this.remoteJumpStartStates.get(r.id);
+            if (js?.triggered) {
+              this.applyRacerSlowdown(
+                r.id,
+                js.severe ? 6.0 : 4.5,
+                js.severe ? 22.2 : 27.8
+              );
+              this.pushRacerAlert(
+                r,
+                `LIGHTS OUT · 점프 스타트 출력 제한 작동 (${js.severe ? '6.0' : '4.5'}s)`,
+                'penalty',
+                3.8
+              );
+            } else {
+              this.pushRacerAlert(r, 'LIGHTS OUT AND AWAY WE GO!', 'info', 2.5);
+            }
+          }
         }
       }
       return;
@@ -3280,6 +3779,17 @@ export class RaceSessionManager {
               } else {
                 this.pushAlert('PIT ENTRY · 피트레인 진입 감속 중 (목표 80 km/h)', 'info', 2.4);
               }
+            } else if (r.isRemotePlayer) {
+              if (isUnscheduled) {
+                this.pushRacerAlert(
+                  r,
+                  `UNSCHEDULED PIT! 미예약 피트 진입 · 팀원 긴급 출동 (+${r.pit.crewDelaySec.toFixed(1)}s 지연)`,
+                  'warn',
+                  3.6
+                );
+              } else {
+                this.pushRacerAlert(r, 'PIT ENTRY · 피트레인 진입 감속 중 (목표 80 km/h)', 'info', 2.4);
+              }
             }
           }
         }
@@ -3435,7 +3945,7 @@ export class RaceSessionManager {
       });
 
       if (
-        r.isPlayer &&
+        (r.isPlayer || r.isRemotePlayer) &&
         pitStopsEnabled &&
         !st.finished &&
         r.pit.stage === 'NONE' &&
@@ -3450,15 +3960,19 @@ export class RaceSessionManager {
           (postStepS > pitEntryWindowEnd || postStepS < 200);
         if (passedEntry) {
           r.pit.requested = false;
-          this.pitStrategy.manualOverride = false;
-          this.pushAlert('STAY OUT · 피트 입구 통과 — 피트 예약 자동 해제', 'info', 2.8);
-          this.pushTeamRadio(
-            '피트 진입로를 지나쳤습니다. 이번 랩 스테이 아웃 처리합니다.',
-            'info',
-            3.8,
-            2,
-            'user_ack'
-          );
+          if (r.isPlayer) {
+            this.pitStrategy.manualOverride = false;
+            this.pushAlert('STAY OUT · 피트 입구 통과 — 피트 예약 자동 해제', 'info', 2.8);
+            this.pushTeamRadio(
+              '피트 진입로를 지나쳤습니다. 이번 랩 스테이 아웃 처리합니다.',
+              'info',
+              3.8,
+              2,
+              'user_ack'
+            );
+          } else {
+            this.pushRacerAlert(r, 'STAY OUT · 피트 입구 통과 — 피트 예약 자동 해제', 'info', 2.8);
+          }
         }
       }
 
@@ -3487,6 +4001,13 @@ export class RaceSessionManager {
           this.prevFocusDrsOpen = drsNow;
         }
       }
+      if (r.isRemotePlayer && !st.finished) {
+        const prevRemoteDrs = this.remoteDrsOpen.get(r.id) ?? false;
+        if (drsNow !== prevRemoteDrs) {
+          this.remoteDrsOpen.set(r.id, drsNow);
+          this.pushRacerSfx(r, { type: 'drs_chime', open: drsNow });
+        }
+      }
 
       if (
         ev?.type === 'sector_complete' &&
@@ -3504,12 +4025,15 @@ export class RaceSessionManager {
         }
       }
 
-      if (r.isPlayer && !st.finished) {
-        const pSt = r.physics.state;
-        this.recordCurrentLapTrace(pSt.trackProgressT, pSt.currentLapTime, pSt.cumulativeDistance);
-        this.updateLiveDelta(dt, pSt.trackProgressT, pSt.currentLapTime, pSt.cumulativeDistance);
+      if ((r.isPlayer || r.isRemotePlayer) && !st.finished) {
+        if (r.isPlayer) {
+          const pSt = r.physics.state;
+          this.recordCurrentLapTrace(pSt.trackProgressT, pSt.currentLapTime, pSt.cumulativeDistance);
+          this.updateLiveDelta(dt, pSt.trackProgressT, pSt.currentLapTime, pSt.cumulativeDistance);
+        }
         if (ev?.type === 'track_limit_warning') {
-          this.pushAlert(
+          this.pushRacerAlert(
+            r,
             ev.warnings === 4
               ? 'FINAL WARNING (4/4) · 흑백기! 다음 이탈 시 +3.0s'
               : `TRACK LIMITS WARNING (${ev.warnings}/4)`,
@@ -3517,14 +4041,16 @@ export class RaceSessionManager {
             2.4
           );
         } else if (ev?.type === 'track_limit_penalty') {
-          this.pushAlert(
+          this.pushRacerAlert(
+            r,
             `TRACK LIMITS PENALTY! +${ev.addedPenaltySec ?? 3}.0s (총 +${ev.penaltySeconds}s)`,
             'penalty',
             3.0
           );
         } else if (ev?.type === 'corner_cut_penalty') {
           this.applyRacerSlowdown(r.id, 1.5, 44.4);
-          this.pushAlert(
+          this.pushRacerAlert(
+            r,
             `CORNER CUTTING! +${ev.addedPenaltySec ?? 3}.0s · 1.5초 출력 제한 (총 +${ev.penaltySeconds}s)`,
             'penalty',
             3.0
@@ -3808,6 +4334,12 @@ export class RaceSessionManager {
         ) {
           return false;
         }
+        if (r.isRemotePlayer) {
+          const hq = this.remoteHumanQualiStates.get(r.id);
+          if (hq && hq.subPhase !== 'ON_TRACK' && hq.subPhase !== 'CHECKERED') {
+            return false;
+          }
+        }
         return true;
       }
       return r.pit.stage === 'NONE';
@@ -3931,12 +4463,21 @@ export class RaceSessionManager {
             a.applyImpactDamage(normImpact, allowRetire);
             b.applyImpactDamage(normImpact, allowRetire);
             const focusId = this.getAudioFocusRacerId();
-            if (
-              (this.racers[i].id === focusId || this.racers[j].id === focusId) &&
-              this.collisionSoundCooldown <= 0
-            ) {
-              this.sfxEvents.push({ type: 'collision', intensity: normImpact });
-              this.collisionSoundCooldown = 0.25;
+            if (this.collisionSoundCooldown <= 0) {
+              const ra = this.racers[i];
+              const rb = this.racers[j];
+              if (ra.id === focusId || rb.id === focusId) {
+                this.sfxEvents.push({ type: 'collision', intensity: normImpact });
+                this.collisionSoundCooldown = 0.25;
+              }
+              if (ra.isRemotePlayer) {
+                this.pushRacerSfx(ra, { type: 'collision', intensity: normImpact });
+                this.collisionSoundCooldown = 0.25;
+              }
+              if (rb.isRemotePlayer) {
+                this.pushRacerSfx(rb, { type: 'collision', intensity: normImpact });
+                this.collisionSoundCooldown = 0.25;
+              }
             }
           }
         }
@@ -3947,7 +4488,7 @@ export class RaceSessionManager {
   /** 미예약 피트 진입 및 페널티 소화 시 2단계 피트 QTE 상태를 초기화한다. */
   private initPlayerPitQte(r: RaceRacer, rawPenaltySec: number): void {
     const pit = r.pit;
-    if (!r.isPlayer || (!pit.unscheduled && pit.servedPenaltySec <= 0)) {
+    if ((!r.isPlayer && !r.isRemotePlayer) || (!pit.unscheduled && pit.servedPenaltySec <= 0)) {
       pit.qte = createInitialPitQteState();
       return;
     }
@@ -4054,7 +4595,7 @@ export class RaceSessionManager {
             qte.feedbackText = '시퀀스 완료! 교체 -0.4s · 타이밍 바 준비!';
             qte.feedbackTone = 'perfect';
             qte.feedbackTimer = 1.1;
-            this.sfxEvents.push({ type: 'qte_feedback', result: 'perfect' });
+            this.pushRacerSfx(r, { type: 'qte_feedback', result: 'perfect' });
             return;
           }
           qte.feedbackText =
@@ -4063,7 +4604,7 @@ export class RaceSessionManager {
               : '준비 입력 성공!';
           qte.feedbackTone = 'good';
           qte.feedbackTimer = 0.7;
-          this.sfxEvents.push({ type: 'qte_feedback', result: 'hit' });
+          this.pushRacerSfx(r, { type: 'qte_feedback', result: 'hit' });
         } else {
           qte.seqMistakes += 1;
           qte.seqLockoutTimer = 0.25;
@@ -4072,7 +4613,7 @@ export class RaceSessionManager {
           qte.feedbackText = '오입력! 크루 혼선 (+0.25s)';
           qte.feedbackTone = 'bad';
           qte.feedbackTimer = 0.8;
-          this.sfxEvents.push({ type: 'qte_feedback', result: 'bad' });
+          this.pushRacerSfx(r, { type: 'qte_feedback', result: 'bad' });
         }
       }
 
@@ -4100,21 +4641,23 @@ export class RaceSessionManager {
             pit.preWorkDuration += 2.0;
             pit.serviceDuration += 2.0;
             qte.feedbackText = 'EARLY! FIA 조기 접촉 위반 (+2.0s)';
-            this.pushAlert('FIA 조기 접촉 위반! 페널티 소화 중 재정차 +2.0s', 'penalty', 2.8);
-            this.pushTeamRadio(
-              '너무 빨랐습니다! 페널티 카운트다운 종료 전 접촉으로 FIA 2초 추가 대기입니다!',
-              'urgent',
-              4.2,
-              4,
-              'strategy'
-            );
+            this.pushRacerAlert(r, 'FIA 조기 접촉 위반! 페널티 소화 중 재정차 +2.0s', 'penalty', 2.8);
+            if (r.isPlayer) {
+              this.pushTeamRadio(
+                '너무 빨랐습니다! 페널티 카운트다운 종료 전 접촉으로 FIA 2초 추가 대기입니다!',
+                'urgent',
+                4.2,
+                4,
+                'strategy'
+              );
+            }
           } else {
             pit.serviceDuration += 0.8;
             qte.feedbackText = 'EARLY! 크루 엇갈림 (+0.8s)';
           }
           qte.feedbackTone = 'bad';
           qte.feedbackTimer = 1.6;
-          this.sfxEvents.push({ type: 'qte_feedback', result: 'bad' });
+          this.pushRacerSfx(r, { type: 'qte_feedback', result: 'bad' });
           qte.stage = 'DONE';
           return;
         }
@@ -4126,7 +4669,7 @@ export class RaceSessionManager {
           qte.feedbackText = 'PERFECT RELEASE! 초고속 개시 (-0.45s)';
           qte.feedbackTone = 'perfect';
           qte.feedbackTimer = 1.6;
-          this.sfxEvents.push({ type: 'qte_feedback', result: 'perfect' });
+          this.pushRacerSfx(r, { type: 'qte_feedback', result: 'perfect' });
           qte.stage = 'DONE';
           return;
         }
@@ -4136,7 +4679,7 @@ export class RaceSessionManager {
           qte.feedbackText = 'GOOD! 정상 작업 개시';
           qte.feedbackTone = 'good';
           qte.feedbackTimer = 1.4;
-          this.sfxEvents.push({ type: 'qte_feedback', result: 'good' });
+          this.pushRacerSfx(r, { type: 'qte_feedback', result: 'good' });
           qte.stage = 'DONE';
           return;
         }
@@ -4146,7 +4689,7 @@ export class RaceSessionManager {
         qte.feedbackText = 'LATE! 크루 반응 지연 (+1.0s)';
         qte.feedbackTone = 'bad';
         qte.feedbackTimer = 1.5;
-        this.sfxEvents.push({ type: 'qte_feedback', result: 'bad' });
+        this.pushRacerSfx(r, { type: 'qte_feedback', result: 'bad' });
         qte.stage = 'DONE';
         return;
       }
@@ -4158,7 +4701,7 @@ export class RaceSessionManager {
         qte.feedbackText = 'MISS! 입력 시간 초과 (+1.0s)';
         qte.feedbackTone = 'bad';
         qte.feedbackTimer = 1.5;
-        this.sfxEvents.push({ type: 'qte_feedback', result: 'bad' });
+        this.pushRacerSfx(r, { type: 'qte_feedback', result: 'bad' });
         qte.stage = 'DONE';
       }
     }
@@ -4295,7 +4838,9 @@ export class RaceSessionManager {
   /** 풀 레이스 시간제 퀄리파잉(개러지 대기·배속·100% 실물리 AI 출차/주행/피트 복귀·트랙 진화)을 갱신한다. */
   private stepTimedQualifying(dt: number, playerInput: ControlInput): void {
     const canFastForward =
-      this.qualiState.subPhase === 'GARAGE' && this.qualiState.timeScale > 1;
+      !this.isMultiplayerSession &&
+      this.qualiState.subPhase === 'GARAGE' &&
+      this.qualiState.timeScale > 1;
     const subSteps = canFastForward ? this.qualiState.timeScale : 1;
     const total = this.track.totalLength;
     const pitSign = this.track.getPitSideSign();
@@ -4308,7 +4853,7 @@ export class RaceSessionManager {
     const PIT_EXIT_END_S = this.track.getPitExitEndS(95);
     const PIT_LIMIT_MPS = 22.2;
 
-    // 다른 차량이 개러지 바로 앞 피트 패스트레인을 지나고 있는지 확인해 연쇄 출차 시 겹침 방지
+    // 다른 차량(호스트·원격 게스트·AI)이 개러지 바로 앞 피트 패스트레인을 지나고 있는지 확인해 연쇄 출차 시 겹침 방지
     const isAiPitExitBlocked = (selfRacer: RaceRacer, myBoxS: number): boolean => {
       if (
         this.qualiState.subPhase === 'PIT_OUT' &&
@@ -4319,6 +4864,18 @@ export class RaceSessionManager {
       }
       for (const o of this.racers) {
         if (o.id === selfRacer.id || o.isPlayer) continue;
+        if (o.isRemotePlayer) {
+          const hq = this.remoteHumanQualiStates.get(o.id);
+          if (
+            hq &&
+            hq.subPhase === 'PIT_OUT' &&
+            hq.pitSPos >= myBoxS - 18 &&
+            hq.pitSPos <= myBoxS + 26
+          ) {
+            return true;
+          }
+          continue;
+        }
         const os = this.aiQualiStates.get(o.id);
         if (!os) continue;
         if (
@@ -4332,10 +4889,11 @@ export class RaceSessionManager {
       return false;
     };
 
-    // 피트 패스트레인 주행 중인 AI의 전방 피트 차량 안전 간격 속도 상한
+    // 피트 패스트레인 주행 중인 차량의 전방 피트 차량 안전 간격 속도 상한
     const getPitLaneAheadCap = (selfRacer: RaceRacer, myS: number, baseV: number): number => {
       let capped = baseV;
       if (
+        !selfRacer.isPlayer &&
         (this.qualiState.subPhase === 'PIT_OUT' || this.qualiState.subPhase === 'PIT_IN') &&
         this.qualiPitSPos > myS &&
         this.qualiPitSPos - myS < 14
@@ -4344,6 +4902,16 @@ export class RaceSessionManager {
       }
       for (const o of this.racers) {
         if (o.id === selfRacer.id || o.isPlayer) continue;
+        if (o.isRemotePlayer) {
+          const hq = this.remoteHumanQualiStates.get(o.id);
+          if (hq && (hq.subPhase === 'PIT_OUT' || hq.subPhase === 'PIT_IN')) {
+            const gap = hq.pitSPos - myS;
+            if (gap > 0 && gap < 14) {
+              capped = Math.min(capped, Math.max(0, (gap - 6.5) * 2.5));
+            }
+          }
+          continue;
+        }
         const os = this.aiQualiStates.get(o.id);
         if (!os) continue;
         if (
@@ -4369,16 +4937,35 @@ export class RaceSessionManager {
         this.qualiPostCheckeredTimer = 0;
         // 체커기 발동 시 아웃랩 주행 중이던 AI는 즉시 인랩으로 전환해 직접 피트로 복귀시킨다 (소멸 금지)
         for (const r of this.racers) {
-          if (r.isPlayer) continue;
+          if (r.isPlayer || r.isRemotePlayer) continue;
           const aiSt = this.aiQualiStates.get(r.id);
           if (aiSt && aiSt.stage === 'OUT_LAP') {
             aiSt.stage = 'IN_LAP';
             r.qualiRunStage = 'IN_LAP';
           }
         }
+        if (this.isMultiplayerSession) {
+          for (const r of this.racers) {
+            if (!r.isRemotePlayer || r.qualiEliminatedRound > 0) continue;
+            const hq = this.remoteHumanQualiStates.get(r.id);
+            if (hq && hq.subPhase === 'ON_TRACK') {
+              hq.subPhase = 'CHECKERED';
+              this.pushRacerAlert(
+                r,
+                hq.runStage === 'FLYING_LAP'
+                  ? '체커기(CHECKERED)! 어택 랩 완주 또는 피트레인 진입 시 종료됩니다'
+                  : '체커기(CHECKERED)! 피트레인으로 진입하면 개러지 복귀 후 종료됩니다',
+                'warn',
+                4.0
+              );
+            }
+          }
+        }
         if (this.qualiState.subPhase === 'GARAGE') {
           const anyFlying = this.racers.some(
-            (r) => !r.isPlayer && this.aiQualiStates.get(r.id)?.stage === 'FLYING_LAP'
+            (r) =>
+              (!r.isPlayer && !r.isRemotePlayer && this.aiQualiStates.get(r.id)?.stage === 'FLYING_LAP') ||
+              (r.isRemotePlayer && this.remoteHumanQualiStates.get(r.id)?.runStage === 'FLYING_LAP')
           );
           if (anyFlying) {
             this.pushAlert('체커기(CHECKERED)! 주행 중인 차량 완주·피트 복귀 중...', 'warn', 4.0);
@@ -4445,10 +5032,13 @@ export class RaceSessionManager {
 
       // 1) 모든 AI 차량 100% 실물리 + 실제 개러지/피트 입출차 상태 머신 갱신
       let onTrackCount =
-        this.qualiState.subPhase === 'ON_TRACK' || this.qualiState.subPhase === 'CHECKERED' ? 1 : 0;
+        this.player.qualiEliminatedRound === 0 &&
+        (this.qualiState.subPhase === 'ON_TRACK' || this.qualiState.subPhase === 'CHECKERED')
+          ? 1
+          : 0;
 
       for (const r of this.racers) {
-        if (r.isPlayer || r.qualiEliminatedRound > 0) continue;
+        if (r.isPlayer || r.isRemotePlayer || r.qualiEliminatedRound > 0) continue;
         const aiSt = this.aiQualiStates.get(r.id);
         if (!aiSt) {
           this.placeRacerInGarage(r);
@@ -4770,14 +5360,47 @@ export class RaceSessionManager {
           aiSt.stage = 'GARAGE';
         }
       }
+      // 1.5) 원격 게스트 시간제 퀄리파잉 상태 머신 스텝 (호스트와 동등 실물리 + 개러지/피트 출·입차)
+      if (this.isMultiplayerSession) {
+        for (const r of this.racers) {
+          if (!r.isRemotePlayer) continue;
+          if (r.qualiEliminatedRound > 0) {
+            this.placeRacerInGarage(r);
+            r.qualiOnTrack = false;
+            r.qualiInPitExit = false;
+            continue;
+          }
+          const hq = this.remoteHumanQualiStates.get(r.id);
+          if (!hq) {
+            this.placeRacerInGarage(r);
+            continue;
+          }
+          if (hq.subPhase === 'ON_TRACK' || hq.subPhase === 'CHECKERED') {
+            onTrackCount++;
+          } else if (hq.subPhase === 'PIT_OUT' || hq.subPhase === 'PIT_IN') {
+            onTrackCount++;
+          }
+          this.stepRemoteHumanTimedQuali(r, hq, subDt, qWet, total, pitSign, (s, v) =>
+            getPitLaneAheadCap(r, s, v)
+          );
+        }
+      }
       this.qualiState.carsOnTrackCount = onTrackCount;
 
-      // 2) 플레이어 서브 페이즈 처리 (subSteps > 1일 때는 GARAGE 상태만 존재)
+      // 2) 호스트(플레이어) 서브 페이즈 처리 (subSteps > 1일 때는 GARAGE 상태만 존재)
       const tIdx = this.player.pit.teamIndex;
       const boxS = getTeamPitBoxS(tIdx);
       const bayS = boxS + (this.player.garageBaySlot === 0 ? 2.2 : -2.2);
 
-      if (this.qualiState.subPhase === 'GARAGE') {
+      if (this.player.qualiEliminatedRound > 0) {
+        this.qualiState.subPhase = 'GARAGE';
+        this.qualiState.runStage = 'GARAGE';
+        this.qualiState.garageExitProgress = 0;
+        this.qualiState.garageReturnProgress = 0;
+        this.player.qualiOnTrack = false;
+        this.player.qualiInPitExit = false;
+        this.placeRacerInGarage(this.player);
+      } else if (this.qualiState.subPhase === 'GARAGE') {
         this.qualiState.garageExitProgress = 0;
         this.qualiState.garageReturnProgress = 0;
         this.placeRacerInGarage(this.player);
@@ -5012,15 +5635,19 @@ export class RaceSessionManager {
             this.qualiState.garageExitProgress = 0;
             this.qualiState.garageReturnProgress = 0;
             if (this.qualiState.timeRemainingSec <= 0) {
-              this.pushAlert('체커기 · 개러지 복귀 완료! 퀄리파잉 라운드를 종료합니다', 'info', 2.6);
-              this.finalizeQualifyingGrid();
-              return;
+              if (!this.isMultiplayerSession) {
+                this.pushAlert('체커기 · 개러지 복귀 완료! 퀄리파잉 라운드를 종료합니다', 'info', 2.6);
+                this.finalizeQualifyingGrid();
+                return;
+              }
+              this.pushAlert('체커기 · 개러지 복귀 완료! 다른 참가자 종료 대기 중', 'info', 3.0);
+            } else {
+              this.pushAlert(
+                `GARAGE RETURN · 개러지 주차 완료 (타이어 잔여 ${Math.round(this.player.physics.state.tireLife * 100)}%)`,
+                'info',
+                2.6
+              );
             }
-            this.pushAlert(
-              `GARAGE RETURN · 개러지 주차 완료 (타이어 잔여 ${Math.round(this.player.physics.state.tireLife * 100)}%)`,
-              'info',
-              2.6
-            );
           }
         }
       } else {
@@ -5094,14 +5721,23 @@ export class RaceSessionManager {
           } else if (ev?.type === 'lap_complete' && ev.lapTime !== undefined) {
             if (this.qualiState.runStage === 'OUT_LAP') {
               if (this.qualiState.subPhase === 'CHECKERED') {
-                this.finalizeQualifyingGrid();
-                return;
+                if (!this.isMultiplayerSession) {
+                  this.finalizeQualifyingGrid();
+                  return;
+                }
+                this.placeRacerInGarage(this.player);
+                this.player.qualiOnTrack = false;
+                this.player.qualiInPitExit = false;
+                this.qualiState.subPhase = 'GARAGE';
+                this.qualiState.runStage = 'GARAGE';
+                this.pushAlert('체커기 통과 · 다른 참가자 완주 대기 중', 'info', 3.2);
+              } else {
+                this.qualiState.runStage = 'FLYING_LAP';
+                this.player.qualiRunStage = 'FLYING_LAP';
+                pSt.penaltySeconds = 0;
+                pSt.currentLapInvalid = false;
+                this.pushAlert('HOT LAP! 어택 랩 계측 시작!', 'drs', 2.5);
               }
-              this.qualiState.runStage = 'FLYING_LAP';
-              this.player.qualiRunStage = 'FLYING_LAP';
-              pSt.penaltySeconds = 0;
-              pSt.currentLapInvalid = false;
-              this.pushAlert('HOT LAP! 어택 랩 계측 시작!', 'drs', 2.5);
             } else {
               const s3 = ev.sectorTimes?.[2];
               if (s3 !== null && s3 !== undefined) {
@@ -5124,8 +5760,16 @@ export class RaceSessionManager {
                 this.pushAlert(`LAP ${recordedTime.toFixed(3)}s (베스트 미갱신)`, 'info', 2.8);
               }
               if (this.qualiState.subPhase === 'CHECKERED') {
-                this.finalizeQualifyingGrid();
-                return;
+                if (!this.isMultiplayerSession) {
+                  this.finalizeQualifyingGrid();
+                  return;
+                }
+                this.placeRacerInGarage(this.player);
+                this.player.qualiOnTrack = false;
+                this.player.qualiInPitExit = false;
+                this.qualiState.subPhase = 'GARAGE';
+                this.qualiState.runStage = 'GARAGE';
+                this.pushAlert('체커기 완주! 다른 참가자 완주/복귀 대기 중', 'info', 3.2);
               }
             }
           }
@@ -5133,13 +5777,13 @@ export class RaceSessionManager {
       }
 
       // 실물리 모드에서 본선 트랙 주행 중인 차량 간 물리 충돌 처리
-      if (!this.ghostMode && this.qualiState.subPhase !== 'GARAGE') {
+      if (!this.ghostMode && onTrackCount >= 2) {
         this.resolveCarCollisions(true);
       }
 
       // 세션 타이머 종료 판정: 주행 중인 어택 랩 완주 및 피트 복귀를 보장하며, 차량이 트랙 위에서 사라지지 않도록 처리
       if (this.qualiState.timeRemainingSec <= 0) {
-        if (this.qualiState.subPhase === 'ON_TRACK') {
+        if (this.player.qualiEliminatedRound === 0 && this.qualiState.subPhase === 'ON_TRACK') {
           this.qualiState.subPhase = 'CHECKERED';
           this.pushAlert(
             this.qualiState.runStage === 'FLYING_LAP'
@@ -5148,25 +5792,401 @@ export class RaceSessionManager {
             'warn',
             4.0
           );
-        } else if (this.qualiState.subPhase !== 'CHECKERED' && this.qualiState.subPhase !== 'PIT_IN') {
-          let aiFlying = false;
-          let aiReturning = false;
-          for (const r of this.racers) {
-            if (r.isPlayer || r.qualiEliminatedRound > 0) continue;
-            const st = this.aiQualiStates.get(r.id)?.stage;
-            if (st === 'FLYING_LAP' || st === 'OUT_LAP') aiFlying = true;
-            else if (st === 'IN_LAP' || st === 'PIT_IN_LANE' || st === 'PIT_IN_BOX_HOLD' || st === 'PIT_IN_GARAGE') {
-              aiReturning = true;
+        } else {
+          const hostBusy =
+            this.player.qualiEliminatedRound === 0 &&
+            (this.qualiState.subPhase === 'ON_TRACK' ||
+              this.qualiState.subPhase === 'CHECKERED' ||
+              this.qualiState.subPhase === 'PIT_IN' ||
+              this.qualiState.subPhase === 'PIT_OUT');
+          let remoteHumanBusy = false;
+          if (this.isMultiplayerSession) {
+            for (const r of this.racers) {
+              if (!r.isRemotePlayer || r.qualiEliminatedRound > 0) continue;
+              const hq = this.remoteHumanQualiStates.get(r.id);
+              if (hq && hq.subPhase !== 'GARAGE') {
+                remoteHumanBusy = true;
+                break;
+              }
             }
           }
-          const finishNow =
-            (!aiFlying && !aiReturning) ||
-            (!aiFlying && this.qualiPostCheckeredTimer >= 3.0) ||
-            this.qualiPostCheckeredTimer >= 95;
-          if (finishNow) {
-            this.finalizeQualifyingGrid();
-            return;
+          if (!hostBusy && !remoteHumanBusy) {
+            let aiFlying = false;
+            let aiReturning = false;
+            for (const r of this.racers) {
+              if (r.isPlayer || r.isRemotePlayer || r.qualiEliminatedRound > 0) continue;
+              const st = this.aiQualiStates.get(r.id)?.stage;
+              if (st === 'FLYING_LAP' || st === 'OUT_LAP') aiFlying = true;
+              else if (st === 'IN_LAP' || st === 'PIT_IN_LANE' || st === 'PIT_IN_BOX_HOLD' || st === 'PIT_IN_GARAGE') {
+                aiReturning = true;
+              }
+            }
+            const finishNow =
+              (!aiFlying && !aiReturning) ||
+              (!aiFlying && this.qualiPostCheckeredTimer >= 3.0) ||
+              this.qualiPostCheckeredTimer >= 95;
+            if (finishNow) {
+              this.finalizeQualifyingGrid();
+              return;
+            }
           }
+        }
+      }
+    }
+  }
+
+  /** 멀티플레이 원격 게스트의 시간제 퀄리파잉 상태 머신(GARAGE / PIT_OUT / ON_TRACK / CHECKERED / PIT_IN)을 갱신한다. */
+  private stepRemoteHumanTimedQuali(
+    r: RaceRacer,
+    hq: HumanTimedQualiState,
+    dt: number,
+    qWet: number,
+    total: number,
+    pitSign: number,
+    getPitAheadCap: (myS: number, baseV: number) => number
+  ): void {
+    const FAST_LANE_EXTRA = 5.8;
+    const BOX_LANE_EXTRA = 11.6;
+    const PIT_WALL_START_S = -185;
+    const PIT_LIMIT_RELEASE_S = 25;
+    const PIT_WALL_END_S = this.track.getPitWallEndS();
+    const PIT_EXIT_END_S = this.track.getPitExitEndS(95);
+    const PIT_LIMIT_MPS = 22.2;
+    const tIdx = r.pit.teamIndex;
+    const boxS = getTeamPitBoxS(tIdx);
+    const bayS = boxS + (r.garageBaySlot === 0 ? 2.2 : -2.2);
+    const inv = this.remoteTireInventories.get(r.id);
+
+    if (hq.subPhase === 'GARAGE') {
+      hq.garageExitProgress = 0;
+      hq.garageReturnProgress = 0;
+      r.qualiOnTrack = false;
+      r.qualiInPitExit = false;
+      this.placeRacerInGarage(r);
+      return;
+    }
+
+    if (hq.subPhase === 'PIT_OUT') {
+      r.qualiInPitExit = true;
+      r.qualiOnTrack = false;
+      if (hq.pitSubStage === 'GARAGE_EXIT') {
+        hq.pitTimer += dt;
+        hq.garageExitProgress = Math.min(1, hq.pitTimer / 3.6);
+        const res = this.stepGarageRollout2Stage(r, hq.pitTimer, dt, bayS);
+        hq.pitSPos = res.sPos;
+        hq.pitLat = res.lat;
+        hq.pitSpeed = res.speed;
+        if (res.done) {
+          hq.garageExitProgress = 1;
+          hq.pitSubStage = 'EXITING';
+        }
+      } else {
+        hq.garageExitProgress = 1;
+        const limitReleased = hq.pitSPos >= PIT_LIMIT_RELEASE_S;
+        const merging = hq.pitSPos >= PIT_WALL_END_S;
+        const targetSpeed = getPitAheadCap(hq.pitSPos, limitReleased ? 44 : PIT_LIMIT_MPS);
+        if (targetSpeed < hq.pitSpeed) {
+          hq.pitSpeed += (targetSpeed - hq.pitSpeed) * Math.min(1, dt * 6.5);
+        } else {
+          hq.pitSpeed = Math.min(targetSpeed, hq.pitSpeed + 13.5 * dt);
+        }
+        hq.pitSPos += hq.pitSpeed * dt;
+        const pose = this.sampleTrackPoseAtS(hq.pitSPos);
+        let dLatDs = 0;
+        if (merging) {
+          const span = Math.max(10, PIT_EXIT_END_S - PIT_WALL_END_S);
+          const u = Math.max(0, Math.min(1, (hq.pitSPos - PIT_WALL_END_S) / span));
+          const su = smootherstep01(u);
+          const dSu = smootherstepDeriv01(u) / span;
+          const startLat = pitSign * (pose.pitEdgeW + FAST_LANE_EXTRA);
+          const endLat = pitSign * (pose.pitEdgeW - 2.0);
+          hq.pitLat = startLat + (endLat - startLat) * su;
+          dLatDs = (endLat - startLat) * dSu;
+        } else {
+          hq.pitLat = pitSign * (pose.pitEdgeW + FAST_LANE_EXTRA);
+        }
+        const wx = pose.x + pose.rx * hq.pitLat;
+        const wz = pose.z + pose.rz * hq.pitLat;
+        const vx = pose.tx + pose.rx * dLatDs;
+        const vz = pose.tz + pose.rz * dLatDs;
+        const targetYaw = Math.atan2(vx, vz);
+        const prevYaw = r.physics.state.yaw;
+        const smoothYaw = prevYaw + normalizeAngle(targetYaw - prevYaw) * Math.min(1, dt * 14);
+        const yawRate = normalizeAngle(smoothYaw - prevYaw) / Math.max(0.005, dt);
+        const steerVisual = Math.max(-0.36, Math.min(0.36, -yawRate * 0.45));
+        r.physics.stepPitPose(wx, pose.y, wz, smoothYaw, pose.pitch, hq.pitSpeed, steerVisual, dt, total + hq.pitSPos);
+
+        if (hq.pitSPos >= PIT_EXIT_END_S) {
+          const exitPose = this.sampleTrackPoseAtS(PIT_EXIT_END_S);
+          const fitted = inv?.getFittedSet();
+          r.physics.placeAtTrackS(
+            PIT_EXIT_END_S,
+            pitSign * (exitPose.pitEdgeW - 2.0),
+            Math.max(36, hq.pitSpeed),
+            PIT_EXIT_END_S
+          );
+          if (fitted) {
+            r.physics.setTireSet(fitted.compound, fitted.life);
+          }
+          r.prevTrackT = r.physics.state.trackProgressT;
+          hq.subPhase = this.qualiState.timeRemainingSec > 0 ? 'ON_TRACK' : 'CHECKERED';
+          hq.runStage = 'OUT_LAP';
+          r.qualiInPitExit = false;
+          r.qualiOnTrack = true;
+          r.qualiRunStage = 'OUT_LAP';
+          this.pushRacerAlert(r, 'PIT EXIT 완료 · 아웃랩(OUT LAP) 시작 — S/F 통과 시 어택 랩 계측!', 'info', 3.2);
+        }
+      }
+      return;
+    }
+
+    if (hq.subPhase === 'PIT_IN') {
+      r.qualiInPitExit = true;
+      r.qualiOnTrack = false;
+      if (hq.pitSubStage === 'ENTERING') {
+        const remToLimit = Math.max(2.0, PIT_WALL_START_S - hq.pitSPos);
+        if (hq.pitSpeed > PIT_LIMIT_MPS) {
+          const decel = Math.max(7, Math.min(34, (hq.pitSpeed * hq.pitSpeed - PIT_LIMIT_MPS * PIT_LIMIT_MPS) / (2 * remToLimit)));
+          hq.pitSpeed = Math.max(PIT_LIMIT_MPS, hq.pitSpeed - decel * dt);
+        } else {
+          hq.pitSpeed += (PIT_LIMIT_MPS - hq.pitSpeed) * Math.min(1, dt * 3.5);
+        }
+        hq.pitSPos += hq.pitSpeed * dt;
+        const pose = this.sampleTrackPoseAtS(hq.pitSPos);
+        const span = Math.max(12, PIT_WALL_START_S - hq.pitEntryStartS);
+        const uRaw = Math.max(0, Math.min(1, (hq.pitSPos - hq.pitEntryStartS) / span));
+        const herm = evalCubicHermite1D(
+          hq.pitEntryStartLat,
+          hq.pitEntrySlope * span,
+          pitSign * (pose.pitEdgeW + FAST_LANE_EXTRA),
+          0,
+          uRaw
+        );
+        hq.pitLat = herm.value;
+        const dLatDs = herm.deriv / span;
+        const wx = pose.x + pose.rx * hq.pitLat;
+        const wz = pose.z + pose.rz * hq.pitLat;
+        const vx = pose.tx + pose.rx * dLatDs;
+        const vz = pose.tz + pose.rz * dLatDs;
+        const targetYaw = Math.atan2(vx, vz);
+        const prevYaw = r.physics.state.yaw;
+        const smoothYaw = prevYaw + normalizeAngle(targetYaw - prevYaw) * Math.min(1, dt * 14);
+        const yawRate = normalizeAngle(smoothYaw - prevYaw) / Math.max(0.005, dt);
+        const steerVisual = Math.max(-0.36, Math.min(0.36, -yawRate * 0.45));
+        r.physics.stepPitPose(wx, pose.y, wz, smoothYaw, pose.pitch, hq.pitSpeed, steerVisual, dt, total + hq.pitSPos);
+        if (hq.pitSPos >= PIT_WALL_START_S) {
+          hq.pitSubStage = 'TO_BOX_STOP';
+          hq.pitTimer = 0;
+          r.pit.turnInStarted = false;
+        }
+      } else if (hq.pitSubStage === 'TO_BOX_STOP') {
+        const distToBox = Math.max(0, boxS - hq.pitSPos);
+        const desiredV = getPitAheadCap(hq.pitSPos, Math.min(PIT_LIMIT_MPS, Math.sqrt(2 * 6.5 * distToBox)));
+        hq.pitSpeed += (desiredV - hq.pitSpeed) * Math.min(1, dt * 6.5);
+        hq.pitSPos = Math.min(boxS, hq.pitSPos + hq.pitSpeed * dt);
+        const pose = this.sampleTrackPoseAtS(hq.pitSPos);
+        let dLatDs = 0;
+        if (distToBox <= 24) {
+          if (!r.pit.turnInStarted) {
+            r.pit.turnInStarted = true;
+            r.pit.turnInStartLat = hq.pitLat;
+          }
+          const TURN_START_DIST = 24.0;
+          const STRAIGHT_ALIGN_DIST = 2.5;
+          const turnSpan = TURN_START_DIST - STRAIGHT_ALIGN_DIST;
+          const boxTargetLat = pitSign * (pose.pitEdgeW + BOX_LANE_EXTRA);
+          const uTurn = Math.max(0, Math.min(1, (TURN_START_DIST - distToBox) / turnSpan));
+          const su = smootherstep01(uTurn);
+          const dSuDs = distToBox <= STRAIGHT_ALIGN_DIST ? 0 : smootherstepDeriv01(uTurn) / turnSpan;
+          hq.pitLat = r.pit.turnInStartLat + (boxTargetLat - r.pit.turnInStartLat) * su;
+          dLatDs = (boxTargetLat - r.pit.turnInStartLat) * dSuDs;
+        } else {
+          const fastLat = pitSign * (pose.pitEdgeW + FAST_LANE_EXTRA);
+          const latDiff = fastLat - hq.pitLat;
+          hq.pitLat += latDiff * Math.min(1, dt * 6.0);
+          dLatDs = Math.max(-0.18, Math.min(0.18, latDiff * 0.08));
+        }
+        r.pit.crewApproach01 = Math.max(0, Math.min(0.45, ((15 - distToBox) / 15) * 0.45));
+        const wx = pose.x + pose.rx * hq.pitLat;
+        const wz = pose.z + pose.rz * hq.pitLat;
+        const vx = pose.tx + pose.rx * dLatDs;
+        const vz = pose.tz + pose.rz * dLatDs;
+        const targetYaw = Math.atan2(vx, vz);
+        const prevYaw = r.physics.state.yaw;
+        const smoothYaw = prevYaw + normalizeAngle(targetYaw - prevYaw) * Math.min(1, dt * 14);
+        const yawRate = normalizeAngle(smoothYaw - prevYaw) / Math.max(0.005, dt);
+        const steerVisual = Math.max(-0.36, Math.min(0.36, -yawRate * 0.45));
+        r.physics.stepPitPose(wx, pose.y, wz, smoothYaw, pose.pitch, hq.pitSpeed, steerVisual, dt, total + hq.pitSPos);
+        if (distToBox <= 0.35 || (distToBox < 1.0 && hq.pitSpeed < 0.35)) {
+          hq.pitSubStage = 'BOX_STOP_HOLD';
+          hq.pitTimer = 0;
+          hq.pitSPos = boxS;
+          hq.pitLat = pitSign * (pose.pitEdgeW + BOX_LANE_EXTRA);
+          hq.pitSpeed = 0;
+          hq.garageReturnProgress = 0.001;
+          this.pushRacerAlert(r, 'PIT BOX 정차 · 크루가 개러지로 차량을 안내합니다', 'info', 2.6);
+        }
+      } else if (hq.pitSubStage === 'BOX_STOP_HOLD') {
+        const HOLD_DUR = 1.1;
+        hq.pitTimer += dt;
+        const uHold = Math.min(1, hq.pitTimer / HOLD_DUR);
+        hq.garageReturnProgress = 0.25 * uHold;
+        const pose = this.sampleTrackPoseAtS(boxS);
+        const boxWorldLat = pitSign * (pose.pitEdgeW + BOX_LANE_EXTRA);
+        const wx = pose.x + pose.rx * boxWorldLat;
+        const wz = pose.z + pose.rz * boxWorldLat;
+        const yaw = Math.atan2(pose.tx, pose.tz);
+        r.pit.crewApproach01 = 0.45 + 0.55 * uHold;
+        r.pit.jackLiftM = 0.08 * uHold;
+        r.physics.stepPitPose(wx, pose.y, wz, yaw, pose.pitch, 0, 0, dt, total + boxS);
+        if (hq.pitTimer >= HOLD_DUR) {
+          hq.pitSubStage = 'PUSH_TO_GARAGE';
+          hq.pitTimer = 0;
+        }
+      } else {
+        const PUSH_DUR = 2.4;
+        hq.pitTimer += dt;
+        const uPush = Math.min(1, hq.pitTimer / PUSH_DUR);
+        hq.garageReturnProgress = 0.25 + 0.75 * uPush;
+        r.pit.crewApproach01 = Math.max(0, 1 - uPush * 1.4);
+        r.pit.jackLiftM = uPush > 0.85 ? 0.08 * (1 - (uPush - 0.85) / 0.15) : 0.08;
+        const gPose = this.getTeamGaragePose(tIdx, r.garageBaySlot);
+        const pushRes = this.stepGaragePushBack(r, hq.pitTimer, dt, boxS, bayS, gPose.yaw);
+        if (pushRes.done) {
+          inv?.syncFittedLife(r.physics.state.tireLife, false);
+          this.placeRacerInGarage(r);
+          hq.subPhase = 'GARAGE';
+          hq.runStage = 'GARAGE';
+          hq.garageExitProgress = 0;
+          hq.garageReturnProgress = 0;
+          r.qualiOnTrack = false;
+          r.qualiInPitExit = false;
+          if (this.qualiState.timeRemainingSec <= 0) {
+            this.pushRacerAlert(r, '체커기 · 개러지 복귀 완료! 라운드 종료 대기 중', 'info', 3.0);
+          } else {
+            this.pushRacerAlert(
+              r,
+              `GARAGE RETURN · 개러지 주차 완료 (타이어 잔여 ${Math.round(r.physics.state.tireLife * 100)}%)`,
+              'info',
+              2.6
+            );
+          }
+        }
+      }
+      return;
+    }
+
+    // ON_TRACK 또는 CHECKERED 주행
+    const rSt = r.physics.state;
+    const curS = rSt.trackProgressT * total;
+    const pitEntryWindowStart = total + this.track.getPitEntryStartS(-255) + 3;
+    const pitEntryWindowEnd = total - 185;
+    const inEntryLane = this.isInPitEntryLane(rSt);
+
+    if (
+      rSt.cumulativeDistance > 350 &&
+      curS >= pitEntryWindowStart &&
+      curS <= pitEntryWindowEnd &&
+      inEntryLane
+    ) {
+      hq.subPhase = 'PIT_IN';
+      hq.runStage = 'IN_LAP';
+      hq.garageReturnProgress = 0;
+      r.qualiOnTrack = false;
+      r.qualiInPitExit = true;
+      r.qualiRunStage = 'IN_LAP';
+      r.pit.turnInStarted = false;
+      hq.pitSubStage = 'ENTERING';
+      hq.pitSPos = curS - total;
+      hq.pitEntryStartS = hq.pitSPos;
+      hq.pitEntryStartLat = rSt.lateralOffset;
+      hq.pitEntrySlope = this.computePitEntrySlope(rSt, hq.pitEntryStartS);
+      hq.pitLat = rSt.lateralOffset;
+      hq.pitSpeed = Math.max(12, rSt.speedMps);
+      this.pushRacerAlert(r, 'PIT IN · 피트박스 정차 후 개러지로 복귀합니다 (80 km/h)', 'info', 2.4);
+      return;
+    }
+
+    const remoteIn: ControlInput = this.remoteInputs?.get(r.id) ?? {
+      steer: 0,
+      throttle: 0,
+      brake: 0,
+      shiftUpPressed: false,
+      shiftDownPressed: false,
+      cameraTogglePressed: false,
+      lineTogglePressed: false,
+      gearModeTogglePressed: false,
+      resetPressed: false,
+      pausePressed: false,
+      activeDevice: 'keyboard',
+      anyInputTriggered: false,
+    };
+    const slowRem = this.racerSlowdownTimers.get(r.id) ?? 0;
+    const ev = r.physics.step(dt, remoteIn, {
+      trackLimitsEnabled: true,
+      strictQualiTrackLimits: true,
+      speedCapMps: slowRem > 0 ? this.racerSlowdownCaps.get(r.id) : undefined,
+      enableTireWear: true,
+      tireWearScale: 1.35,
+      enableDamage: !this.ghostMode,
+      drivingAssist: this.remoteDrivingAssists.get(r.id) ?? DEFAULT_DRIVING_ASSIST,
+      trackWetness: qWet,
+      allowPitEntryLane: true,
+      trackEvolutionGripBonus: this.qualiState.trackEvolution01 * 0.018,
+    });
+
+    inv?.syncFittedLife(rSt.tireLife, false);
+
+    if (ev?.type === 'corner_cut_penalty') {
+      this.applyRacerSlowdown(r.id, 1.5, 44.4);
+      this.pushRacerAlert(r, `CORNER CUTTING! +${ev.addedPenaltySec ?? 3}.0s · 1.5초 출력 제한`, 'penalty', 2.8);
+    } else if (ev?.type === 'track_limit_penalty') {
+      this.pushRacerAlert(r, `QUALI TRACK LIMITS! +${ev.addedPenaltySec ?? 2}.0s (랩 기록 가산)`, 'penalty', 2.6);
+    } else if (
+      ev?.type === 'sector_complete' &&
+      ev.sectorIndex !== undefined &&
+      ev.sectorTime !== undefined &&
+      hq.runStage === 'FLYING_LAP'
+    ) {
+      this.recordSector(r, ev.sectorIndex, ev.sectorTime);
+    } else if (ev?.type === 'lap_complete' && ev.lapTime !== undefined) {
+      if (hq.runStage === 'OUT_LAP') {
+        if (hq.subPhase === 'CHECKERED') {
+          this.placeRacerInGarage(r);
+          r.qualiOnTrack = false;
+          r.qualiInPitExit = false;
+          hq.subPhase = 'GARAGE';
+          hq.runStage = 'GARAGE';
+          this.pushRacerAlert(r, '체커기 통과 · 다른 참가자 완주 대기 중', 'info', 3.0);
+          return;
+        }
+        hq.runStage = 'FLYING_LAP';
+        r.qualiRunStage = 'FLYING_LAP';
+        rSt.penaltySeconds = 0;
+        rSt.currentLapInvalid = false;
+        this.pushRacerAlert(r, 'HOT LAP! 어택 랩 계측 시작!', 'drs', 2.5);
+      } else {
+        const s3 = ev.sectorTimes?.[2];
+        if (s3 !== null && s3 !== undefined) {
+          this.recordSector(r, 2, s3);
+        }
+        const recordedTime = ev.lapTime + rSt.penaltySeconds;
+        rSt.penaltySeconds = 0;
+        inv?.syncFittedLife(rSt.tireLife, true);
+        if (r.qualiTimeSec === null || recordedTime < r.qualiTimeSec) {
+          r.qualiTimeSec = recordedTime;
+          this.sortQualiLiveStandings();
+          this.pushRacerAlert(r, `NEW BEST! ${recordedTime.toFixed(3)}s (현재 P${r.position})`, 'drs', 3.6);
+        } else {
+          this.pushRacerAlert(r, `LAP ${recordedTime.toFixed(3)}s (베스트 미갱신)`, 'info', 2.8);
+        }
+        if (hq.subPhase === 'CHECKERED') {
+          this.placeRacerInGarage(r);
+          r.qualiOnTrack = false;
+          r.qualiInPitExit = false;
+          hq.subPhase = 'GARAGE';
+          hq.runStage = 'GARAGE';
+          this.pushRacerAlert(r, '체커기 완주! 다른 참가자 완주/복귀 대기 중', 'info', 3.2);
         }
       }
     }
@@ -5179,7 +6199,6 @@ export class RaceSessionManager {
     playerInput?: ControlInput
   ): ReturnType<CarPhysics['stepPitPose']> {
     const pit = r.pit;
-    const focusId = this.getAudioFocusRacerId();
     const total = this.track.totalLength;
     const pitSign = this.track.getPitSideSign();
     const sampleAt = (sSigned: number) => {
@@ -5382,7 +6401,7 @@ export class RaceSessionManager {
         pit.speedMps = 0;
         pit.stage = 'SERVICING';
         pit.repairWing = r.physics.state.frontWingDamage > 0.04;
-        const rawPen = r.isPlayer ? Math.max(0, r.physics.state.penaltySeconds) : 0;
+        const rawPen = r.isPlayer || r.isRemotePlayer ? Math.max(0, r.physics.state.penaltySeconds) : 0;
         pit.servedPenaltySec = rawPen > 0 ? Math.min(10, rawPen) : 0;
         pit.penaltyApplied = false;
         pit.preWorkDuration = pit.servedPenaltySec + (pit.unscheduled ? pit.crewDelaySec : 0);
@@ -5395,21 +6414,24 @@ export class RaceSessionManager {
         pit.tiresSwapped = false;
         pit.greenLight = false;
         this.initPlayerPitQte(r, rawPen);
-        if (r.isPlayer) {
+        if (r.isPlayer || r.isRemotePlayer) {
           if (pit.servedPenaltySec > 0) {
-            this.pushAlert(
+            this.pushRacerAlert(
+              r,
               `PENALTY SERVE · ${pit.servedPenaltySec.toFixed(1)}s 정차 소화 + QTE (Lv.${pit.qte.difficultyTier})`,
               'penalty',
               pit.preWorkDuration + 1.5
             );
           } else if (pit.unscheduled) {
-            this.pushAlert(
+            this.pushRacerAlert(
+              r,
               `UNSCHEDULED PIT · 팀원 지각 출동 (+${pit.crewDelaySec.toFixed(1)}s) · QTE로 단축하세요!`,
               'warn',
               pit.preWorkDuration + 1.5
             );
           } else {
-            this.pushAlert(
+            this.pushRacerAlert(
+              r,
               pit.repairWing
                 ? `PIT STOP · 타이어 교체(${pit.nextCompound.toUpperCase()}) + 프론트윙 수리 (${pit.serviceDuration.toFixed(1)}s)`
                 : `PIT STOP · 타이어 교체 중 (${pit.nextCompound.toUpperCase()} · ${pit.serviceDuration.toFixed(1)}s)`,
@@ -5438,12 +6460,12 @@ export class RaceSessionManager {
         }
         pit.jackLiftM = 0;
         pit.wheelDetachM = 0;
-        if (r.isPlayer && pit.qte.active) {
+        if ((r.isPlayer || r.isRemotePlayer) && pit.qte.active) {
           this.stepPlayerPitQte(r, dt, playerInput);
         }
       } else {
         // 사전 대기 완료 시 미완료 타이밍 QTE 최종 판정 및 페널티 실제 차감
-        if (r.isPlayer && pit.qte.active && pit.qte.stage !== 'DONE') {
+        if ((r.isPlayer || r.isRemotePlayer) && pit.qte.active && pit.qte.stage !== 'DONE') {
           this.stepPlayerPitQte(r, dt, playerInput);
         }
         pit.crewScramble01 = 1;
@@ -5453,9 +6475,10 @@ export class RaceSessionManager {
             0,
             r.physics.state.penaltySeconds - pit.servedPenaltySec
           );
-          if (r.isPlayer) {
+          if (r.isPlayer || r.isRemotePlayer) {
             const remPen = r.physics.state.penaltySeconds;
-            this.pushAlert(
+            this.pushRacerAlert(
+              r,
               remPen > 0
                 ? `페널티 ${pit.servedPenaltySec.toFixed(0)}s 소화 완료 (잔여 +${remPen.toFixed(0)}s) · 타이어 교체 개시!`
                 : `페널티 ${pit.servedPenaltySec.toFixed(0)}s 전액 소화 완료! 타이어 교체 개시!`,
@@ -5479,7 +6502,7 @@ export class RaceSessionManager {
           pit.crewApproach01 = 1.0;
           if (!pit.wheelGunFired1) {
             pit.wheelGunFired1 = true;
-            if (r.id === focusId) this.sfxEvents.push({ type: 'wheel_gun' });
+            this.pushRacerSfx(r, { type: 'wheel_gun' });
           }
           const u = (p - 0.16) / 0.34;
           pit.wheelDetachM = 0.55 * Math.sin(u * Math.PI * 0.5);
@@ -5500,6 +6523,20 @@ export class RaceSessionManager {
               this.playerWearAnchorDist = r.physics.state.cumulativeDistance;
               this.playerWearAnchorLife = r.physics.state.tireLife;
               this.playerObservedWearPerLap = null;
+            } else if (this.isMultiCarRace() && r.isRemotePlayer) {
+              const remoteInv = this.remoteTireInventories.get(r.id);
+              if (remoteInv) {
+                remoteInv.syncFittedLife(r.physics.state.tireLife, true);
+                const nextSet =
+                  remoteInv.equipBestAvailable(pit.nextCompound, true, true) ??
+                  remoteInv.equipBestAvailable(pit.nextCompound, true, false);
+                r.physics.servicePitStop(pit.nextCompound, pit.repairWing);
+                if (nextSet) {
+                  r.physics.state.tireLife = nextSet.life;
+                }
+              } else {
+                r.physics.servicePitStop(pit.nextCompound, pit.repairWing);
+              }
             } else {
               r.physics.servicePitStop(pit.nextCompound, pit.repairWing);
             }
@@ -5523,11 +6560,18 @@ export class RaceSessionManager {
                   if (fallback) pit.nextCompound = fallback;
                 }
               }
+            } else if (r.isRemotePlayer && this.isMultiCarRace()) {
+              const remoteInv = this.remoteTireInventories.get(r.id);
+              if (remoteInv?.hasAnyAvailableForPit() && !remoteInv.hasAvailableForPit(pit.nextCompound)) {
+                const order: TireCompound[] = ['hard', 'medium', 'soft', 'intermediate', 'wet'];
+                const fallback = order.find((c) => remoteInv.hasAvailableForPit(c));
+                if (fallback) pit.nextCompound = fallback;
+              }
             }
           }
           if (p >= 0.72 && !pit.wheelGunFired2) {
             pit.wheelGunFired2 = true;
-            if (r.id === focusId) this.sfxEvents.push({ type: 'wheel_gun' });
+            this.pushRacerSfx(r, { type: 'wheel_gun' });
           }
           const u = (p - 0.5) / 0.32;
           pit.wheelDetachM = 0.55 * (1 - u);
@@ -5555,12 +6599,10 @@ export class RaceSessionManager {
           pit.wheelDetachM = 0;
           pit.crewApproach01 = 0;
           pit.greenLight = true;
-          if (r.isPlayer) {
-            this.pushAlert('GO! GO! GO! · 피트 탈출 중 (80 km/h 리미터)', 'drs', 2.2);
+          if (r.isPlayer || r.isRemotePlayer) {
+            this.pushRacerAlert(r, 'GO! GO! GO! · 피트 탈출 중 (80 km/h 리미터)', 'drs', 2.2);
           }
-          if (r.id === focusId) {
-            this.sfxEvents.push({ type: 'light_beep', isGo: true });
-          }
+          this.pushRacerSfx(r, { type: 'light_beep', isGo: true });
         }
       }
     } else if (pit.stage === 'EXITING') {
@@ -5619,8 +6661,8 @@ export class RaceSessionManager {
         pit.penaltyApplied = false;
         pit.preWorkDuration = 0;
         pit.qte = createInitialPitQteState();
-        if (r.isPlayer) {
-          this.pushAlert('PIT EXIT 완료 · 정상 레이스 복귀!', 'info', 2.0);
+        if (r.isPlayer || r.isRemotePlayer) {
+          this.pushRacerAlert(r, 'PIT EXIT 완료 · 정상 레이스 복귀!', 'info', 2.0);
         }
       }
     }
@@ -5665,17 +6707,55 @@ export class RaceSessionManager {
   private updateBlueFlagAndDnf(dt: number): void {
     if (this.mode !== 'FULL_RACE' || this.phase !== 'RACING') {
       this.playerBlueFlag = false;
+      for (const k of this.remoteBlueFlags.keys()) {
+        this.remoteBlueFlags.set(k, false);
+      }
       return;
     }
+    const total = this.track.totalLength;
     const pSt = this.player.physics.state;
 
-    // 플레이어 리타이어(DNF) 발생 시 2.2초 후 포디움/결과 화면으로 전환
+    // 멀티플레이: 생존 인간 참가자가 아직 달리고 있으면 포디움 종료 대신 관전 전환
+    if (this.isMultiplayerSession) {
+      for (const r of this.racers) {
+        if (!r.isRemotePlayer) continue;
+        const rSt = r.physics.state;
+        let rBlue = false;
+        if (!rSt.retired && !rSt.finished && r.pit.stage === 'NONE') {
+          for (const o of this.racers) {
+            if (o.id === r.id || o.physics.state.retired || o.pit.stage !== 'NONE') continue;
+            const oSt = o.physics.state;
+            if (oSt.cumulativeDistance - rSt.cumulativeDistance > total * 0.6) {
+              const dsBehind = ((rSt.trackProgressT - oSt.trackProgressT + 1) % 1) * total;
+              if (dsBehind > 2 && dsBehind <= 55) {
+                rBlue = true;
+                break;
+              }
+            }
+          }
+        }
+        this.remoteBlueFlags.set(r.id, rBlue);
+      }
+    }
+
+    // 호스트(플레이어) 리타이어(DNF) 발생 시
     if (pSt.retired) {
       if (this.playerDnfFinishTimer === 0) {
         this.pushAlert('CRITICAL DAMAGE · 차량 파손으로 리타이어(DNF)', 'penalty', 4.0);
       }
       this.playerDnfFinishTimer += dt;
       if (this.playerDnfFinishTimer >= 2.2) {
+        if (this.isMultiplayerSession) {
+          const anyRemoteAlive = this.racers.some(
+            (r) => r.isRemotePlayer && !r.physics.state.retired && !r.physics.state.finished
+          );
+          if (anyRemoteAlive) {
+            this.phase = 'POST_RACE_SPECTATE';
+            this.postRaceAllFinishedTimer = 0;
+            this.selectDefaultSpectateTarget();
+            return;
+          }
+        }
         this.finishRaceToPodium();
       }
       return;
@@ -5683,7 +6763,6 @@ export class RaceSessionManager {
 
     // 백마커 블루 플래그: 플레이어보다 1랩 이상 앞선 차량이 후방 55m 이내로 접근하면 발령
     let blue = false;
-    const total = this.track.totalLength;
     if (this.player.pit.stage === 'NONE') {
       for (const r of this.racers) {
         if (r.isPlayer || r.physics.state.retired || r.pit.stage !== 'NONE') continue;
@@ -6094,8 +7173,9 @@ export class RaceSessionManager {
     ) {
       r.pit.mandatoryPitPenaltyApplied = true;
       st.penaltySeconds += MANDATORY_PIT_PENALTY_SEC;
-      if (r.isPlayer) {
-        this.pushAlert(
+      if (r.isPlayer || r.isRemotePlayer) {
+        this.pushRacerAlert(
+          r,
           `MANDATORY PIT PENALTY! 최소 1회 피트스톱 미준수 +${MANDATORY_PIT_PENALTY_SEC}.0s (총 +${st.penaltySeconds}s)`,
           'penalty',
           5.0
@@ -6285,6 +7365,43 @@ export class RaceSessionManager {
       }
 
       this.prevAiAheadOfPlayer.set(r.id, isAiAhead);
+    }
+
+    if (this.isMultiplayerSession) {
+      for (const h of this.racers) {
+        if (!h.isRemotePlayer || h.physics.state.retired || h.physics.state.finished) continue;
+        const hSt = h.physics.state;
+        const hYellow = this.sectorYellowFlags[this.getSectorIndex(hSt.trackProgressT)];
+        const hCheck = this.raceElapsedSec > 8.0 && hYellow;
+        let prevMap = this.remoteYellowPrevAhead.get(h.id);
+        if (!prevMap) {
+          prevMap = new Map<string, boolean>();
+          this.remoteYellowPrevAhead.set(h.id, prevMap);
+        }
+        const hCd = this.remoteYellowOvertakeCooldowns.get(h.id) ?? 0;
+
+        for (const o of this.racers) {
+          if (o.id === h.id) continue;
+          const oSt = o.physics.state;
+          const isOAhead = oSt.cumulativeDistance > hSt.cumulativeDistance;
+          const wasOAhead = prevMap.get(o.id);
+          if (hCheck && wasOAhead === true && !isOAhead && hCd <= 0) {
+            const isHazard = this.racerIsHazard.get(o.id) ?? false;
+            const passGap = hSt.cumulativeDistance - oSt.cumulativeDistance;
+            if (!isHazard && oSt.speedMps > 12 && passGap < 25) {
+              hSt.penaltySeconds += 3;
+              this.remoteYellowOvertakeCooldowns.set(h.id, 7.0);
+              this.pushRacerAlert(
+                h,
+                `YELLOW FLAG OVERTAKE! +3.0s 페널티 (총 +${hSt.penaltySeconds}s)`,
+                'penalty',
+                3.0
+              );
+            }
+          }
+          prevMap.set(o.id, isOAhead);
+        }
+      }
     }
   }
 
@@ -6498,6 +7615,12 @@ export class RaceSessionManager {
       }
     }
 
+    const isGuestView = this.netGuestWeatherOverride !== null;
+    const activeHumansCount = Math.max(
+      1,
+      this.racers.filter((r) => (r.isPlayer || r.isRemotePlayer) && r.qualiEliminatedRound === 0).length
+    );
+
     return {
       mode: this.mode,
       phase: this.phase,
@@ -6506,9 +7629,11 @@ export class RaceSessionManager {
       qualiRound: this.qualiRound,
       playerCanAdvanceQuali: this.playerCanAdvanceQuali,
       lightsCount: this.lightsCount,
-      jumpStartTriggered: this.jumpStartTriggered,
-      jumpStartPenaltySec: this.jumpStartPenaltySec,
-      penaltySlowdownRemainingSec: this.racerSlowdownTimers.get(this.player.id) ?? 0,
+      jumpStartTriggered: isGuestView ? this.netGuestJumpStart.triggered : this.jumpStartTriggered,
+      jumpStartPenaltySec: isGuestView ? this.netGuestJumpStart.penaltySec : this.jumpStartPenaltySec,
+      penaltySlowdownRemainingSec: isGuestView
+        ? this.netGuestSlowdownSec
+        : (this.racerSlowdownTimers.get(this.player.id) ?? 0),
       raceElapsedSec: this.raceElapsedSec,
       sectorYellowFlags: [...this.sectorYellowFlags] as [boolean, boolean, boolean],
       playerBlueFlag: this.playerBlueFlag,
@@ -6543,8 +7668,14 @@ export class RaceSessionManager {
         this.netGuestPodiumEntries ??
         (this.phase === 'PODIUM' || this.phase === 'RACE_RESULTS' ? this.buildPodiumEntries() : []),
       qualiState: { ...this.qualiState },
-      weekendTires: this.mode === 'FULL_RACE' ? this.tireInventory.getSets() : [],
+      weekendTires:
+        this.netGuestWeekendTires ?? (this.mode === 'FULL_RACE' ? this.tireInventory.getSets() : []),
       weekendTireSummary: this.isMultiCarRace() ? this.tireInventory.getCompoundSummaries() : null,
+      qualiSkipVoteCount: isGuestView ? this.netGuestQualiSkipVoteIds.length : this.qualiSkipVoteIds.size,
+      qualiSkipRequired: isGuestView ? this.netGuestQualiSkipRequired : activeHumansCount,
+      playerVotedQualiSkip: isGuestView
+        ? this.netGuestQualiSkipVoteIds.includes(this.player.id)
+        : this.qualiSkipVoteIds.has(this.player.id),
       ghostMode: this.ghostMode,
       sfxEvents: events,
     };

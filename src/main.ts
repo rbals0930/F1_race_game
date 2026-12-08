@@ -687,10 +687,15 @@ async function bootstrap(): Promise<void> {
   let guestPitSyncHoldSec = 0;
   let guestPendingNextCompound: TireCompound | null = null;
   let guestPendingReset = false;
+  let guestPendingQualiLaunch = false;
+  let guestPendingQualiTireSetId: string | null = null;
+  let guestPendingQualiSkipVoteToggle = false;
+  let guestPendingRestartVote: 'propose' | 'yes' | 'no' | null = null;
   let guestAutoGear = true;
   let latestLobbyState: RoomLobbyState | null = null;
   let hostPendingBroadcastDt = 0;
   let hostForceMetaBroadcast = false;
+  let lastProcessedStartId = -1;
   let guestHelloRetryTimer: number | null = null;
   let isRaceReadyForGuest = false;
   let pendingGuestMeta: RaceMetaSnapshot | null = null;
@@ -726,6 +731,12 @@ async function bootstrap(): Promise<void> {
     guestPitSyncHoldSec = 0;
     guestPendingNextCompound = null;
     guestPendingReset = false;
+    guestPendingQualiLaunch = false;
+    guestPendingQualiTireSetId = null;
+    guestPendingQualiSkipVoteToggle = false;
+    guestPendingRestartVote = null;
+    lastProcessedStartId = -1;
+    hud?.updateRestartVoteBanner(null, localClientId);
     lobbyController?.renderMultiRoomState('solo', '', null, '', '');
   };
 
@@ -753,10 +764,16 @@ async function bootstrap(): Promise<void> {
       guestPitSyncHoldSec = 0;
       guestPendingNextCompound = null;
       guestPendingReset = false;
+      guestPendingQualiLaunch = false;
+      guestPendingQualiTireSetId = null;
+      guestPendingQualiSkipVoteToggle = false;
+      guestPendingRestartVote = null;
+      lastProcessedStartId = packet.startId;
       guestAutoGear = true;
       hostPendingBroadcastDt = 0;
       hostForceMetaBroadcast = true;
       hud.setMultiplayerRole(isGuest ? 'guest' : 'host');
+      hud.updateRestartVoteBanner(null, localClientId);
 
       const selfPeerId = roomClient?.getSelfPeerId() ?? '';
       const selfAssign = isGuest
@@ -771,6 +788,7 @@ async function bootstrap(): Promise<void> {
         isRaceReadyForGuest = true;
         if (pendingGuestMeta) {
           raceManager.applyGuestRaceMeta(pendingGuestMeta);
+          hud.updateRestartVoteBanner(pendingGuestMeta.restartVote ?? null, localClientId);
           pendingGuestMeta = null;
         }
       }
@@ -853,6 +871,40 @@ async function bootstrap(): Promise<void> {
         },
         (_clientId, racerId) => {
           raceManager.restoreRemotePlayerFromAi(racerId);
+        },
+        () => {
+          const label = raceManager.phase === 'QUALIFYING' ? '퀄리파잉 재시작' : '레이스 재시작';
+          podiumCeremony.setVisible(false);
+          podiumStartedForSession = false;
+          audioEngine.stopPodiumAudio();
+          hud.updateRestartVoteBanner(null, localClientId);
+          if (raceManager.phase === 'QUALIFYING') {
+            raceManager.restartCurrentQualifying();
+            raceManager.pushExternalAlert({ text: `${label} 실행됨!`, tone: 'drs', ttl: 3.0 });
+          } else if (raceManager.phase === 'QUALI_RESULTS') {
+            const startPacket = hostAuthority?.buildAndBroadcastRaceStart();
+            if (startPacket) {
+              void enterMultiplayerRace(startPacket, false);
+            }
+            return;
+          } else {
+            raceManager.startMainRace();
+            raceManager.pushExternalAlert({ text: `${label} 실행됨!`, tone: 'drs', ttl: 3.0 });
+          }
+          syncCarPoolToRacers();
+          trackVisuals.setGantryLights(0);
+          trackVisuals.setTeamPitCrewStates([]);
+          hud.closeAllMenus();
+          audioEngine.setActive(true);
+          inputManager.resetState();
+          inputManager.syncGamepadButtons();
+          menuNavigator.syncButtons();
+          inputManager.setInputPaused(false);
+          hostForceMetaBroadcast = true;
+        },
+        (text, tone) => {
+          raceManager.pushExternalAlert({ text, tone, ttl: 3.6 });
+          hostForceMetaBroadcast = true;
         }
       );
       latestLobbyState = hostAuthority.getLobbyState();
@@ -930,9 +982,14 @@ async function bootstrap(): Promise<void> {
       },
       onRaceStart: (packet, fromPeerId) => {
         if (!guestHostPeerId) guestHostPeerId = fromPeerId;
-        if (lobbyController.getScreenMode() === 'race' && isRaceReadyForGuest) {
+        if (
+          lobbyController.getScreenMode() === 'race' &&
+          isRaceReadyForGuest &&
+          packet.startId === lastProcessedStartId
+        ) {
           return;
         }
+        lastProcessedStartId = packet.startId;
         void enterMultiplayerRace(packet, true);
       },
       onPoseSnapshot: (snap) => {
@@ -944,10 +1001,27 @@ async function bootstrap(): Promise<void> {
           return;
         }
         raceManager.applyGuestRaceMeta(meta, guestPitSyncHoldSec > 0);
+        hud.updateRestartVoteBanner(meta.restartVote ?? null, localClientId);
       },
       onRaceEvent: (ev) => {
         if (ev.type === 'sfx') {
           raceManager.pushExternalSfxEvent(ev.event);
+        } else if (ev.type === 'alert') {
+          raceManager.pushExternalAlert(ev.alert);
+        } else if (ev.type === 'restart_executed') {
+          podiumCeremony.setVisible(false);
+          podiumStartedForSession = false;
+          audioEngine.stopPodiumAudio();
+          guestInterpolator.reset();
+          trackVisuals.setGantryLights(0);
+          trackVisuals.setTeamPitCrewStates([]);
+          hud.closeAllMenus();
+          hud.updateRestartVoteBanner(null, localClientId);
+          audioEngine.setActive(true);
+          inputManager.resetState();
+          inputManager.syncGamepadButtons();
+          menuNavigator.syncButtons();
+          inputManager.setInputPaused(false);
         } else if (ev.type === 'return_to_lobby') {
           lobbyController.showToast(ev.reason);
           if (lobbyController.getScreenMode() === 'race') {
@@ -1036,10 +1110,15 @@ async function bootstrap(): Promise<void> {
       },
       onRestartSession: () => {
         unlockAudioOnce();
-        if (netRole === 'guest') return;
+        if (netRole === 'guest') {
+          guestPendingRestartVote = 'propose';
+          return;
+        }
         if (netRole === 'host' && hostAuthority) {
-          const startPacket = hostAuthority.buildAndBroadcastRaceStart();
-          void enterMultiplayerRace(startPacket, false);
+          const label = raceManager.phase === 'QUALIFYING' ? '퀄리파잉 재시작' : '레이스 재시작';
+          hostAuthority.handleRestartVote(localClientId, 'propose', label);
+          hud.updateRestartVoteBanner(hostAuthority.getRestartVoteSnapshot(), localClientId);
+          hostForceMetaBroadcast = true;
           return;
         }
         if (raceManager.mode === 'TIME_TRIAL') {
@@ -1082,15 +1161,39 @@ async function bootstrap(): Promise<void> {
       onReturnToLobby: returnToLobby,
       onSkipQualifying: () => {
         unlockAudioOnce();
-        if (netRole === 'guest') return;
+        if (netRole === 'guest') {
+          guestPendingQualiSkipVoteToggle = true;
+          return;
+        }
+        if (netRole === 'host') {
+          const res = raceManager.toggleQualiSkipVote(raceManager.player.id);
+          hostForceMetaBroadcast = true;
+          if (res.triggered) {
+            haptics.stopTestSequence();
+            inputManager.setInputPaused(true);
+            audioEngine.setActive(false);
+            menuNavigator.syncButtons();
+          }
+          return;
+        }
         haptics.stopTestSequence();
         raceManager.skipQualifying();
-        if (netRole === 'host') {
-          hostForceMetaBroadcast = true;
-        }
         inputManager.setInputPaused(true);
         audioEngine.setActive(false);
         menuNavigator.syncButtons();
+      },
+      onVoteRestart: (vote) => {
+        unlockAudioOnce();
+        if (netRole === 'guest') {
+          guestPendingRestartVote = vote;
+          return;
+        }
+        if (netRole === 'host' && hostAuthority) {
+          const label = raceManager.phase === 'QUALIFYING' ? '퀄리파잉 재시작' : '레이스 재시작';
+          hostAuthority.handleRestartVote(localClientId, vote, label);
+          hud.updateRestartVoteBanner(hostAuthority.getRestartVoteSnapshot(), localClientId);
+          hostForceMetaBroadcast = true;
+        }
       },
       onStartMainRace: () => {
         unlockAudioOnce();
@@ -1189,15 +1292,28 @@ async function bootstrap(): Promise<void> {
       },
       onQualiSelectTireSet: (setId) => {
         unlockAudioOnce();
-        raceManager.selectPlayerQualiTireSet(setId);
+        if (netRole === 'guest') {
+          guestPendingQualiTireSetId = setId;
+          return;
+        }
+        if (raceManager.selectPlayerQualiTireSet(setId) && netRole === 'host') {
+          hostForceMetaBroadcast = true;
+        }
       },
       onQualiSetTimeScale: (scale) => {
         unlockAudioOnce();
+        if (netRole !== 'solo') return;
         raceManager.setQualiTimeScale(scale);
       },
       onQualiLaunchFromGarage: () => {
         unlockAudioOnce();
-        raceManager.launchPlayerFromGarage();
+        if (netRole === 'guest') {
+          guestPendingQualiLaunch = true;
+          return;
+        }
+        if (raceManager.launchPlayerFromGarage() && netRole === 'host') {
+          hostForceMetaBroadcast = true;
+        }
       },
       onBindingsChanged: (nextBindings) => {
         inputManager.setBindings(nextBindings);
@@ -1525,8 +1641,37 @@ async function bootstrap(): Promise<void> {
         raceManager.phase === 'PODIUM' ||
         raceManager.phase === 'RACE_RESULTS'
       ) {
-        if (netRole === 'host') {
+        if (netRole === 'host' && hostAuthority) {
+          hostAuthority.consumeRemoteCommands();
           hostPendingBroadcastDt += dt;
+        }
+        if (netRole === 'guest' && roomClient && guestPendingRestartVote !== null) {
+          guestInputSeq++;
+          roomClient.sendGuestInput(
+            {
+              clientId: localClientId,
+              seq: guestInputSeq,
+              steer: 0,
+              throttle: 0,
+              brake: 0,
+              shiftUp: false,
+              shiftDown: false,
+              autoGear: guestAutoGear,
+              drivingAssist: currentDrivingAssist,
+              pitToggle: false,
+              pitRequestedOverride: null,
+              nextCompound: null,
+              resetPressed: false,
+              qteDirection: null,
+              qteActionPressed: false,
+              qualiLaunch: false,
+              qualiTireSetId: null,
+              qualiSkipVoteToggle: false,
+              restartVote: guestPendingRestartVote,
+            },
+            guestHostPeerId || undefined
+          );
+          guestPendingRestartVote = null;
         }
         inputManager.setInputPaused(true);
         audioEngine.setActive(false);
@@ -1637,10 +1782,16 @@ async function bootstrap(): Promise<void> {
         const hasInstantCmd =
           input.shiftUpPressed ||
           input.shiftDownPressed ||
+          Boolean(input.qteDirPressed) ||
+          Boolean(input.qteActionPressed) ||
           guestPendingPitToggle ||
           guestPendingPitRequested !== null ||
           guestPendingNextCompound !== null ||
-          guestPendingReset;
+          guestPendingReset ||
+          guestPendingQualiLaunch ||
+          guestPendingQualiTireSetId !== null ||
+          guestPendingQualiSkipVoteToggle ||
+          guestPendingRestartVote !== null;
         if (roomClient && (guestInputAccumSec >= 0.033 || hasInstantCmd)) {
           guestInputAccumSec = 0;
           guestInputSeq++;
@@ -1659,6 +1810,12 @@ async function bootstrap(): Promise<void> {
               pitRequestedOverride: guestPendingPitRequested,
               nextCompound: guestPendingNextCompound,
               resetPressed: guestPendingReset,
+              qteDirection: input.qteDirPressed ?? null,
+              qteActionPressed: Boolean(input.qteActionPressed),
+              qualiLaunch: guestPendingQualiLaunch,
+              qualiTireSetId: guestPendingQualiTireSetId,
+              qualiSkipVoteToggle: guestPendingQualiSkipVoteToggle,
+              restartVote: guestPendingRestartVote,
             },
             guestHostPeerId || undefined
           );
@@ -1666,6 +1823,10 @@ async function bootstrap(): Promise<void> {
           guestPendingPitRequested = null;
           guestPendingNextCompound = null;
           guestPendingReset = false;
+          guestPendingQualiLaunch = false;
+          guestPendingQualiTireSetId = null;
+          guestPendingQualiSkipVoteToggle = false;
+          guestPendingRestartVote = null;
         }
       } else if (netRole === 'host' && hostAuthority) {
         // 방장: 원격 게스트 입력과 피트/리셋/주행보조 명령을 반영해 22대 권위 시뮬레이션 실행
@@ -1687,6 +1848,26 @@ async function bootstrap(): Promise<void> {
         }
         for (const racerId of remote.resets) {
           raceManager.resetRacerToTrack(racerId);
+        }
+        for (const item of remote.qualiTireSets) {
+          if (raceManager.selectRemoteQualiTireSet(item.racerId, item.setId)) {
+            hostForceMetaBroadcast = true;
+          }
+        }
+        for (const racerId of remote.qualiLaunches) {
+          if (raceManager.launchRemoteFromGarage(racerId)) {
+            hostForceMetaBroadcast = true;
+          }
+        }
+        for (const racerId of remote.qualiSkipVotes) {
+          const skipRes = raceManager.toggleQualiSkipVote(racerId);
+          hostForceMetaBroadcast = true;
+          if (skipRes.triggered) {
+            haptics.stopTestSequence();
+            inputManager.setInputPaused(true);
+            audioEngine.setActive(false);
+            menuNavigator.syncButtons();
+          }
         }
         raceManager.step(dt, input, remote.inputs);
         hostPendingBroadcastDt += dt;
@@ -1735,13 +1916,23 @@ async function bootstrap(): Promise<void> {
       }
       const snapshot = raceManager.consumeSnapshot();
       if (netRole === 'host' && hostAuthority && lobbyController.getScreenMode() === 'race') {
-        if (hostPendingBroadcastDt > 0 || hostForceMetaBroadcast || snapshot.sfxEvents.length > 0) {
+        const hostExtras = raceManager.getHostBroadcastExtras();
+        const activeVote = hostAuthority.getRestartVoteSnapshot();
+        hud.updateRestartVoteBanner(activeVote, localClientId);
+        if (
+          hostPendingBroadcastDt > 0 ||
+          hostForceMetaBroadcast ||
+          snapshot.sfxEvents.length > 0 ||
+          hostExtras.remoteEvents.length > 0 ||
+          activeVote !== null
+        ) {
           hostAuthority.broadcastSimulationTick(
             hostPendingBroadcastDt,
             snapshot,
             raceManager.getRacersInNetSlotOrder(),
             snapshot.sfxEvents,
-            hostForceMetaBroadcast
+            hostForceMetaBroadcast,
+            hostExtras
           );
           hostPendingBroadcastDt = 0;
           hostForceMetaBroadcast = false;
@@ -1769,12 +1960,15 @@ async function bootstrap(): Promise<void> {
           cv.root.visible = false;
           continue;
         }
-        const isMultiQuali = netRole !== 'solo' && raceManager.phase === 'QUALIFYING';
+        const isMultiOneshotQuali =
+          netRole !== 'solo' &&
+          raceManager.phase === 'QUALIFYING' &&
+          snapshot.qualiState.mode === 'ONESHOT';
         const isAiCar = r.id.startsWith('ai_');
         const hideAi =
           raceManager.mode === 'TIME_TRIAL' ||
           (raceManager.phase === 'QUALIFYING' && snapshot.qualiState.mode === 'ONESHOT');
-        cv.root.visible = isMultiQuali
+        cv.root.visible = isMultiOneshotQuali
           ? !isAiCar && r.qualiEliminatedRound === 0
           : (r.isPlayer || !hideAi) &&
             !(raceManager.phase === 'QUALIFYING' && r.qualiEliminatedRound > 0);
@@ -1794,7 +1988,7 @@ async function bootstrap(): Promise<void> {
         cv.setDamage(st.frontWingDamage);
         cv.setTireCompound(st.tireCompound);
         cv.setPitAnimation(r.pit.jackLiftM, r.pit.wheelDetachM);
-        cv.setGhostMode((snapshot.ghostMode || (netRole !== 'solo' && raceManager.phase === 'QUALIFYING')) && !r.isPlayer);
+        cv.setGhostMode((snapshot.ghostMode || isMultiOneshotQuali) && !r.isPlayer);
         cv.setTelemetryVisuals(
           st.brake,
           st.speedMps,

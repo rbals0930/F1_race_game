@@ -31,7 +31,7 @@ import {
   type KeyAction,
   type KeyBindings,
 } from '../input/KeyBindings';
-import type { NetRole } from '../net/Protocol';
+import type { NetRole, RestartVoteState } from '../net/Protocol';
 import {
   TIRE_COMPOUND_SPECS,
   type TireCompound,
@@ -114,6 +114,7 @@ export interface HudCallbacks {
   onRestartSession: () => void;
   onReturnToLobby: () => void;
   onSkipQualifying: () => void;
+  onVoteRestart: (vote: 'propose' | 'yes' | 'no') => void;
   onStartMainRace: () => void;
   onReplayQuickRace: () => void;
   onTogglePitRequest: () => void;
@@ -175,6 +176,12 @@ export class HudController {
   private readonly timingTowerEl = document.getElementById('hud-timing-tower')!;
   private readonly towerRowsEl = document.getElementById('hud-tower-rows')!;
   private readonly raceControlEl = document.getElementById('hud-race-control')!;
+  private readonly voteBannerEl = document.getElementById('hud-vote-banner')!;
+  private readonly voteTitleEl = document.getElementById('hud-vote-title')!;
+  private readonly voteCountEl = document.getElementById('hud-vote-count')!;
+  private readonly voteTimerEl = document.getElementById('hud-vote-timer')!;
+  private readonly btnVoteYes = document.getElementById('btn-vote-yes') as HTMLButtonElement;
+  private readonly btnVoteNo = document.getElementById('btn-vote-no') as HTMLButtonElement;
   private readonly rcSessionEl = document.getElementById('hud-rc-session')!;
   private readonly rcPosEl = document.getElementById('hud-rc-pos')!;
   private readonly rcFlagEl = document.getElementById('hud-rc-flag')!;
@@ -473,6 +480,8 @@ export class HudController {
     this.btnQgX15.addEventListener('click', () => callbacks.onQualiSetTimeScale(15));
     this.btnQgSkip.addEventListener('click', callbacks.onSkipQualifying);
     this.btnQgGoOut.addEventListener('click', () => callbacks.onQualiLaunchFromGarage());
+    this.btnVoteYes.addEventListener('click', () => callbacks.onVoteRestart('yes'));
+    this.btnVoteNo.addEventListener('click', () => callbacks.onVoteRestart('no'));
     this.btnSummaryPrimary.addEventListener('click', () => {
       if (this.netRole === 'guest') return;
       const phase = this.lastSummaryPhase;
@@ -892,9 +901,28 @@ export class HudController {
     this.lastSummaryKey = '';
   }
 
-  /** 멀티플레이 역할(solo | host | guest)에 맞춰 퀄리 스킵 및 결과 모달 진행 권한을 조정한다. */
+  /** 멀티플레이 역할(solo | host | guest)에 맞춰 퀄리 스킵, 배속, 재시작 투표 UI를 조정한다. */
   public setMultiplayerRole(role: NetRole): void {
     this.netRole = role;
+    this.pauseRestartLabelEl.textContent = role === 'solo' ? '재시작' : '재시작 투표 제안';
+    if (role === 'solo') {
+      this.voteBannerEl.classList.add('hidden');
+    }
+  }
+
+  /** 멀티플레이 ESC 재시작 전원 동의 투표 배너 상태를 갱신한다. */
+  public updateRestartVoteBanner(vote: RestartVoteState | null, localClientId: string): void {
+    if (!vote || !vote.active || this.netRole === 'solo' || !localClientId) {
+      this.voteBannerEl.classList.add('hidden');
+      return;
+    }
+    this.voteBannerEl.classList.remove('hidden');
+    this.voteTitleEl.textContent = `${vote.initiatorCode}: ${vote.targetLabel} 동의 투표`;
+    this.voteCountEl.textContent = `${vote.yesClientIds.length}/${vote.required}`;
+    this.voteTimerEl.textContent = `${Math.max(1, Math.ceil(vote.remainingSec))}s`;
+    const alreadyYes = vote.yesClientIds.includes(localClientId);
+    this.btnVoteYes.disabled = alreadyYes;
+    this.btnVoteYes.textContent = alreadyYes ? '동의 완료' : '찬성';
   }
 
   public setTeamDisplay(teamShortName: string, driverCode: string, primaryHex: string): void {
@@ -1510,9 +1538,27 @@ export class HudController {
       this.qgEvoEl.textContent = `트랙 진화 +${(qs.trackEvolution01 * 1.8).toFixed(1)}%`;
       this.qgWeatherEl.textContent = formatWeatherBadge(snapshot.weather).label;
       this.qgOnTrackEl.textContent = `트랙 주행 ${qs.carsOnTrackCount}대`;
+      const isMulti = this.netRole !== 'solo';
+      this.btnQgX1.classList.toggle('hidden', isMulti);
+      this.btnQgX5.classList.toggle('hidden', isMulti);
+      this.btnQgX15.classList.toggle('hidden', isMulti);
       this.btnQgX1.classList.toggle('active', qs.timeScale === 1);
       this.btnQgX5.classList.toggle('active', qs.timeScale === 5);
       this.btnQgX15.classList.toggle('active', qs.timeScale === 15);
+      const isEliminated = snapshot.player.qualiEliminatedRound > 0;
+      (this.btnQgGoOut as HTMLButtonElement).disabled = isEliminated;
+      this.btnQgGoOut.textContent = isEliminated
+        ? `❌ Q${snapshot.player.qualiEliminatedRound} 탈락 · 다음 라운드 대기 중`
+        : '🚦 피트 출차 · 트랙 진입';
+      if (isMulti) {
+        (this.btnQgSkip as HTMLButtonElement).disabled = isEliminated;
+        this.btnQgSkip.classList.toggle('active', snapshot.playerVotedQualiSkip);
+        this.btnQgSkip.textContent = `${snapshot.playerVotedQualiSkip ? '스킵 동의 취소' : '퀄리 스킵 동의'} (${snapshot.qualiSkipVoteCount}/${snapshot.qualiSkipRequired})`;
+      } else {
+        (this.btnQgSkip as HTMLButtonElement).disabled = false;
+        this.btnQgSkip.classList.remove('active');
+        this.btnQgSkip.textContent = '라운드 종료';
+      }
 
       const fitted = snapshot.weekendTires.find((s) => s.fitted);
       this.qgFittedLabelEl.textContent = fitted
@@ -2273,7 +2319,18 @@ export class HudController {
     } else {
       this.rcSessionEl.textContent = `${isFull ? 'FULL RACE' : 'QUICK RACE'} · LAP ${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`;
     }
-    this.btnSkipQuali.classList.toggle('hidden', !isQuali || this.netRole === 'guest');
+    const isMulti = this.netRole !== 'solo';
+    const isEliminated = snapshot.player.qualiEliminatedRound > 0;
+    this.btnSkipQuali.classList.toggle('hidden', !isQuali);
+    if (isMulti && isQuali) {
+      (this.btnSkipQuali as HTMLButtonElement).disabled = isEliminated;
+      this.btnSkipQuali.classList.toggle('active', snapshot.playerVotedQualiSkip);
+      this.btnSkipQuali.textContent = `${snapshot.playerVotedQualiSkip ? '스킵 동의 취소' : '퀄리 스킵 동의'} (${snapshot.qualiSkipVoteCount}/${snapshot.qualiSkipRequired})`;
+    } else {
+      (this.btnSkipQuali as HTMLButtonElement).disabled = false;
+      this.btnSkipQuali.classList.remove('active');
+      this.btnSkipQuali.textContent = 'SKIP QUALI →';
+    }
     this.rcGhostEl.classList.toggle('hidden', !snapshot.ghostMode);
     this.rcBlueFlagEl.classList.toggle('hidden', !snapshot.playerBlueFlag);
 
@@ -2623,7 +2680,8 @@ export class HudController {
 
     const { minX, minZ, scale, offsetX, offsetY } = this.minimapTransform;
 
-    const inMultiShootout = snapshot.phase === 'QUALIFYING' && this.netRole !== 'solo';
+    const inMultiShootout =
+      snapshot.phase === 'QUALIFYING' && !inTimedQuali && this.netRole !== 'solo';
 
     // 본 레이스, 시간제 퀄리파잉, 및 멀티 동시 퀄리파잉 차량 마커 표시
     if (

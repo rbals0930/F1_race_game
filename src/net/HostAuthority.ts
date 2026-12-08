@@ -1,5 +1,5 @@
 import { DEFAULT_DRIVING_ASSIST, type DrivingAssistLevel } from '../input/DrivingAssistConfig';
-import type { ControlInput } from '../input/InputManager';
+import type { ControlInput, QteDirection } from '../input/InputManager';
 import type { TireCompound } from '../physics/CarPhysics';
 import type { RaceRacer, RaceSfxEvent, SessionSnapshot } from '../race/RaceSessionManager';
 import type { TeamDef } from '../track/types';
@@ -10,11 +10,13 @@ import {
   type DecodedCarPose,
   type GuestHelloPacket,
   type GuestInputPacket,
+  type HostBroadcastExtras,
   type MultiplayerRacerAssignment,
   type NetRacerMeta,
   type PlayerProfile,
   type RaceMetaSnapshot,
   type RaceStartPacket,
+  type RestartVoteState,
   type RoomLobbyState,
   type RoomParticipant,
   type RoomRaceSettings,
@@ -22,6 +24,7 @@ import {
 import type { RoomClient } from './RoomClient';
 
 const DISCONNECT_AI_GRACE_MS = 6000;
+const RESTART_VOTE_TIMEOUT_MS = 20000;
 
 interface BufferedGuestInput {
   seq: number;
@@ -30,13 +33,18 @@ interface BufferedGuestInput {
   brake: number;
   autoGear: boolean;
   drivingAssist: DrivingAssistLevel;
-  /** 원샷 버튼은 방장 시뮬레이션 틱이 소비할 때까지 래치한다. */
+  /** 원샷 버튼/상태는 방장 시뮬레이션 틱이 소비할 때까지 래치한다. */
   pendingShiftUp: boolean;
   pendingShiftDown: boolean;
   pendingPitToggle: boolean;
   pendingPitRequested: boolean | null;
   pendingNextCompound: TireCompound | null;
   pendingReset: boolean;
+  pendingQteDirection: QteDirection | null;
+  pendingQteAction: boolean;
+  pendingQualiLaunch: boolean;
+  pendingQualiTireSetId: string | null;
+  pendingQualiSkipVote: boolean;
   lastReceivedMs: number;
 }
 
@@ -48,14 +56,17 @@ export interface ConsumedRemoteCommands {
   pitRequestedOverrides: Array<{ racerId: string; requested: boolean }>;
   nextCompounds: Array<{ racerId: string; compound: TireCompound }>;
   resets: string[];
+  qualiLaunches: string[];
+  qualiTireSets: Array<{ racerId: string; setId: string }>;
+  qualiSkipVotes: string[];
 }
 
 /**
  * 방장(Host) 전용 권위 컨트롤러.
  * - 대기실 참가자 목록 및 팀/드라이버 중복 배정 관리 (세션 고유 clientId 기반)
- * - 게스트 입력 패킷 수신·래치 및 방장 시뮬레이션 주입용 변환
+ * - 게스트 입력(주행·QTE·개러지 출차·타이어 세트·퀄리 스킵/재시작 투표) 수신·래치
  * - 일시 연결 끊김 유예(6초) 및 재연결 시 제어권 즉시 복구
- * - 고정 불변 슬롯 순서 20Hz 바이너리 포즈 스냅샷 + 5~10Hz 레이스 메타 + 즉시 이벤트 브로드캐스트
+ * - 고정 불변 슬롯 순서 20Hz 바이너리 포즈 스냅샷 + 5~10Hz 레이스 메타 + 개인/공용 이벤트 브로드캐스트
  */
 export class HostAuthority {
   private readonly client: RoomClient;
@@ -69,14 +80,24 @@ export class HostAuthority {
   private readonly convertedToAiClients = new Set<string>();
   private lastStartPacket: RaceStartPacket | null = null;
 
+  private startIdSeq = 0;
   private poseSeq = 0;
   private metaSeq = 0;
   private poseAccumSec = 0;
   private metaAccumSec = 0;
   private pingTimer: number | null = null;
+  private activeRestartVote: {
+    initiatorCode: string;
+    targetLabel: string;
+    yesClientIds: Set<string>;
+    expiresAtMs: number;
+  } | null = null;
+
   private onLobbyChanged: (state: RoomLobbyState) => void;
   private onGuestDisconnectedInRace: (clientId: string, racerId: string | null) => void;
   private onGuestReconnectedInRace: (clientId: string, racerId: string) => void;
+  private onRestartApproved?: () => void;
+  private onHostAlert?: (text: string, tone: 'info' | 'warn' | 'penalty' | 'drs') => void;
 
   constructor(
     client: RoomClient,
@@ -87,13 +108,17 @@ export class HostAuthority {
     initialSettings: RoomRaceSettings,
     onLobbyChanged: (state: RoomLobbyState) => void,
     onGuestDisconnectedInRace: (clientId: string, racerId: string | null) => void,
-    onGuestReconnectedInRace: (clientId: string, racerId: string) => void
+    onGuestReconnectedInRace: (clientId: string, racerId: string) => void,
+    onRestartApproved?: () => void,
+    onHostAlert?: (text: string, tone: 'info' | 'warn' | 'penalty' | 'drs') => void
   ) {
     this.client = client;
     this.teams = teams;
     this.onLobbyChanged = onLobbyChanged;
     this.onGuestDisconnectedInRace = onGuestDisconnectedInRace;
     this.onGuestReconnectedInRace = onGuestReconnectedInRace;
+    this.onRestartApproved = onRestartApproved;
+    this.onHostAlert = onHostAlert;
 
     this.peerToClientId.set(hostPeerId, hostClientId);
 
@@ -129,6 +154,98 @@ export class HostAuthority {
     return this.lobbyState;
   }
 
+  public getRestartVoteSnapshot(): RestartVoteState | null {
+    if (!this.activeRestartVote) return null;
+    const now = performance.now();
+    if (now >= this.activeRestartVote.expiresAtMs) {
+      this.activeRestartVote = null;
+      const msg = '재시작 투표 시간이 만료되어 취소되었습니다.';
+      this.onHostAlert?.(msg, 'warn');
+      this.client.sendRaceEvent({
+        type: 'alert',
+        alert: { text: msg, tone: 'warn', ttl: 3.0 },
+      });
+      return null;
+    }
+    const activeParticipants = this.lobbyState.participants.filter(
+      (p) => !this.convertedToAiClients.has(p.clientId)
+    );
+    const required = Math.max(1, activeParticipants.length);
+    return {
+      active: true,
+      initiatorCode: this.activeRestartVote.initiatorCode,
+      targetLabel: this.activeRestartVote.targetLabel,
+      yesClientIds: Array.from(this.activeRestartVote.yesClientIds),
+      required,
+      remainingSec: Math.max(0, (this.activeRestartVote.expiresAtMs - now) / 1000),
+    };
+  }
+
+  /**
+   * ESC 레이스/퀄리 재시작 전원 동의 투표를 처리한다.
+   * 참여 중인 모든 인간 플레이어가 찬성할 때만 재시작을 실행하며, 1명이라도 거절 시 즉시 부결된다.
+   */
+  public handleRestartVote(
+    clientId: string,
+    vote: 'propose' | 'yes' | 'no',
+    targetLabel = '레이스 재시작'
+  ): void {
+    const activeParticipants = this.lobbyState.participants.filter(
+      (p) => !this.convertedToAiClients.has(p.clientId)
+    );
+    const required = Math.max(1, activeParticipants.length);
+    const initiator = this.lobbyState.participants.find((p) => p.clientId === clientId);
+    const voterCode = initiator?.shortCode ?? 'PLY';
+
+    if (vote === 'no') {
+      if (this.activeRestartVote) {
+        this.activeRestartVote = null;
+        this.metaAccumSec = 999;
+        const msg = `${voterCode}님이 재시작 투표를 거절해 취소되었습니다.`;
+        this.onHostAlert?.(msg, 'warn');
+        this.client.sendRaceEvent({
+          type: 'alert',
+          alert: { text: msg, tone: 'warn', ttl: 3.2 },
+        });
+      }
+      return;
+    }
+
+    if (!this.activeRestartVote) {
+      this.activeRestartVote = {
+        initiatorCode: voterCode,
+        targetLabel,
+        yesClientIds: new Set([clientId]),
+        expiresAtMs: performance.now() + RESTART_VOTE_TIMEOUT_MS,
+      };
+      if (required > 1) {
+        const msg = `${voterCode}님이 ${targetLabel} 투표를 제안했습니다 (1/${required})`;
+        this.onHostAlert?.(msg, 'info');
+        this.client.sendRaceEvent({
+          type: 'alert',
+          alert: { text: msg, tone: 'info', ttl: 3.5 },
+        });
+      }
+    } else {
+      this.activeRestartVote.yesClientIds.add(clientId);
+    }
+
+    // 모든 활성 인간 참가자가 찬성했는지 확인
+    const allAgreed =
+      this.activeRestartVote !== null &&
+      activeParticipants.every((p) => this.activeRestartVote!.yesClientIds.has(p.clientId));
+
+    if (allAgreed && this.activeRestartVote) {
+      const label = this.activeRestartVote.targetLabel;
+      this.activeRestartVote = null;
+      this.metaAccumSec = 999;
+      this.client.sendRaceEvent({ type: 'restart_executed', label });
+      this.onRestartApproved?.();
+    } else {
+      this.metaAccumSec = 999;
+    }
+  }
+
   /** 방장 본인 프로필(닉네임, 3자리 코드, 팀/드라이버, 타이어) 갱신 */
   public updateHostProfile(profile: PlayerProfile): void {
     const host = this.lobbyState.participants.find((p) => p.isHost);
@@ -142,7 +259,7 @@ export class HostAuthority {
     this.broadcastLobbyState();
   }
 
-  /** 방장 레이스 설정(트랙, 랩 수, 난이도, 날씨, 고스트 모드) 갱신 */
+  /** 방장 레이스 설정(모드, 퀄리, 트랙, 랩 수, 난이도, 날씨, 고스트 모드) 갱신 */
   public updateSettings(patch: Partial<RoomRaceSettings>): void {
     this.lobbyState.settings = { ...this.lobbyState.settings, ...patch };
     this.broadcastLobbyState();
@@ -161,7 +278,6 @@ export class HostAuthority {
     if (this.lobbyState.status === 'RACING') {
       const existingRacerId = this.clientToRacerId.get(clientId);
       if (existingRacerId) {
-        // 일시 끊김 후 재연결된 기존 레이스 참가자: peerId 갱신 및 제어권 즉시 복구
         const participant = this.lobbyState.participants.find((p) => p.clientId === clientId);
         if (participant) {
           participant.peerId = peerId;
@@ -172,7 +288,6 @@ export class HostAuthority {
         }
         this.client.sendLobbyState(this.lobbyState, peerId);
         if (this.lastStartPacket) {
-          // 시작 패킷 재전송 시 최신 peerId도 반영
           const updatedAssigns = this.lastStartPacket.assignments.map((a) =>
             a.clientId === clientId ? { ...a, peerId } : a
           );
@@ -181,7 +296,6 @@ export class HostAuthority {
         }
         return;
       }
-      // 이미 레이스 진행 중인 신규 외부 피어는 대기실 상태만 안내
       this.client.sendLobbyState(this.lobbyState, peerId);
       return;
     }
@@ -234,7 +348,6 @@ export class HostAuthority {
     this.peerToClientId.delete(peerId);
 
     if (this.lobbyState.status === 'RACING') {
-      // 동일 clientId가 이미 새 peerId로 재연결되었으면 이전 peerId 종료는 무시
       const activeParticipant = this.lobbyState.participants.find((p) => p.clientId === clientId);
       if (activeParticipant && activeParticipant.peerId !== peerId) {
         return;
@@ -255,13 +368,12 @@ export class HostAuthority {
     }
   }
 
-  /** 게스트로부터 주행 입력 패킷을 수신해 clientId 버퍼에 저장한다. */
+  /** 게스트로부터 주행·QTE·퀄리·투표 입력 패킷을 수신해 clientId 버퍼에 저장한다. */
   public handleGuestInput(peerId: string, packet: GuestInputPacket): void {
     const clientId = packet.clientId || this.peerToClientId.get(peerId) || peerId;
     this.peerToClientId.set(peerId, clientId);
     this.disconnectedSinceMs.delete(clientId);
 
-    // 유예 기간 이후 AI로 전환됐더라도 입력이 다시 들어오면 즉시 플레이어 제어권 복구
     if (this.convertedToAiClients.delete(clientId)) {
       const rid = this.clientToRacerId.get(clientId);
       if (rid) {
@@ -274,9 +386,12 @@ export class HostAuthority {
       participant.peerId = peerId;
     }
 
+    if (packet.restartVote) {
+      this.handleRestartVote(clientId, packet.restartVote);
+    }
+
     const prev = this.guestInputs.get(clientId);
     if (prev && packet.seq < prev.seq) {
-      // 오래된 패킷은 무시하되 원샷 버튼만 보존
       return;
     }
     this.guestInputs.set(clientId, {
@@ -295,6 +410,11 @@ export class HostAuthority {
           : (prev?.pendingPitRequested ?? null),
       pendingNextCompound: packet.nextCompound ?? prev?.pendingNextCompound ?? null,
       pendingReset: (prev?.pendingReset ?? false) || packet.resetPressed,
+      pendingQteDirection: packet.qteDirection ?? prev?.pendingQteDirection ?? null,
+      pendingQteAction: (prev?.pendingQteAction ?? false) || packet.qteActionPressed,
+      pendingQualiLaunch: (prev?.pendingQualiLaunch ?? false) || packet.qualiLaunch,
+      pendingQualiTireSetId: packet.qualiTireSetId ?? prev?.pendingQualiTireSetId ?? null,
+      pendingQualiSkipVote: (prev?.pendingQualiSkipVote ?? false) || packet.qualiSkipVoteToggle,
       lastReceivedMs: performance.now(),
     });
   }
@@ -308,10 +428,12 @@ export class HostAuthority {
     this.guestInputs.clear();
     this.disconnectedSinceMs.clear();
     this.convertedToAiClients.clear();
+    this.activeRestartVote = null;
     this.poseSeq = 0;
     this.metaSeq = 0;
     this.poseAccumSec = 0;
     this.metaAccumSec = 0;
+    this.startIdSeq++;
 
     // 1. 참가자 슬롯 확정 (중복 방지 재검증)
     const usedSlots = new Set<string>();
@@ -351,7 +473,6 @@ export class HostAuthority {
     }
 
     // 2. 나머지 빈 슬롯은 AI로 채워 총 22대 그리드 순서 생성
-    //    (참가자들은 그리드 앞쪽~중상위권에 무작위 배치해 시작부터 박진감 있는 배틀 유도)
     const humanIds = assignments.map((a) => a.racerId);
     const aiIds: string[] = [];
     for (const team of this.teams) {
@@ -363,7 +484,6 @@ export class HostAuthority {
       }
     }
 
-    // Fisher-Yates 셔플로 참가자 그리드 순서 무작위화
     for (let i = humanIds.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       const tmp = humanIds[i];
@@ -371,7 +491,6 @@ export class HostAuthority {
       humanIds[j] = tmp;
     }
 
-    // AI들도 셔플 후 참가자 뒤쪽부터 22대까지 배치
     for (let i = aiIds.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       const tmp = aiIds[i];
@@ -381,6 +500,7 @@ export class HostAuthority {
 
     const gridOrder = [...humanIds, ...aiIds];
     const startPacket: RaceStartPacket = {
+      startId: this.startIdSeq,
       settings: { ...this.lobbyState.settings },
       assignments,
       gridOrder,
@@ -392,7 +512,7 @@ export class HostAuthority {
     return startPacket;
   }
 
-  /** 방장 시뮬레이션 틱에서 소비할 원격 플레이어 입력 및 피트 명령을 반환한다. */
+  /** 방장 시뮬레이션 틱에서 소비할 원격 플레이어 입력 및 피트/퀄리 명령을 반환한다. */
   public consumeRemoteCommands(): ConsumedRemoteCommands {
     const inputs = new Map<string, ControlInput>();
     const autoGearOverrides = new Map<string, boolean>();
@@ -401,6 +521,9 @@ export class HostAuthority {
     const pitRequestedOverrides: Array<{ racerId: string; requested: boolean }> = [];
     const nextCompounds: Array<{ racerId: string; compound: TireCompound }> = [];
     const resets: string[] = [];
+    const qualiLaunches: string[] = [];
+    const qualiTireSets: Array<{ racerId: string; setId: string }> = [];
+    const qualiSkipVotes: string[] = [];
     const now = performance.now();
 
     for (const [clientId, racerId] of this.clientToRacerId.entries()) {
@@ -419,13 +542,14 @@ export class HostAuthority {
       }
 
       const buf = this.guestInputs.get(clientId);
-      // 1.5초 이상 입력이 끊기면 안전하게 중립(코스팅) 처리
       const stale = !buf || now - buf.lastReceivedMs > 1500;
       const steer = stale ? 0 : buf.steer;
       const throttle = stale ? 0 : buf.throttle;
       const brake = stale ? 0 : buf.brake;
       const shiftUp = !stale && buf.pendingShiftUp;
       const shiftDown = !stale && buf.pendingShiftDown;
+      const qteDir = !stale ? (buf.pendingQteDirection ?? undefined) : undefined;
+      const qteAction = !stale && buf.pendingQteAction;
 
       inputs.set(racerId, {
         steer,
@@ -438,6 +562,8 @@ export class HostAuthority {
         gearModeTogglePressed: false,
         resetPressed: false,
         pausePressed: false,
+        qteDirPressed: qteDir ?? null,
+        qteActionPressed: qteAction,
         activeDevice: 'keyboard',
         anyInputTriggered: throttle > 0.05 || brake > 0.05 || Math.abs(steer) > 0.05,
       });
@@ -461,8 +587,22 @@ export class HostAuthority {
           resets.push(racerId);
           buf.pendingReset = false;
         }
+        if (buf.pendingQualiLaunch) {
+          qualiLaunches.push(racerId);
+          buf.pendingQualiLaunch = false;
+        }
+        if (buf.pendingQualiTireSetId) {
+          qualiTireSets.push({ racerId, setId: buf.pendingQualiTireSetId });
+          buf.pendingQualiTireSetId = null;
+        }
+        if (buf.pendingQualiSkipVote) {
+          qualiSkipVotes.push(racerId);
+          buf.pendingQualiSkipVote = false;
+        }
         buf.pendingShiftUp = false;
         buf.pendingShiftDown = false;
+        buf.pendingQteDirection = null;
+        buf.pendingQteAction = false;
       }
     }
 
@@ -474,19 +614,23 @@ export class HostAuthority {
       pitRequestedOverrides,
       nextCompounds,
       resets,
+      qualiLaunches,
+      qualiTireSets,
+      qualiSkipVotes,
     };
   }
 
   /**
    * 방장 고정 틱 이후 호출되어 고정 불변 슬롯 순서(racersInFixedSlotOrder) 기준
-   * 20Hz 포즈 스냅샷, 5Hz(GRID_LIGHTS 중 10Hz) 레이스 메타, 즉시 SFX 이벤트를 브로드캐스트한다.
+   * 20Hz 포즈 스냅샷, 5~10Hz 레이스 메타, 개인/공용 이벤트를 브로드캐스트한다.
    */
   public broadcastSimulationTick(
     dt: number,
     snapshot: SessionSnapshot,
     racersInFixedSlotOrder: readonly RaceRacer[],
     sfxEvents: readonly RaceSfxEvent[],
-    forceMeta = false
+    forceMeta = false,
+    extras?: HostBroadcastExtras
   ): void {
     if (this.clientToRacerId.size === 0) return;
 
@@ -525,49 +669,93 @@ export class HostAuthority {
       this.client.sendPoseSnapshot(this.poseSeq, performance.now(), cars);
     }
 
-    // 2) GRID_LIGHTS / QUALI_RESULTS 중 150ms, 일반 레이스 200ms 또는 상태 변경 시 메타 브로드캐스트
+    // 2) GRID_LIGHTS / QUALI_RESULTS / 재시작 투표 중 150ms, 일반 레이스 200ms 또는 상태 변경 시 메타 브로드캐스트
+    const restartVote = this.getRestartVoteSnapshot();
     const metaInterval =
-      snapshot.phase === 'GRID_LIGHTS' || snapshot.phase === 'QUALI_RESULTS' ? 0.15 : 0.2;
+      snapshot.phase === 'GRID_LIGHTS' ||
+      snapshot.phase === 'QUALI_RESULTS' ||
+      restartVote !== null
+        ? 0.15
+        : 0.2;
     if (forceMeta || this.metaAccumSec >= metaInterval) {
       this.metaAccumSec = 0;
       this.metaSeq++;
-      const racersMeta: NetRacerMeta[] = snapshot.racers.map((r) => ({
-        id: r.id,
-        position: r.position,
-        lap: r.physics.state.lap,
-        gapToLeaderSec: r.gapToLeaderSec,
-        intervalSec: r.intervalSec,
-        tireLife: r.physics.state.tireLife,
-        tireCompound: r.physics.state.tireCompound,
-        frontWingDamage: r.physics.state.frontWingDamage,
-        chassisDamage: r.physics.state.chassisDamage,
-        penaltySeconds: r.physics.state.penaltySeconds,
-        retired: r.physics.state.retired,
-        finished: r.physics.state.finished,
-        pitStage: r.pit.stage,
-        pitRequested: r.pit.requested,
-        nextCompound: r.pit.nextCompound,
-        jackLiftM: r.pit.jackLiftM,
-        wheelDetachM: r.pit.wheelDetachM,
-        pitStopsCompleted: r.pit.pitStopsCompleted,
-        mandatoryPitLap: r.pit.mandatoryPitLap,
-        serviceTimer: r.pit.serviceTimer,
-        serviceDuration: r.pit.serviceDuration,
-        preWorkDuration: r.pit.preWorkDuration,
-        unscheduled: r.pit.unscheduled,
-        servedPenaltySec: r.pit.servedPenaltySec,
-        aquaplaning: r.physics.state.aquaplaning,
-        tireDirt: r.physics.state.tireDirt,
-        dirtyAir: r.physics.state.dirtyAir,
-        qualiTimeSec: r.qualiTimeSec,
-        qualiEliminatedRound: r.qualiEliminatedRound,
-        gridPosition: r.gridPosition,
-        bestLapTime: r.physics.state.bestLapTime,
-      }));
+      const racersMeta: NetRacerMeta[] = snapshot.racers.map((r) => {
+        const st = r.physics.state;
+        const rq = extras?.remoteQualiStates.get(r.id);
+        const js = extras?.remoteJumpStarts.get(r.id);
+        const isRemoteHuman = r.isRemotePlayer || (!r.isPlayer && !r.id.startsWith('ai_'));
+        return {
+          id: r.id,
+          position: r.position,
+          lap: st.lap,
+          gapToLeaderSec: r.gapToLeaderSec,
+          intervalSec: r.intervalSec,
+          tireLife: st.tireLife,
+          tireCompound: st.tireCompound,
+          frontWingDamage: st.frontWingDamage,
+          chassisDamage: st.chassisDamage,
+          penaltySeconds: st.penaltySeconds,
+          retired: st.retired,
+          finished: st.finished,
+          pitStage: r.pit.stage,
+          pitRequested: r.pit.requested,
+          nextCompound: r.pit.nextCompound,
+          jackLiftM: r.pit.jackLiftM,
+          wheelDetachM: r.pit.wheelDetachM,
+          pitStopsCompleted: r.pit.pitStopsCompleted,
+          mandatoryPitLap: r.pit.mandatoryPitLap,
+          serviceTimer: r.pit.serviceTimer,
+          serviceDuration: r.pit.serviceDuration,
+          preWorkDuration: r.pit.preWorkDuration,
+          unscheduled: r.pit.unscheduled,
+          servedPenaltySec: r.pit.servedPenaltySec,
+          aquaplaning: st.aquaplaning,
+          tireDirt: st.tireDirt,
+          dirtyAir: st.dirtyAir,
+          qualiTimeSec: r.qualiTimeSec,
+          qualiEliminatedRound: r.qualiEliminatedRound,
+          gridPosition: r.gridPosition,
+          bestLapTime: st.bestLapTime,
+          qualiSubPhase: rq?.subPhase ?? (r.isPlayer ? snapshot.qualiState.subPhase : 'ON_TRACK'),
+          qualiRunStage: rq?.runStage ?? r.qualiRunStage ?? 'FLYING_LAP',
+          qualiOnTrack: rq?.qualiOnTrack ?? Boolean(r.qualiOnTrack),
+          qualiInPitExit: rq?.qualiInPitExit ?? Boolean(r.qualiInPitExit),
+          garageExitProgress: rq?.garageExitProgress ?? 0,
+          garageReturnProgress: rq?.garageReturnProgress ?? 0,
+          fittedTireSetId: rq?.fittedTireSetId ?? null,
+          currentLapTime: st.currentLapTime,
+          lastLapTime: st.lastLapTime,
+          sectorTimes: [...st.sectorTimes] as [number | null, number | null, number | null],
+          lastCompletedSectors: [...st.lastCompletedSectors] as [
+            number | null,
+            number | null,
+            number | null,
+          ],
+          trackLimitWarnings: st.trackLimitWarnings,
+          currentLapInvalid: st.currentLapInvalid,
+          surface: st.surface,
+          slipRatio: st.slipRatio,
+          kerbIntensity: st.kerbIntensity,
+          blueFlag: extras?.remoteBlueFlags.get(r.id) ?? false,
+          jumpStartTriggered: js?.triggered ?? false,
+          jumpStartPenaltySec: js?.penaltySec ?? 0,
+          slowdownRemainingSec: extras?.remoteSlowdowns.get(r.id) ?? 0,
+          qte: isRemoteHuman ? { ...r.pit.qte, sequence: [...r.pit.qte.sequence] } : undefined,
+          weekendTires: isRemoteHuman ? extras?.remoteWeekendTires.get(r.id) : undefined,
+        };
+      });
       const meta: RaceMetaSnapshot = {
         seq: this.metaSeq,
         phase: snapshot.phase,
         qualiRound: snapshot.qualiRound,
+        qualiMode: snapshot.qualiState.mode,
+        qualiTimeRemainingSec: snapshot.qualiState.timeRemainingSec,
+        qualiTotalDurationSec: snapshot.qualiState.totalDurationSec,
+        trackEvolution01: snapshot.qualiState.trackEvolution01,
+        carsOnTrackCount: snapshot.qualiState.carsOnTrackCount,
+        qualiSkipVoteIds: extras?.qualiSkipVoteIds ?? [],
+        qualiSkipRequired: extras?.qualiSkipRequired ?? 1,
         playerCanAdvanceQuali: snapshot.playerCanAdvanceQuali,
         lightsCount: snapshot.lightsCount,
         raceElapsedSec: snapshot.raceElapsedSec,
@@ -579,6 +767,7 @@ export class HostAuthority {
           snapshot.phase === 'PODIUM' || snapshot.phase === 'RACE_RESULTS'
             ? snapshot.podiumEntries
             : [],
+        restartVote,
       };
       this.client.sendRaceMeta(meta);
     }
@@ -587,6 +776,20 @@ export class HostAuthority {
     for (const ev of sfxEvents) {
       if (ev.type === 'light_beep' || ev.type === 'podium_fanfare') {
         this.client.sendRaceEvent({ type: 'sfx', event: ev });
+      }
+    }
+
+    // 4) 원격 게스트별 개인 알림·개인 SFX 타겟 전송
+    if (extras?.remoteEvents && extras.remoteEvents.length > 0) {
+      for (const item of extras.remoteEvents) {
+        const targetPeerId = this.findPeerIdByRacerId(item.racerId);
+        if (!targetPeerId) continue;
+        if (item.alert) {
+          this.client.sendRaceEvent({ type: 'alert', alert: item.alert }, targetPeerId);
+        }
+        if (item.sfx) {
+          this.client.sendRaceEvent({ type: 'sfx', event: item.sfx }, targetPeerId);
+        }
       }
     }
   }
@@ -598,6 +801,7 @@ export class HostAuthority {
     this.guestInputs.clear();
     this.disconnectedSinceMs.clear();
     this.convertedToAiClients.clear();
+    this.activeRestartVote = null;
     this.lastStartPacket = null;
     for (const p of this.lobbyState.participants) {
       p.racerId = null;
@@ -618,6 +822,11 @@ export class HostAuthority {
         reason: '방장이 멀티플레이 방을 종료했습니다.',
       });
     }
+  }
+
+  private findPeerIdByRacerId(racerId: string): string | null {
+    const found = this.lobbyState.participants.find((p) => p.racerId === racerId && !p.isHost);
+    return found?.peerId ?? null;
   }
 
   private broadcastLobbyState(): void {

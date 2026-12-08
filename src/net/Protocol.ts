@@ -1,14 +1,22 @@
 import type { AiDifficulty } from '../ai/AiDriver';
 import type { DrivingAssistLevel } from '../input/DrivingAssistConfig';
+import type { QteDirection } from '../input/InputManager';
 import type { TireCompound } from '../physics/CarPhysics';
 import type {
+  PitQteState,
   PitStopStage,
   PodiumEntry,
+  QualiMode,
+  QualiRunStage,
+  QualiSubPhase,
+  RaceControlAlert,
   RaceSfxEvent,
   SessionPhase,
+  TireSetItem,
   WeatherPreset,
   WeatherState,
 } from '../race/RaceSessionManager';
+import type { SurfaceType } from '../track/types';
 
 /** 네트워크 역할 구분 */
 export type NetRole = 'solo' | 'host' | 'guest';
@@ -90,6 +98,45 @@ export interface GuestInputPacket {
   pitRequestedOverride: boolean | null;
   nextCompound: TireCompound | null;
   resetPressed: boolean;
+  qteDirection: QteDirection | null;
+  qteActionPressed: boolean;
+  qualiLaunch: boolean;
+  qualiTireSetId: string | null;
+  qualiSkipVoteToggle: boolean;
+  restartVote: 'propose' | 'yes' | 'no' | null;
+}
+
+/** ESC 레이스/퀄리 재시작 전원 동의 투표 상태 */
+export interface RestartVoteState {
+  active: boolean;
+  initiatorCode: string;
+  targetLabel: string;
+  yesClientIds: string[];
+  required: number;
+  remainingSec: number;
+}
+
+/** 방장 시뮬레이션의 원격 게스트 개별 시간제 퀄리파잉 스냅샷 */
+export interface RemoteHumanQualiSnapshot {
+  subPhase: QualiSubPhase;
+  runStage: QualiRunStage;
+  qualiOnTrack: boolean;
+  qualiInPitExit: boolean;
+  garageExitProgress: number;
+  garageReturnProgress: number;
+  fittedTireSetId: string | null;
+}
+
+/** 방장이 브로드캐스트할 때 RaceSessionManager에서 수집하는 멀티 확장 상태 */
+export interface HostBroadcastExtras {
+  qualiSkipVoteIds: string[];
+  qualiSkipRequired: number;
+  remoteQualiStates: Map<string, RemoteHumanQualiSnapshot>;
+  remoteWeekendTires: Map<string, TireSetItem[]>;
+  remoteJumpStarts: Map<string, { triggered: boolean; penaltySec: number }>;
+  remoteBlueFlags: Map<string, boolean>;
+  remoteSlowdowns: Map<string, number>;
+  remoteEvents: Array<{ racerId: string; alert?: RaceControlAlert; sfx?: RaceSfxEvent }>;
 }
 
 /** 레이스 시작 시 참가자-차량 매핑 정보 */
@@ -107,6 +154,8 @@ export interface MultiplayerRacerAssignment {
 
 /** 방장 → 전원: 레이스 시작 동기화 패킷 */
 export interface RaceStartPacket {
+  /** 재경기(다시 레이스) 구분용 고유 시작 ID */
+  startId: number;
   settings: RoomRaceSettings;
   assignments: MultiplayerRacerAssignment[];
   /** 22대 차량 ID의 그리드 정렬 순서 (1위 -> 22위) */
@@ -146,6 +195,28 @@ export interface NetRacerMeta {
   qualiEliminatedRound: 0 | 1 | 2;
   gridPosition: number;
   bestLapTime: number | null;
+  qualiSubPhase: QualiSubPhase;
+  qualiRunStage: QualiRunStage;
+  qualiOnTrack: boolean;
+  qualiInPitExit: boolean;
+  garageExitProgress: number;
+  garageReturnProgress: number;
+  fittedTireSetId: string | null;
+  currentLapTime: number;
+  lastLapTime: number | null;
+  sectorTimes: [number | null, number | null, number | null];
+  lastCompletedSectors: [number | null, number | null, number | null];
+  trackLimitWarnings: number;
+  currentLapInvalid: boolean;
+  surface: SurfaceType;
+  slipRatio: number;
+  kerbIntensity: number;
+  blueFlag: boolean;
+  jumpStartTriggered: boolean;
+  jumpStartPenaltySec: number;
+  slowdownRemainingSec: number;
+  qte?: PitQteState;
+  weekendTires?: TireSetItem[];
 }
 
 /** 방장 → 게스트: 5Hz 레이스 진행 메타 스냅샷 */
@@ -153,6 +224,13 @@ export interface RaceMetaSnapshot {
   seq: number;
   phase: SessionPhase;
   qualiRound: 0 | 1 | 2 | 3;
+  qualiMode: QualiMode;
+  qualiTimeRemainingSec: number;
+  qualiTotalDurationSec: number;
+  trackEvolution01: number;
+  carsOnTrackCount: number;
+  qualiSkipVoteIds: string[];
+  qualiSkipRequired: number;
   playerCanAdvanceQuali: boolean;
   lightsCount: number;
   raceElapsedSec: number;
@@ -161,11 +239,14 @@ export interface RaceMetaSnapshot {
   racers: NetRacerMeta[];
   teamPitCrewStates: Array<{ approach01: number; greenLight: boolean; scrambling01: number }>;
   podiumEntries: PodiumEntry[];
+  restartVote: RestartVoteState | null;
 }
 
 /** 방장 → 게스트: 즉시 전달할 이산 이벤트 */
 export type NetRaceEvent =
   | { type: 'sfx'; event: RaceSfxEvent }
+  | { type: 'alert'; alert: RaceControlAlert }
+  | { type: 'restart_executed'; label: string }
   | { type: 'return_to_lobby'; reason: string }
   | { type: 'host_closing'; reason: string };
 
