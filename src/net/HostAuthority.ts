@@ -63,7 +63,8 @@ export class HostAuthority {
   private metaSeq = 0;
   private poseAccumSec = 0;
   private metaAccumSec = 0;
-  private poseEpochMs = performance.now();
+  /** 고정 물리 틱 누적 시각(ms) — 렌더 프레임 지터와 무관한 등속 타임스탬프 */
+  private simTimeMs = 0;
   private pingTimer: number | null = null;
   private activeRestartVote: {
     initiatorCode: string;
@@ -399,7 +400,7 @@ export class HostAuthority {
     this.metaSeq = 0;
     this.poseAccumSec = 0;
     this.metaAccumSec = 0;
-    this.poseEpochMs = performance.now();
+    this.simTimeMs = 0;
     this.startIdSeq++;
 
     // 1. 참가자 슬롯 확정 (중복 방지 재검증)
@@ -535,8 +536,9 @@ export class HostAuthority {
 
     this.poseAccumSec += dt;
     this.metaAccumSec += dt;
+    this.simTimeMs += Math.max(0, dt) * 1000;
 
-    // 1) 30Hz(33.3ms) 바이너리 차량 포즈 브로드캐스트 — 상대 시각(poseEpochMs) 전송으로 Float32 정밀도 유지
+    // 1) 30Hz(33.3ms) 바이너리 차량 포즈 브로드캐스트 — 물리 누적 시각(simTimeMs) 전송으로 속도 출렁임 제거
     const POSE_INTERVAL_SEC = 1 / 30;
     if (this.poseAccumSec >= POSE_INTERVAL_SEC) {
       this.poseAccumSec = Math.min(POSE_INTERVAL_SEC, this.poseAccumSec - POSE_INTERVAL_SEC);
@@ -566,7 +568,7 @@ export class HostAuthority {
           tireCompound: st.tireCompound,
         };
       });
-      this.client.sendPoseSnapshot(this.poseSeq, performance.now() - this.poseEpochMs, cars);
+      this.client.sendPoseSnapshot(this.poseSeq, this.simTimeMs, cars);
     }
 
     // 2) 초경량 메타 브로드캐스트 (게스트 본인 HUD/피트/퀄리는 로컬 계산이므로 ~2KB 수준 유지)

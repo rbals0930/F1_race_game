@@ -43,18 +43,24 @@ export class RoomClient {
   private sendHelloFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
   private sendStartFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
   private sendGuestStateFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
-  private sendPoseFn: ((data: Uint8Array, target?: string) => Promise<void>) | null = null;
+  private sendPoseFn: ((data: Uint8Array, target?: string | string[]) => Promise<void>) | null = null;
   private sendMetaFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
   private sendEventFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
+  /** 피어별 비신뢰 UDP형 WebRTC DataChannel(ordered:false, maxRetransmits:0) 및 인코더 */
+  private readonly handlers: RoomClientHandlers;
+  private readonly udpChannels = new Map<string, RTCDataChannel>();
+  private readonly textEncoder = new TextEncoder();
+  private readonly textDecoder = new TextDecoder();
   /** 혼잡 시 오래된 포즈/상태를 버리고 최신 1프레임만 대기시키기 위한 백프레셔 상태 */
   private poseSendInFlight = false;
   private poseSendInFlightSinceMs = 0;
-  private pendingPoseFrame: { bytes: Uint8Array; target?: string } | null = null;
+  private pendingPoseFrame: { bytes: Uint8Array; target?: string | string[] } | null = null;
   private stateSendInFlight = false;
   private stateSendInFlightSinceMs = 0;
   private pendingGuestState: { packet: GuestStatePacket; target?: string } | null = null;
 
   constructor(roomCode: string, handlers: RoomClientHandlers) {
+    this.handlers = handlers;
     this.roomCode = normalizeRoomCode(roomCode);
     const room = joinRoom(
       {
@@ -91,9 +97,13 @@ export class RoomClient {
 
     this.unsubscribers.push(
       room.onPeerJoin(({ peerId }) => {
-        if (!this.closed) handlers.onPeerJoin?.(peerId);
+        if (!this.closed) {
+          this.ensureUdpChannel(peerId);
+          handlers.onPeerJoin?.(peerId);
+        }
       }),
       room.onPeerLeave(({ peerId }) => {
+        this.closeUdpChannel(peerId);
         if (!this.closed) handlers.onPeerLeave?.(peerId);
       }),
       room.onError((err) => {
@@ -184,6 +194,88 @@ export class RoomClient {
     void this.sendStartFn(packet as unknown as JsonValue, targetPeerId).catch(() => {});
   }
 
+  /**
+   * trystero의 기본 신뢰성 DataChannel("data")과 충돌하지 않도록 Pre-Negotiated(id=77)
+   * 비신뢰 UDP형 DataChannel(ordered: false, maxRetransmits: 0)을 개설한다.
+   */
+  private ensureUdpChannel(peerId: string): RTCDataChannel | null {
+    if (this.closed || !this.room) return null;
+    const existing = this.udpChannels.get(peerId);
+    if (existing) {
+      if (existing.readyState !== 'closed' && existing.readyState !== 'closing') {
+        return existing;
+      }
+      this.udpChannels.delete(peerId);
+    }
+    const peerInfo = this.room.getPeers()[peerId];
+    const pc = peerInfo?.connection;
+    if (!pc || typeof pc.createDataChannel !== 'function' || pc.connectionState === 'closed') {
+      return null;
+    }
+    try {
+      const ch = pc.createDataChannel('apex-udp', {
+        negotiated: true,
+        id: 77,
+        ordered: false,
+        maxRetransmits: 0,
+      });
+      ch.binaryType = 'arraybuffer';
+      ch.onmessage = (ev: MessageEvent) => {
+        if (this.closed) return;
+        const raw = ev.data;
+        let bytes: Uint8Array | null = null;
+        if (raw instanceof ArrayBuffer) {
+          bytes = new Uint8Array(raw);
+        } else if (ArrayBuffer.isView(raw)) {
+          bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+        }
+        if (!bytes || bytes.length < 2) return;
+        const tag = bytes[0];
+        const body = bytes.subarray(1);
+        if (tag === 0x01) {
+          const decoded = decodePoseSnapshot(body);
+          if (decoded) {
+            this.handlers.onPoseSnapshot?.(decoded, peerId);
+          }
+        } else if (tag === 0x02) {
+          try {
+            const parsed = JSON.parse(this.textDecoder.decode(body));
+            if (parsed && typeof parsed === 'object') {
+              this.handlers.onGuestState?.(parsed as GuestStatePacket, peerId);
+            }
+          } catch {
+            // 비신뢰 패킷 손상 무시
+          }
+        }
+      };
+      const cleanup = (): void => {
+        if (this.udpChannels.get(peerId) === ch) {
+          this.udpChannels.delete(peerId);
+        }
+      };
+      ch.onclose = cleanup;
+      ch.onerror = cleanup;
+      this.udpChannels.set(peerId, ch);
+      return ch;
+    } catch {
+      return null;
+    }
+  }
+
+  private closeUdpChannel(peerId: string): void {
+    const ch = this.udpChannels.get(peerId);
+    if (!ch) return;
+    this.udpChannels.delete(peerId);
+    try {
+      ch.onclose = null;
+      ch.onerror = null;
+      ch.onmessage = null;
+      ch.close();
+    } catch {
+      // 무시
+    }
+  }
+
   /** 새 세션 진입 시 이전 세션의 전송 백프레셔 잠금을 초기화한다. */
   public resetBackpressure(): void {
     this.poseSendInFlight = false;
@@ -195,7 +287,30 @@ export class RoomClient {
   }
 
   public sendGuestState(packet: GuestStatePacket, targetPeerId?: string): void {
-    if (this.closed || !this.sendGuestStateFn) return;
+    if (this.closed) return;
+    const isCriticalVote = Boolean(packet.qualiSkipVoteToggle || packet.restartVote);
+    if (!isCriticalVote) {
+      const peerId = targetPeerId || this.getConnectedPeerIds()[0];
+      if (peerId) {
+        const udp = this.ensureUdpChannel(peerId);
+        if (udp && udp.readyState === 'open') {
+          if (udp.bufferedAmount <= 32768) {
+            try {
+              const jsonBytes = this.textEncoder.encode(JSON.stringify(packet));
+              const framed = new Uint8Array(1 + jsonBytes.length);
+              framed[0] = 0x02;
+              framed.set(jsonBytes, 1);
+              udp.send(framed);
+            } catch {
+              // 비신뢰 UDP 전송 실패 시 무시(다음 30Hz 틱에서 갱신)
+            }
+          }
+          return;
+        }
+      }
+    }
+
+    if (!this.sendGuestStateFn) return;
     if (this.stateSendInFlight) {
       // 이전 Promise가 1.5초 이상 멈춰 있으면 강제 해제해 투표·상태 전송 막힘 방지
       if (performance.now() - this.stateSendInFlightSinceMs < 1500) {
@@ -237,21 +352,51 @@ export class RoomClient {
     cars: readonly DecodedCarPose[],
     targetPeerId?: string
   ): void {
-    if (this.closed || !this.sendPoseFn) return;
+    if (this.closed) return;
     const f32 = encodePoseSnapshot(seq, serverTimeMs, cars);
     const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+    const targets = targetPeerId ? [targetPeerId] : this.getConnectedPeerIds();
+    const fallbackTargets: string[] = [];
+    let udpPacket: Uint8Array<ArrayBuffer> | null = null;
+
+    for (const pid of targets) {
+      const udp = this.ensureUdpChannel(pid);
+      if (udp && udp.readyState === 'open') {
+        if (udp.bufferedAmount <= 32768) {
+          if (!udpPacket) {
+            udpPacket = new Uint8Array(new ArrayBuffer(1 + bytes.length));
+            udpPacket[0] = 0x01;
+            udpPacket.set(bytes, 1);
+          }
+          try {
+            udp.send(udpPacket);
+          } catch {
+            // 비신뢰 전송 실패 시 다음 프레임으로 건너뜀
+          }
+        }
+      } else {
+        fallbackTargets.push(pid);
+      }
+    }
+
+    if (fallbackTargets.length === 0 || !this.sendPoseFn) {
+      return;
+    }
+
+    const fbTarget: string | string[] =
+      fallbackTargets.length === 1 ? fallbackTargets[0] : fallbackTargets;
     if (this.poseSendInFlight) {
       if (performance.now() - this.poseSendInFlightSinceMs < 1500) {
         // 이전 포즈 전송이 아직 진행 중이면 오래된 중간 포즈는 덮어써 큐 누적을 방지
-        this.pendingPoseFrame = { bytes, target: targetPeerId };
+        this.pendingPoseFrame = { bytes, target: fbTarget };
         return;
       }
       this.poseSendInFlight = false;
     }
-    this.dispatchPoseFrame(bytes, targetPeerId);
+    this.dispatchPoseFrame(bytes, fbTarget);
   }
 
-  private dispatchPoseFrame(bytes: Uint8Array, targetPeerId?: string): void {
+  private dispatchPoseFrame(bytes: Uint8Array, targetPeerId?: string | string[]): void {
     if (this.closed || !this.sendPoseFn) return;
     this.poseSendInFlight = true;
     this.poseSendInFlightSinceMs = performance.now();
@@ -285,6 +430,9 @@ export class RoomClient {
     this.pendingPoseFrame = null;
     this.stateSendInFlight = false;
     this.pendingGuestState = null;
+    for (const pid of [...this.udpChannels.keys()]) {
+      this.closeUdpChannel(pid);
+    }
     for (const unsub of this.unsubscribers) {
       try {
         unsub();

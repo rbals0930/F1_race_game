@@ -486,6 +486,7 @@ async function bootstrap(): Promise<void> {
         weatherEffects.setGarageRoofExclusion(computeGarageRoofExclusion(trackSpline));
         podiumCeremony.setTrackAnchor(trackSpline);
         raceManager.setTrack(trackSpline);
+        guestInterpolator.setTrack(trackSpline);
         hud.setTrack(trackSpline);
         lastQuickConfig = {
           difficulty: lastQuickConfig.difficulty,
@@ -676,7 +677,8 @@ async function bootstrap(): Promise<void> {
   let netRole: NetRole = 'solo';
   let roomClient: RoomClient | null = null;
   let hostAuthority: HostAuthority | null = null;
-  const guestInterpolator = new GuestInterpolator(65);
+  const guestInterpolator = new GuestInterpolator(75);
+  guestInterpolator.setTrack(trackSpline);
   let guestHostPeerId = '';
   let guestReady = false;
   let guestStateSeq = 0;
@@ -1849,7 +1851,7 @@ async function bootstrap(): Promise<void> {
     },
     (alpha, renderDt) => {
       if (netRole === 'guest' && lobbyController.getScreenMode() === 'race') {
-        const interpCars = guestInterpolator.sample(performance.now());
+        const interpCars = guestInterpolator.sample(performance.now(), renderDt);
         if (interpCars) {
           raceManager.applyGuestPoseSnapshot(interpCars);
         }

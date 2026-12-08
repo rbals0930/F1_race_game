@@ -1,6 +1,7 @@
 import { AI_DIFFICULTY_PACE, AiDriver, type AiDifficulty, type AiNeighborInfo } from '../ai/AiDriver';
 import { DEFAULT_DRIVING_ASSIST, type DrivingAssistLevel } from '../input/DrivingAssistConfig';
 import type { ControlInput, QteDirection } from '../input/InputManager';
+import { GuestInterpolator } from '../net/GuestInterpolator';
 import type {
   DecodedCarPose,
   GuestStatePacket,
@@ -621,6 +622,8 @@ export class RaceSessionManager {
   private isGuestClient = false;
   private netSessionSeq = 0;
   private appliedGuestSessionSeq = -1;
+  private guestSimTimeMs = 0;
+  private remoteInterpolators = new Map<string, GuestInterpolator>();
   private lastAppliedRemoteSeq = new Map<string, number>();
   private qualiSkipVoteIds = new Set<string>();
   /** 멀티플레이 게스트 모드에서 방장 메타 스냅샷으로 덮어쓰는 전역 세션 상태 */
@@ -639,6 +642,8 @@ export class RaceSessionManager {
     this.isGuestClient = false;
     this.netSessionSeq = 0;
     this.appliedGuestSessionSeq = -1;
+    this.guestSimTimeMs = 0;
+    this.remoteInterpolators.clear();
     this.netSlotOrder = [];
     this.netRacerById.clear();
     this.lastAppliedRemoteSeq.clear();
@@ -773,6 +778,9 @@ export class RaceSessionManager {
   public setTrack(track: TrackSpline): void {
     this.track = track;
     this.raceLaps = track.definition.quickLaps;
+    for (const interp of this.remoteInterpolators.values()) {
+      interp.setTrack(track);
+    }
     const team = this.player?.team ?? this.teams[0];
     const driver = this.player?.driver ?? team.drivers[0];
     this.setupTimeTrial(team, driver);
@@ -1971,6 +1979,7 @@ export class RaceSessionManager {
       clientId,
       seq,
       sessionSeq: this.netSessionSeq,
+      clientTimeMs: Math.round(this.guestSimTimeMs * 100) / 100,
       x: r3(st.x),
       y: r3(st.y),
       z: r3(st.z),
@@ -2283,6 +2292,8 @@ export class RaceSessionManager {
   private startQualifyingRound(): void {
     this.phase = 'QUALIFYING';
     this.netSessionSeq++;
+    this.guestSimTimeMs = 0;
+    this.remoteInterpolators.clear();
     this.lightsCount = 0;
     this.qualiSkipVoteIds.clear();
     this.resetYellowFlagState();
@@ -2614,6 +2625,8 @@ export class RaceSessionManager {
       initWet >= 0.65 ? 'wet' : initWet >= 0.22 ? 'inter' : 'dry';
     this.aiWetCrossoverBias.clear();
     this.netSessionSeq++;
+    this.guestSimTimeMs = 0;
+    this.remoteInterpolators.clear();
 
     // 22대 차량을 2x2 F1 스탠딩 그리드 위치에 정렬하고 날씨에 맞춘 본선 타이어 장착
     this.qualiSkipVoteIds.clear();
@@ -2807,7 +2820,7 @@ export class RaceSessionManager {
     this.alert = { text, tone, ttl };
   }
 
-  /** 호스트 전용: 게스트로부터 수신한 로컬 물리/기록 패킷을 해당 원격 차량에 반영하고 패킷 사이 구간은 부드럽게 외삽한다. */
+  /** 호스트 전용: 게스트로부터 수신한 로컬 물리/기록 패킷을 해당 원격 차량에 타임라인 보간기(곡선 외삽 포함)로 반영한다. */
   private applyRemoteGuestStateToRacer(
     r: RaceRacer,
     entry: { packet: GuestStatePacket; ageSec: number } | undefined,
@@ -2824,65 +2837,105 @@ export class RaceSessionManager {
     st.prevSteerAngle = st.steerAngle;
     st.prevWheelSpinAngle = st.wheelSpinAngle;
 
-    if (!entry) return;
-    const p = entry.packet;
-    const isNew = (this.lastAppliedRemoteSeq.get(r.id) ?? -1) !== p.seq;
-    if (isNew) {
-      this.lastAppliedRemoteSeq.set(r.id, p.seq);
-      st.x = p.x;
-      st.y = p.y;
-      st.z = p.z;
-      st.yaw = p.yaw;
-      st.pitch = p.pitch;
-      st.roll = p.roll;
-      st.bounceY = p.bounceY;
-      st.steerAngle = p.steerAngle;
-      st.wheelSpinAngle = p.wheelSpinAngle;
-      st.speedMps = p.speedMps;
-      st.forwardSpeed = p.speedMps;
-      st.vx = p.vx;
-      st.vz = p.vz;
-      st.rpm = p.rpm;
-      st.trackProgressT = p.trackProgressT;
-      st.cumulativeDistance = p.cumDist;
-      st.lateralOffset = p.latOff;
-      if (this.track.samples.length > 0) {
-        const normT = ((p.trackProgressT % 1) + 1) % 1;
-        st.splineIndex = Math.floor(normT * this.track.samples.length) % this.track.samples.length;
+    let interp = this.remoteInterpolators.get(r.id);
+    if (!interp) {
+      interp = new GuestInterpolator(75);
+      interp.setTrack(this.track);
+      this.remoteInterpolators.set(r.id, interp);
+    }
+
+    const nowMs = performance.now();
+    if (entry) {
+      const p = entry.packet;
+      const isNew = (this.lastAppliedRemoteSeq.get(r.id) ?? -1) !== p.seq;
+      if (isNew) {
+        this.lastAppliedRemoteSeq.set(r.id, p.seq);
+        st.vx = p.vx;
+        st.vz = p.vz;
+        st.cumulativeDistance = p.cumDist;
+        st.lateralOffset = p.latOff;
+        st.gear = p.gear;
+        st.throttle = p.throttle;
+        st.brake = p.brake;
+        st.drsActive = p.drsActive;
+        st.frontWingDamage = p.frontWingDamage;
+        st.chassisDamage = p.chassisDamage;
+        st.tireCompound = p.tireCompound;
+        st.tireLife = p.tireLife;
+        st.lap = p.lap;
+        st.penaltySeconds = p.penaltySeconds;
+        st.retired = p.retired;
+        st.finished = p.finished;
+        if (p.finishTime !== null) st.finishTime = p.finishTime;
+        st.bestLapTime = p.bestLapTime;
+        r.pit.stage = p.pitStage;
+        r.pit.pitStopsCompleted = p.pitStopsCompleted;
+        r.pit.jackLiftM = p.jackLiftM;
+        r.pit.wheelDetachM = p.wheelDetachM;
+        r.qualiRunStage = p.qualiRunStage;
+        r.qualiOnTrack = p.qualiOnTrack;
+        r.qualiInPitExit = p.qualiInPitExit;
+        if (p.qualiTimeSec !== null) {
+          r.qualiTimeSec = p.qualiTimeSec;
+        }
+
+        const serverTimeMs =
+          typeof p.clientTimeMs === 'number' && Number.isFinite(p.clientTimeMs)
+            ? p.clientTimeMs
+            : nowMs;
+        interp.pushSnapshot(
+          {
+            seq: p.seq,
+            serverTimeMs,
+            cars: [
+              {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                yaw: p.yaw,
+                pitch: p.pitch,
+                roll: p.roll,
+                bounceY: p.bounceY,
+                steerAngle: p.steerAngle,
+                wheelSpinAngle: p.wheelSpinAngle,
+                speedMps: p.speedMps,
+                rpm: p.rpm,
+                trackProgressT: p.trackProgressT,
+                gear: p.gear,
+                drsActive: p.drsActive,
+                retired: p.retired,
+                finished: p.finished,
+                throttle: p.throttle,
+                brake: p.brake,
+                frontWingDamage: p.frontWingDamage,
+                tireCompound: p.tireCompound,
+              },
+            ],
+          },
+          nowMs - entry.ageSec * 1000
+        );
       }
-      st.gear = p.gear;
-      st.throttle = p.throttle;
-      st.brake = p.brake;
-      st.drsActive = p.drsActive;
-      st.frontWingDamage = p.frontWingDamage;
-      st.chassisDamage = p.chassisDamage;
-      st.tireCompound = p.tireCompound;
-      st.tireLife = p.tireLife;
-      st.lap = p.lap;
-      st.penaltySeconds = p.penaltySeconds;
-      st.retired = p.retired;
-      st.finished = p.finished;
-      if (p.finishTime !== null) st.finishTime = p.finishTime;
-      st.bestLapTime = p.bestLapTime;
-      r.pit.stage = p.pitStage;
-      r.pit.pitStopsCompleted = p.pitStopsCompleted;
-      r.pit.jackLiftM = p.jackLiftM;
-      r.pit.wheelDetachM = p.wheelDetachM;
-      r.qualiRunStage = p.qualiRunStage;
-      r.qualiOnTrack = p.qualiOnTrack;
-      r.qualiInPitExit = p.qualiInPitExit;
-      if (p.qualiTimeSec !== null) {
-        r.qualiTimeSec = p.qualiTimeSec;
-      }
-    } else if (
-      entry.ageSec < 0.085 &&
-      !p.retired &&
-      p.pitStage === 'NONE' &&
-      (this.phase === 'RACING' || p.qualiOnTrack)
-    ) {
-      // 30Hz 수신 사이의 호스트 60Hz 틱을 속도 벡터로 부드럽게 연결
-      st.x += p.vx * dt;
-      st.z += p.vz * dt;
+    }
+
+    const sampled = interp.sample(nowMs, dt);
+    if (!sampled || sampled.length === 0) return;
+    const c = sampled[0];
+    st.x = c.x;
+    st.y = c.y;
+    st.z = c.z;
+    st.yaw = c.yaw;
+    st.pitch = c.pitch;
+    st.roll = c.roll;
+    st.bounceY = c.bounceY;
+    st.steerAngle = c.steerAngle;
+    st.wheelSpinAngle = c.wheelSpinAngle;
+    st.speedMps = c.speedMps;
+    st.forwardSpeed = c.speedMps;
+    st.rpm = c.rpm;
+    st.trackProgressT = c.trackProgressT;
+    if (this.track.samples.length > 0) {
+      const normT = ((c.trackProgressT % 1) + 1) % 1;
+      st.splineIndex = Math.floor(normT * this.track.samples.length) % this.track.samples.length;
     }
   }
 
@@ -2994,6 +3047,7 @@ export class RaceSessionManager {
 
   /** 게스트 전용: 본인 차량 1대의 물리·피트·QTE·퀄리·전략·라디오를 로컬 60fps로 즉시 계산한다. */
   public stepGuestLocalSimulation(dt: number, playerInput: ControlInput): void {
+    this.guestSimTimeMs += Math.max(0, dt) * 1000;
     this.stepCommonTimers(dt);
 
     if (

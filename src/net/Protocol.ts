@@ -83,6 +83,8 @@ export interface GuestStatePacket {
   clientId: string;
   seq: number;
   sessionSeq: number;
+  /** 게스트 로컬 고정 물리 누적 시각(ms) — 호스트 측 타임라인 보간 기준 */
+  clientTimeMs?: number;
   x: number;
   y: number;
   z: number;
