@@ -26,6 +26,8 @@ export interface AiNeighborInfo {
   cumulativeDistance: number;
   trackProgressT?: number;
   isHazard?: boolean;
+  /** 시간제 퀄리파잉에서 현재 어택 랩(FLYING_LAP) 주행 중인지 여부 */
+  isFlyingQuali?: boolean;
 }
 
 const teamProfileCache = new WeakMap<TrackSpline, Map<string, Float64Array>>();
@@ -122,7 +124,8 @@ export class AiDriver {
     difficulty: AiDifficulty,
     yellowFlagInSector: boolean,
     hazardAheadSlowdown = false,
-    trackWetness = 0
+    trackWetness = 0,
+    qualiStage?: 'OUT_LAP' | 'FLYING_LAP' | 'IN_LAP'
   ): ControlInput {
     const n = this.track.samples.length;
     const totalLen = this.track.totalLength;
@@ -188,6 +191,10 @@ export class AiDriver {
       isObstacle: boolean;
     }> = [];
 
+    const isYieldingQualiLap = qualiStage === 'OUT_LAP' || qualiStage === 'IN_LAP';
+    let qualiYieldActive = false;
+    let qualiYieldLane = baseLane;
+
     for (let i = 0; i < neighbors.length; i++) {
       const other = neighbors[i];
       if (other.x === self.x && other.z === self.z) continue;
@@ -202,6 +209,19 @@ export class AiDriver {
         dsAhead = (other.splineIndex - self.splineIndex) * (totalLen / n);
         if (dsAhead < -totalLen * 0.5) dsAhead += totalLen;
         if (dsAhead > totalLen * 0.5) dsAhead -= totalLen;
+      }
+
+      // 퀄리파잉 아웃랩/인랩 중 후방(4m~90m)에서 어택 랩 또는 고속 접근 차량 포착 시 레코드라인 밖으로 비켜줌
+      if (
+        isYieldingQualiLap &&
+        dsAhead <= -4.0 &&
+        dsAhead >= -90.0 &&
+        (other.isFlyingQuali || other.speedMps > self.speedMps + 4.0)
+      ) {
+        qualiYieldActive = true;
+        // 전방 코너 에이펙스(안쪽)의 반대편(바깥쪽)으로 양보해 정상 어택 라인을 완전히 열어준다
+        const yieldSide = cornerSign >= 0 ? -1 : 1;
+        qualiYieldLane = yieldSide > 0 ? safeRight : safeLeft;
       }
 
       if (dsAhead < -32.0 || dsAhead > 68) continue;
@@ -424,7 +444,7 @@ export class AiDriver {
       this.defenseLockTimer = 3.2;
     }
 
-    // 목표 레인 결정 (브레이킹 중 변경 금지, 원무브 방어 잠금, 공격 방향 유지, 병주 시 공간 양보 우선)
+    // 목표 레인 결정 (브레이킹 중 변경 금지, 원무브 방어 잠금, 공격 방향 유지, 병주/퀄리 양보 우선)
     let desiredLane = baseLane;
     let laneRate = 2.8 + this.aggression * 1.1;
 
@@ -433,6 +453,10 @@ export class AiDriver {
       this.committedAvoidLane = bestLane;
       this.avoidHoldTimer = Math.max(this.avoidHoldTimer, 0.75);
       laneRate = 6.2 + this.aggression * 1.2;
+    } else if (qualiYieldActive) {
+      // 퀄리파잉 아웃/인랩 양보: 어택 랩 차량이 추월할 수 있도록 레코드라인 바깥쪽으로 신속히 이동
+      desiredLane = qualiYieldLane;
+      laneRate = 5.6;
     } else if (inBrakingZone) {
       // 브레이킹 구간에서는 진로를 변경하지 않고 현재 레인을 고정한다(병주 공간 양보 클램프는 아래에서 우선 적용)
       desiredLane = this.currentLane;
@@ -652,8 +676,14 @@ export class AiDriver {
         ? Math.max(0.76, Math.min(1.0, Math.sqrt(computeTireLifeGrip(self.tireLife))))
         : 1.0;
     // 현재 위치와 전방 브레이킹 구간 중 가장 낮은 목표 속도를 사용해 코너 에이펙스 전 조기 가속(언더스티어 이탈)을 방지한다
+    const qualiPaceScale = qualiStage === 'FLYING_LAP' ? 1.015 : qualiYieldActive ? 0.84 : isYieldingQualiLap ? 0.95 : 1.0;
     let vTarget =
-      Math.min(vCur, vMid, vFar, vFarWet) * diffPace * yellowMult * wetPaceScale * tireLifeScale;
+      Math.min(vCur, vMid, vFar, vFarWet) *
+      diffPace *
+      yellowMult *
+      wetPaceScale *
+      tireLifeScale *
+      qualiPaceScale;
     if (!self.inTrackLimits && !hasStoppedHazardBlocking) {
       vTarget *= 0.93;
     }

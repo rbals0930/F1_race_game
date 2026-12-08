@@ -43,13 +43,15 @@ export function computeRacingLineProfile(
   const samples = track.samples;
   const n = samples.length;
 
-  // 1. 실제 F1 레코드라인 기준 연석(kerb) 적극 활용 및 화이트라인 한계 산출
+  // 1. 실제 F1 레코드라인 기준 연석(kerb) 성향별 margin 산출 (low=공격적 공략, high=소시지 연석 회피)
   const dMin = new Float64Array(n);
   const dMax = new Float64Array(n);
+  const kerbMargin = (profile: 'none' | 'low' | 'high'): number =>
+    profile === 'low' ? 0.25 : profile === 'high' ? 0.95 : 0.85;
   for (let i = 0; i < n; i++) {
     const s = samples[i];
-    const marginLeft = s.kerbLeft ? 0.45 : 0.85;
-    const marginRight = s.kerbRight ? 0.45 : 0.85;
+    const marginLeft = kerbMargin(s.kerbProfileLeft);
+    const marginRight = kerbMargin(s.kerbProfileRight);
     dMin[i] = -Math.max(1.2, s.widthLeft - marginLeft);
     dMax[i] = Math.max(1.2, s.widthRight - marginRight);
   }

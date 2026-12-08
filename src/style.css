@@ -79,12 +79,39 @@ body,
   color: var(--text-muted);
 }
 
-/* Top Left (콤팩트 좌측 랩·델타·섹터 패널) */
-.hud-top-left {
+/* 좌측·우측 세로 HUD Flex 스택 (해상도·패널 높이와 무관하게 겹침 원천 차단) */
+.hud-left-stack {
+  position: absolute;
   top: 12px;
   left: 12px;
-  width: 204px;
-  padding: 8px 10px;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.hud-right-stack {
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+/* Top Left (가로 여유를 확보해 기록·섹터 텍스트 잘림을 방지한 좌상단 패널) */
+.hud-top-left {
+  position: relative;
+  top: auto;
+  left: auto;
+  width: 268px;
+  padding: 8px 12px;
+  box-sizing: border-box;
 }
 
 .circuit-header {
@@ -106,6 +133,8 @@ body,
 }
 
 .circuit-title {
+  min-width: 0;
+  flex: 1 1 auto;
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.04em;
@@ -115,10 +144,11 @@ body,
 }
 
 .team-pill {
+  flex-shrink: 0;
   margin-left: auto;
   font-size: 9px;
   font-weight: 700;
-  padding: 1px 5px;
+  padding: 1px 6px;
   border-radius: 4px;
   background: rgba(255, 128, 0, 0.2);
   color: var(--accent-orange);
@@ -130,6 +160,7 @@ body,
   display: flex;
   align-items: baseline;
   justify-content: space-between;
+  gap: 10px;
   margin-top: 6px;
 }
 
@@ -220,8 +251,14 @@ body,
 .lap-sub-row {
   display: flex;
   justify-content: space-between;
+  gap: 10px;
   margin-top: 5px;
   font-size: 10.5px;
+}
+
+.lap-sub-row > div {
+  min-width: 0;
+  white-space: nowrap;
 }
 
 .accent-purple {
@@ -230,19 +267,22 @@ body,
 
 .sector-row {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 4px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
   margin-top: 6px;
 }
 
 .sector-pill {
   text-align: center;
-  font-size: 9.5px;
+  font-size: 10px;
   font-family: ui-monospace, Menlo, monospace;
-  padding: 3px 2px;
+  padding: 3px 4px;
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.06);
   color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sector-pill.sector-yellow {
@@ -341,12 +381,110 @@ body,
 
 /* Top Right */
 .hud-top-right {
-  top: 16px;
-  right: 16px;
+  position: relative;
+  top: auto;
+  right: auto;
+  width: 214px;
+  padding: 7px 9px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   align-items: stretch;
+  transition: width 0.16s ease, border-color 0.16s ease;
+}
+
+.hud-top-right.garage-map {
+  width: 244px;
+  padding: 8px 10px;
+  border-color: rgba(56, 189, 248, 0.48);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.48);
+}
+
+.hud-top-right.garage-map #minimap-canvas {
+  width: 224px;
+  height: 144px;
+}
+
+.garage-map-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.gm-title {
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: #bae6fd;
+}
+
+.gm-density {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.gm-density.clean {
+  background: rgba(34, 197, 94, 0.22);
+  color: #86efac;
+  border: 1px solid rgba(74, 222, 128, 0.5);
+}
+
+.gm-density.moderate {
+  background: rgba(250, 204, 21, 0.22);
+  color: #fde047;
+  border: 1px solid rgba(250, 204, 21, 0.5);
+}
+
+.gm-density.busy {
+  background: rgba(239, 68, 68, 0.24);
+  color: #fca5a5;
+  border: 1px solid rgba(248, 113, 113, 0.65);
+}
+
+.garage-map-legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 2px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #cbd5e1;
+}
+
+.gm-leg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.gm-leg i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.gm-leg .dot-fly {
+  background: #facc15;
+  box-shadow: 0 0 6px rgba(250, 204, 21, 0.8);
+}
+
+.gm-leg .dot-out {
+  background: #f8fafc;
+}
+
+.gm-leg .dot-pit {
+  background: #38bdf8;
+}
+
+.gm-leg .dot-exit {
+  background: #22d3ee;
+  border-radius: 1px;
+  transform: rotate(45deg);
 }
 
 .status-badges {
@@ -995,9 +1133,157 @@ body,
 
 .circuit-pills {
   display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ghost-pills {
+  display: grid;
   grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ghost-pills .opt-pill {
+  text-align: center;
+  padding: 6px 8px;
+}
+
+.solo-ghost-picker {
+  margin-top: -2px;
+}
+
+.setup-step-hint {
+  margin-top: 12px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.solo-mode-cards .menu-btn {
+  padding: 16px 16px;
+  gap: 6px;
+}
+
+.setup-panel {
+  width: min(460px, calc(var(--ui-vw) * 0.94));
+}
+
+.setup-panel .circuit-picker-box {
+  margin-top: 9px;
+  padding: 9px 10px;
+}
+
+.setup-car-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.setup-garage-link {
+  appearance: none;
+  border: 1px solid rgba(255, 128, 0, 0.45);
+  background: rgba(255, 128, 0, 0.12);
+  color: #fed7aa;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.setup-garage-link:hover {
+  background: rgba(255, 128, 0, 0.24);
+}
+
+.setup-car-row {
+  display: flex;
+  align-items: center;
   gap: 8px;
   margin-top: 6px;
+}
+
+.setup-arrow-btn {
+  flex: 0 0 auto;
+  padding: 7px 10px !important;
+  font-weight: 800;
+}
+
+.setup-car-summary {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.setup-swatch {
+  height: 28px;
+}
+
+.setup-car-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.setup-car-meta strong {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.setup-car-meta span {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.setup-driver-pills {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.setup-driver-pills .opt-pill {
+  text-align: center;
+  padding: 6px 8px;
+}
+
+.setup-tire-pills {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.setup-tire-pills .opt-pill {
+  text-align: center;
+  padding: 6px 4px;
+}
+
+.setup-ai-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.setup-ghost-group {
+  margin-top: 8px;
+}
+
+.setup-start-btn {
+  margin-top: 12px;
+  padding: 13px 15px;
 }
 
 .circuit-pill {
@@ -1471,10 +1757,11 @@ body,
 
 /* Timing Tower (간소화 순위표: 선두 + 플레이어 주변 배틀 윈도우) */
 .hud-timing-tower {
-  top: 204px;
-  left: 12px;
+  position: relative;
+  top: auto;
+  left: auto;
   width: 204px;
-  max-height: 224px;
+  max-height: clamp(148px, 30vh, 220px);
   padding: 6px 8px;
   display: flex;
   flex-direction: column;
@@ -1558,13 +1845,31 @@ body,
 /* Top-Center Race Control Bar */
 .hud-race-control {
   position: absolute;
-  top: 16px;
+  top: 12px;
   left: 50%;
   transform: translateX(-50%);
+  z-index: 16;
   display: flex;
   flex-direction: column;
   align-items: center;
+  gap: 6px;
+  pointer-events: auto;
+}
+
+.rc-chip.rc-ghost {
+  background: rgba(139, 92, 246, 0.28);
+  color: #ddd6fe;
+  border: 1px solid rgba(167, 139, 250, 0.72);
+}
+
+.rc-quali-sub {
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(10, 15, 28, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.48);
   pointer-events: auto;
 }
 
@@ -1762,10 +2067,10 @@ body,
 /* F1/ACC 스타일 우측 하단 근접 차량 레이더 (레이스 중 상시 표시) */
 .proximity-radar-wrap {
   position: absolute;
-  right: 16px;
-  bottom: 16px;
+  right: 14px;
+  bottom: 14px;
   pointer-events: none;
-  z-index: 12;
+  z-index: 11;
   opacity: 0.92;
   transition: opacity 0.18s ease;
 }
@@ -1776,8 +2081,8 @@ body,
 
 #hud-proximity-radar {
   display: block;
-  width: 148px;
-  height: 148px;
+  width: 132px;
+  height: 132px;
   border-radius: 50%;
   background: radial-gradient(
     circle,
@@ -1799,13 +2104,14 @@ body,
 
 /* 우측 상단 미니맵 하단 피트 전략 패널 */
 .hud-pit-panel {
-  top: 214px;
-  right: 16px;
-  width: 222px;
-  padding: 8px 10px;
+  position: relative;
+  top: auto;
+  right: auto;
+  width: 214px;
+  padding: 7px 9px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 5px;
   pointer-events: auto;
 }
 
@@ -1855,9 +2161,9 @@ body,
 .pit-strat-btn {
   appearance: none;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
   width: 100%;
   padding: 4px 7px;
   border-radius: 6px;
@@ -1866,8 +2172,47 @@ body,
   color: #e2e8f0;
   font-size: 10px;
   font-weight: 800;
+  text-align: left;
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+}
+
+.pit-strat-main {
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.25;
+  color: inherit;
+}
+
+.pit-strat-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  font-size: 8.8px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: #94a3b8;
+}
+
+.strat-traffic-clean {
+  color: #34d399;
+}
+
+.strat-traffic-moderate {
+  color: #fbbf24;
+}
+
+.strat-traffic-traffic {
+  color: #f87171;
+}
+
+.strat-stock-new {
+  color: #38bdf8;
+}
+
+.strat-stock-used {
+  color: #fb923c;
 }
 
 .pit-strat-btn:hover {
@@ -2601,7 +2946,7 @@ body,
 /* 4단계 피트스톱 진행 오버레이 */
 .pit-overlay {
   position: absolute;
-  top: 112px;
+  top: 124px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 22;

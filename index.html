@@ -58,105 +58,133 @@
           </div>
         </div>
 
-        <!-- 2. Solo Mode Selection View -->
+        <!-- 2. Solo Mode Selection View (Step 1: 모드만 깔끔하게 선택) -->
         <div class="menu-view hidden" id="view-solo">
           <div class="lobby-panel solo-panel">
             <div class="subview-header">
               <button type="button" class="back-btn" id="btn-solo-back">← 로비</button>
               <div>
-                <span class="label">SOLO PLAY</span>
+                <span class="label">SOLO PLAY · STEP 1</span>
                 <h2>솔로 모드 선택</h2>
               </div>
             </div>
 
-            <div class="circuit-picker-box solo-circuit-picker">
-              <span class="label">CIRCUIT SELECTION</span>
-              <div class="circuit-pills" id="solo-circuit-pills"></div>
-            </div>
+            <p class="setup-step-hint">원하는 모드를 선택한 뒤 트랙 · 타이어 · 차량 · 레이스 조건을 설정하세요.</p>
 
-            <div class="circuit-picker-box solo-weather-picker">
-              <span class="label">WEATHER CONDITION</span>
-              <div class="opt-pills weather-pills" id="solo-weather-pills">
-                <button type="button" class="opt-pill active" data-weather="dry">☀ 맑음 (고정)</button>
-                <button type="button" class="opt-pill" data-weather="wet">🌧 우천 (고정)</button>
-                <button type="button" class="opt-pill" data-weather="dynamic">🌦 동적 날씨 (랜덤)</button>
-              </div>
-            </div>
-
-            <div class="solo-cards">
+            <div class="solo-cards solo-mode-cards">
               <button type="button" class="menu-btn" id="btn-solo-timetrial">
                 <div class="menu-btn-head">
                   <span class="menu-btn-title">개인 랩타임 (TIME TRIAL)</span>
                   <span class="live-badge">PLAYABLE</span>
                 </div>
-                <span class="menu-btn-desc" id="solo-tt-desc">Imola 서킷 단독 주행 · S1/S2/S3 및 베스트 랩 기록</span>
+                <span class="menu-btn-desc">단독 서킷 어택 · 섹터별 S1/S2/S3 및 실시간 델타/베스트 랩 기록</span>
               </button>
 
-              <div class="quick-race-card">
-                <button type="button" class="menu-btn primary" id="btn-solo-quick">
-                  <div class="menu-btn-head">
-                    <span class="menu-btn-title">AI 퀵 레이스 (QUICK RACE)</span>
-                    <span class="live-badge">PLAYABLE</span>
-                  </div>
-                  <span class="menu-btn-desc">원샷 퀄리파잉 → 22대 그리드 스타트 · 피트스톱 · 슬립스트림/자동 DRS</span>
-                </button>
-                <div class="quick-options">
-                  <div class="opt-group">
-                    <span class="opt-label">AI 난이도</span>
-                    <div class="opt-pills" id="quick-diff-pills">
-                      <button type="button" class="opt-pill" data-diff="easy">쉬움</button>
-                      <button type="button" class="opt-pill active" data-diff="normal">보통</button>
-                      <button type="button" class="opt-pill" data-diff="hard">어려움</button>
-                    </div>
-                  </div>
-                  <div class="opt-group">
-                    <span class="opt-label">레이스 길이</span>
-                    <div class="opt-pills" id="quick-laps-pills">
-                      <button type="button" class="opt-pill active" id="quick-laps-main" data-laps-mode="third">21랩 (1/3)</button>
-                      <button type="button" class="opt-pill" data-laps-mode="short">5랩 (단축)</button>
-                    </div>
+              <button type="button" class="menu-btn primary" id="btn-solo-quick">
+                <div class="menu-btn-head">
+                  <span class="menu-btn-title">AI 퀵 레이스 (QUICK RACE)</span>
+                  <span class="live-badge">PLAYABLE</span>
+                </div>
+                <span class="menu-btn-desc">원샷 퀄리파잉 → 22대 그리드 스타트 · 피트스톱 · 슬립스트림/DRS</span>
+              </button>
+
+              <button type="button" class="menu-btn primary" id="btn-solo-full">
+                <div class="menu-btn-head">
+                  <span class="menu-btn-title">AI 풀 레이스 (FULL RACE)</span>
+                  <span class="live-badge">PLAYABLE</span>
+                </div>
+                <span class="menu-btn-desc">Q1/Q2/Q3 시간제 퀄리파잉 → 주말 타이어 전략 레이스 · 풀 플래그</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2.5 Race Setup View (Step 2: 선택한 모드에 맞춰 트랙 · 차량 · 타이어 · 랩 수 · 난이도 설정 후 진입) -->
+        <div class="menu-view hidden" id="view-setup">
+          <div class="lobby-panel setup-panel">
+            <div class="subview-header">
+              <button type="button" class="back-btn" id="btn-setup-back">← 모드 선택</button>
+              <div>
+                <span class="label" id="setup-mode-tag">STEP 2 · SESSION SETUP</span>
+                <h2 id="setup-mode-title">세션 상세 설정</h2>
+              </div>
+            </div>
+
+            <div class="circuit-picker-box">
+              <span class="label">CIRCUIT SELECTION (서킷)</span>
+              <div class="circuit-pills" id="setup-circuit-pills"></div>
+            </div>
+
+            <div class="circuit-picker-box setup-car-box">
+              <div class="setup-car-head">
+                <span class="label">CAR &amp; DRIVER (차량 · 드라이버)</span>
+                <button type="button" class="setup-garage-link" id="btn-setup-garage">개러지 상세 →</button>
+              </div>
+              <div class="setup-car-row">
+                <button type="button" class="opt-pill setup-arrow-btn" id="btn-setup-team-prev" aria-label="이전 팀">◀</button>
+                <div class="setup-car-summary">
+                  <span class="selected-swatch setup-swatch" id="setup-team-swatch"></span>
+                  <div class="setup-car-meta">
+                    <strong id="setup-team-name">Papaya Apex GP</strong>
+                    <span id="setup-team-stats">최고속도 92 · 코너링 94 · 제동 92</span>
                   </div>
                 </div>
+                <button type="button" class="opt-pill setup-arrow-btn" id="btn-setup-team-next" aria-label="다음 팀">▶</button>
               </div>
+              <div class="opt-pills setup-driver-pills" id="setup-driver-chips"></div>
+            </div>
 
-              <div class="quick-race-card full-race-card">
-                <button type="button" class="menu-btn primary" id="btn-solo-full">
-                  <div class="menu-btn-head">
-                    <span class="menu-btn-title">AI 풀 레이스 (FULL RACE)</span>
-                    <span class="live-badge">PLAYABLE</span>
+            <div class="circuit-picker-box">
+              <span class="label">STARTING TIRE (시작 타이어)</span>
+              <div class="opt-pills setup-tire-pills" id="setup-tire-pills">
+                <button type="button" class="opt-pill tire-opt-s" data-tire="soft">SOFT</button>
+                <button type="button" class="opt-pill tire-opt-m active" data-tire="medium">MEDIUM</button>
+                <button type="button" class="opt-pill tire-opt-h" data-tire="hard">HARD</button>
+                <button type="button" class="opt-pill tire-opt-i" data-tire="intermediate">INTER</button>
+                <button type="button" class="opt-pill tire-opt-w" data-tire="wet">WET</button>
+              </div>
+            </div>
+
+            <div class="circuit-picker-box">
+              <span class="label">WEATHER CONDITION (날씨)</span>
+              <div class="opt-pills weather-pills" id="setup-weather-pills">
+                <button type="button" class="opt-pill active" data-weather="dry">☀ 맑음</button>
+                <button type="button" class="opt-pill" data-weather="wet">🌧 우천</button>
+                <button type="button" class="opt-pill" data-weather="dynamic">🌦 동적</button>
+              </div>
+            </div>
+
+            <div class="circuit-picker-box setup-ai-options" id="setup-ai-options">
+              <div class="setup-ai-grid">
+                <div class="opt-group">
+                  <span class="opt-label">AI 난이도</span>
+                  <div class="opt-pills" id="setup-diff-pills">
+                    <button type="button" class="opt-pill" data-diff="easy">쉬움</button>
+                    <button type="button" class="opt-pill active" data-diff="normal">보통</button>
+                    <button type="button" class="opt-pill" data-diff="hard">어려움</button>
                   </div>
-                  <span class="menu-btn-desc" id="solo-full-desc">Q1/Q2/Q3 → 63랩 · S/M/H 타이어 피트스톱 · 풀 플래그</span>
-                </button>
-                <div class="quick-options full-options">
-                  <div class="opt-group">
-                    <span class="opt-label">AI 난이도</span>
-                    <div class="opt-pills" id="full-diff-pills">
-                      <button type="button" class="opt-pill" data-diff="easy">쉬움</button>
-                      <button type="button" class="opt-pill active" data-diff="normal">보통</button>
-                      <button type="button" class="opt-pill" data-diff="hard">어려움</button>
-                    </div>
-                  </div>
-                  <div class="opt-group">
-                    <span class="opt-label">레이스 길이</span>
-                    <div class="opt-pills" id="full-laps-pills">
-                      <button type="button" class="opt-pill active" id="full-laps-main" data-full-laps="full">63랩 (풀)</button>
-                      <button type="button" class="opt-pill" id="full-laps-half" data-full-laps="half">31랩 (1/2)</button>
-                      <button type="button" class="opt-pill" data-full-laps="short">12랩 (단축)</button>
-                    </div>
-                  </div>
-                  <div class="opt-group">
-                    <span class="opt-label">시작 타이어</span>
-                    <div class="opt-pills" id="full-tire-pills">
-                      <button type="button" class="opt-pill tire-opt-s" data-tire="soft">SOFT</button>
-                      <button type="button" class="opt-pill tire-opt-m active" data-tire="medium">MEDIUM</button>
-                      <button type="button" class="opt-pill tire-opt-h" data-tire="hard">HARD</button>
-                      <button type="button" class="opt-pill tire-opt-i" data-tire="intermediate">INTER</button>
-                      <button type="button" class="opt-pill tire-opt-w" data-tire="wet">WET</button>
-                    </div>
-                  </div>
+                </div>
+                <div class="opt-group">
+                  <span class="opt-label">레이스 길이 (랩 수)</span>
+                  <div class="opt-pills" id="setup-laps-pills"></div>
+                </div>
+              </div>
+              <div class="opt-group setup-ghost-group">
+                <span class="opt-label">차량 충돌 모드</span>
+                <div class="opt-pills ghost-pills" id="setup-ghost-pills">
+                  <button type="button" class="opt-pill active" data-ghost="off">💥 실물리 충돌</button>
+                  <button type="button" class="opt-pill" data-ghost="on">👻 고스트 모드</button>
                 </div>
               </div>
             </div>
+
+            <button type="button" class="menu-btn primary setup-start-btn" id="btn-setup-start">
+              <div class="menu-btn-head">
+                <span class="menu-btn-title" id="setup-start-title">레이스 출발 →</span>
+                <span class="live-badge" id="setup-start-badge">READY</span>
+              </div>
+              <span class="menu-btn-desc" id="setup-start-desc">선택한 설정으로 서킷에 진입합니다</span>
+            </button>
           </div>
         </div>
 
@@ -217,84 +245,90 @@
         <!-- 측방·후측방·후방 근접 차량 연속 가장자리 반투명 경고 글로우 캔버스 -->
         <canvas class="edge-proximity-canvas" id="hud-edge-proximity-canvas" width="360" height="210"></canvas>
 
-        <!-- Top-Left: Circuit, Lap & Sector Timings -->
-        <div class="hud-panel hud-top-left">
-          <div class="circuit-header">
-            <span class="badge-live">LIVE</span>
-            <span class="circuit-title" id="hud-circuit-title">IMOLA CIRCUIT</span>
-            <span class="team-pill" id="hud-team-pill">PAPAYA APEX</span>
-          </div>
-
-          <div class="lap-row">
-            <div class="lap-box">
-              <span class="label">LAP</span>
-              <span class="value" id="hud-lap">1</span>
+        <!-- 좌측 세로 스택: 랩/델타 패널 + 실시간 순위표 (높이 가변에도 절대 겹치지 않음) -->
+        <div class="hud-left-stack">
+          <div class="hud-panel hud-top-left">
+            <div class="circuit-header">
+              <span class="badge-live">LIVE</span>
+              <span class="circuit-title" id="hud-circuit-title">IMOLA CIRCUIT</span>
+              <span class="team-pill" id="hud-team-pill">PAPAYA APEX</span>
             </div>
-            <div class="time-main">
-              <div class="time-main-head">
-                <span class="label">CURRENT</span>
-                <span class="lap-invalid-badge hidden" id="hud-lap-invalid">INVALID</span>
+
+            <div class="lap-row">
+              <div class="lap-box">
+                <span class="label">LAP</span>
+                <span class="value" id="hud-lap">1</span>
               </div>
-              <span class="value mono" id="hud-current-lap">0:00.000</span>
+              <div class="time-main">
+                <div class="time-main-head">
+                  <span class="label">CURRENT</span>
+                  <span class="lap-invalid-badge hidden" id="hud-lap-invalid">INVALID</span>
+                </div>
+                <span class="value mono" id="hud-current-lap">0:00.000</span>
+              </div>
+            </div>
+
+            <div class="delta-row">
+              <div class="delta-box">
+                <span class="label">DELTA</span>
+                <span class="delta-badge mono delta-neutral" id="hud-delta">--.---</span>
+              </div>
+            </div>
+
+            <div class="lap-sub-row">
+              <div>
+                <span class="label">BEST</span>
+                <span class="value mono accent-purple" id="hud-best-lap">--:--.---</span>
+              </div>
+              <div>
+                <span class="label">LAST</span>
+                <span class="value mono" id="hud-last-lap">--:--.---</span>
+              </div>
+            </div>
+
+            <div class="sector-row">
+              <div class="sector-pill" id="hud-s1">S1 --.--</div>
+              <div class="sector-pill" id="hud-s2">S2 --.--</div>
+              <div class="sector-pill" id="hud-s3">S3 --.--</div>
+            </div>
+
+            <div class="surface-row" id="hud-surface-row">
+              <span class="label">SURFACE</span>
+              <span class="surface-badge surface-asphalt" id="hud-surface">ASPHALT</span>
+            </div>
+
+            <div class="tt-weather-row" id="hud-tt-weather-row">
+              <span class="label">WEATHER</span>
+              <span class="weather-badge dry" id="hud-tt-weather">☀ 맑음 · 0%</span>
             </div>
           </div>
 
-          <div class="delta-row">
-            <div class="delta-box">
-              <span class="label">DELTA</span>
-              <span class="delta-badge mono delta-neutral" id="hud-delta">--.---</span>
+          <div class="hud-panel hud-timing-tower hidden" id="hud-timing-tower">
+            <div class="tower-header">
+              <span>POS</span>
+              <span>DRIVER</span>
+              <span>GAP</span>
             </div>
-          </div>
-
-          <div class="lap-sub-row">
-            <div>
-              <span class="label">BEST</span>
-              <span class="value mono accent-purple" id="hud-best-lap">--:--.---</span>
-            </div>
-            <div>
-              <span class="label">LAST</span>
-              <span class="value mono" id="hud-last-lap">--:--.---</span>
-            </div>
-          </div>
-
-          <div class="sector-row">
-            <div class="sector-pill" id="hud-s1">S1 --.--</div>
-            <div class="sector-pill" id="hud-s2">S2 --.--</div>
-            <div class="sector-pill" id="hud-s3">S3 --.--</div>
-          </div>
-
-          <div class="surface-row">
-            <span class="label">SURFACE</span>
-            <span class="surface-badge surface-asphalt" id="hud-surface">ASPHALT</span>
-          </div>
-
-          <div class="tt-weather-row">
-            <span class="label">WEATHER</span>
-            <span class="weather-badge dry" id="hud-tt-weather">☀ 맑음 · 0%</span>
+            <div class="tower-rows" id="hud-tower-rows"></div>
           </div>
         </div>
 
-        <!-- Left Timing Tower (22 Cars Live Standings in Quick Race) -->
-        <div class="hud-panel hud-timing-tower hidden" id="hud-timing-tower">
-          <div class="tower-header">
-            <span>POS</span>
-            <span>DRIVER</span>
-            <span>GAP</span>
-          </div>
-          <div class="tower-rows" id="hud-tower-rows"></div>
-        </div>
-
-        <!-- Top-Center Race Control Bar (Quick Race Status, Flags, DRS, Alerts) -->
+        <!-- 상단 중앙 통합 레이스 컨트롤 바 (세션/타이머/플래그/날씨/DRS + 퀄리 트랙 액션 + 알림) -->
         <div class="hud-race-control hidden" id="hud-race-control">
           <div class="rc-pills">
             <span class="rc-chip" id="hud-rc-session">ONE-SHOT QUALI</span>
             <span class="rc-chip rc-pos hidden" id="hud-rc-pos">P1 / 22</span>
             <span class="rc-chip rc-flag-green" id="hud-rc-flag">GREEN</span>
             <span class="rc-chip rc-weather dry hidden" id="hud-rc-weather">☀ 맑음 0%</span>
+            <span class="rc-chip rc-ghost hidden" id="hud-rc-ghost">GHOST</span>
             <span class="rc-chip rc-flag-blue hidden" id="hud-rc-blue">BLUE FLAG</span>
             <span class="rc-chip rc-drs off" id="hud-rc-drs">DRS</span>
             <span class="rc-chip rc-tow hidden" id="hud-rc-tow">SLIPSTREAM</span>
             <button type="button" class="hud-btn rc-skip hidden" id="btn-skip-quali">SKIP QUALI →</button>
+          </div>
+          <!-- 풀 레이스 시간제 퀄리파잉 트랙 주행 중 통합 서브 바 (현재 주행 단계만 표시, 개러지는 피트 직접 복귀) -->
+          <div class="rc-quali-sub hidden" id="hud-quali-track-bar">
+            <span class="qt-run-stage" id="qt-run-stage">OUT LAP</span>
           </div>
           <div class="rc-alert hidden" id="hud-rc-alert"></div>
         </div>
@@ -347,36 +381,48 @@
           </div>
         </div>
 
-        <!-- Top-Right: Minimap + Camera & Input Status -->
-        <div class="hud-panel hud-top-right">
-          <div class="status-badges">
-            <span class="status-chip" id="hud-camera-badge">CAM: CHASE</span>
-            <span class="status-chip" id="hud-input-badge">KEYBOARD</span>
-          </div>
-          <canvas id="minimap-canvas" width="210" height="150"></canvas>
-        </div>
-
-        <!-- 우측 상단 미니맵 하단: 퀵·풀 레이스 전용 피트스톱 및 다음 타이어 전략 패널 -->
-        <div class="hud-panel hud-pit-panel hidden" id="hud-pit-controls">
-          <div class="pit-mandatory-badge" id="hud-pit-mandatory">의무 피트 0/1</div>
-          <div class="pit-panel-row">
-            <button type="button" class="hud-btn pit-box-btn" id="btn-pit-box">BOX [H]</button>
-          </div>
-          <div class="pit-panel-tires">
-            <span class="pit-next-label" id="hud-pit-tire-label">타이어 [G]</span>
-            <div class="pit-tire-group">
-              <button type="button" class="pit-tire-btn soft" data-pit-tire="soft">S</button>
-              <button type="button" class="pit-tire-btn medium" data-pit-tire="medium">M</button>
-              <button type="button" class="pit-tire-btn hard active" data-pit-tire="hard">H</button>
-              <button type="button" class="pit-tire-btn intermediate" data-pit-tire="intermediate">I</button>
-              <button type="button" class="pit-tire-btn wet" data-pit-tire="wet">W</button>
+        <!-- 우측 세로 스택: 미니맵·상태 배지 + 피트 전략 패널 (서로 절대 겹치지 않음) -->
+        <div class="hud-right-stack">
+          <div class="hud-panel hud-top-right">
+            <div class="status-badges" id="hud-status-badges">
+              <span class="status-chip" id="hud-camera-badge">CAM: CHASE</span>
+              <span class="status-chip" id="hud-input-badge">KEYBOARD</span>
+            </div>
+            <div class="garage-map-head hidden" id="hud-garage-map-head">
+              <span class="gm-title">TRACK RADAR</span>
+              <span class="gm-density clean" id="hud-gm-density">클린 에어 · 0대</span>
+            </div>
+            <canvas id="minimap-canvas" width="196" height="126"></canvas>
+            <div class="garage-map-legend hidden" id="hud-garage-map-legend">
+              <span class="gm-leg"><i class="dot-fly"></i>어택</span>
+              <span class="gm-leg"><i class="dot-out"></i>아웃/인</span>
+              <span class="gm-leg"><i class="dot-pit"></i>피트</span>
+              <span class="gm-leg"><i class="dot-exit"></i>출구</span>
             </div>
           </div>
-          <div class="pit-strategy-box hidden" id="hud-pit-strategy">
-            <span class="pit-strat-head" id="hud-pit-strat-head">팀 전략 제안</span>
-            <span class="pit-strat-context hidden" id="hud-pit-strat-context"></span>
-            <button type="button" class="pit-strat-btn" id="btn-pit-strat-1">[1] PLAN A</button>
-            <button type="button" class="pit-strat-btn" id="btn-pit-strat-2">[2] PLAN B</button>
+
+          <!-- 퀵·풀 레이스 전용 피트스톱 및 다음 타이어 전략 패널 -->
+          <div class="hud-panel hud-pit-panel hidden" id="hud-pit-controls">
+            <div class="pit-mandatory-badge" id="hud-pit-mandatory">의무 피트 0/1</div>
+            <div class="pit-panel-row">
+              <button type="button" class="hud-btn pit-box-btn" id="btn-pit-box">BOX [H]</button>
+            </div>
+            <div class="pit-panel-tires">
+              <span class="pit-next-label" id="hud-pit-tire-label">타이어 [G]</span>
+              <div class="pit-tire-group">
+                <button type="button" class="pit-tire-btn soft" data-pit-tire="soft">S</button>
+                <button type="button" class="pit-tire-btn medium" data-pit-tire="medium">M</button>
+                <button type="button" class="pit-tire-btn hard active" data-pit-tire="hard">H</button>
+                <button type="button" class="pit-tire-btn intermediate" data-pit-tire="intermediate">I</button>
+                <button type="button" class="pit-tire-btn wet" data-pit-tire="wet">W</button>
+              </div>
+            </div>
+            <div class="pit-strategy-box hidden" id="hud-pit-strategy">
+              <span class="pit-strat-head" id="hud-pit-strat-head">팀 전략 제안</span>
+              <span class="pit-strat-context hidden" id="hud-pit-strat-context"></span>
+              <button type="button" class="pit-strat-btn" id="btn-pit-strat-1">[1] PLAN A</button>
+              <button type="button" class="pit-strat-btn" id="btn-pit-strat-2">[2] PLAN B</button>
+            </div>
           </div>
         </div>
 
@@ -481,7 +527,7 @@
           <div class="qg-bottom-panel">
             <div class="qg-tire-section">
               <div class="qg-section-head">
-                <span>주말 타이어 할당제 (총 14세트 · 클릭 시 즉시 장착)</span>
+                <span>주말 타이어 할당제 (총 7세트 · 클릭 시 즉시 장착)</span>
                 <span class="qg-fitted-label" id="qg-fitted-label">장착: S1 (NEW)</span>
               </div>
               <div class="qg-tire-grid" id="qg-tire-grid"></div>
@@ -497,13 +543,6 @@
               <button type="button" class="hud-btn active qg-launch-btn" id="btn-qg-go-out">🚦 피트 출차 · 트랙 진입</button>
             </div>
           </div>
-        </div>
-
-        <!-- 풀 레이스 시간제 퀄리파잉: 트랙 주행 중 상태 바 -->
-        <div class="quali-track-bar hidden" id="hud-quali-track-bar">
-          <span class="qt-round-timer mono" id="qt-round-timer">Q1 · 04:30</span>
-          <span class="qt-run-stage" id="qt-run-stage">OUT LAP</span>
-          <button type="button" class="hud-btn" id="btn-qt-return-garage">개러지 복귀</button>
         </div>
       </div>
 

@@ -60,6 +60,7 @@ export class GamepadMenuNavigator {
       'pause-modal',
       'race-summary-modal',
       'view-garage',
+      'view-setup',
       'view-solo',
       'view-lobby',
     ];

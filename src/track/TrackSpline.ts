@@ -1,4 +1,5 @@
 import type {
+  KerbProfile,
   RunoffType,
   SurfaceType,
   TrackControlPoint,
@@ -91,8 +92,19 @@ export class TrackSpline {
     this.totalLength = cumDist[denseCount];
 
     // 2. Resample uniformly by arc length
-    const rawSamples: Omit<TrackSample, 'tangent' | 'right' | 'up' | 'curvature' | 'targetSpeedMps' | 'brakeIntensity'>[] =
-      new Array(sampleCount);
+    const rawSamples: Omit<
+      TrackSample,
+      | 'tangent'
+      | 'right'
+      | 'up'
+      | 'curvature'
+      | 'targetSpeedMps'
+      | 'brakeIntensity'
+      | 'kerbProfileLeft'
+      | 'kerbProfileRight'
+      | 'kerbHeightLeft'
+      | 'kerbHeightRight'
+    >[] = new Array(sampleCount);
 
     let denseCursor = 0;
     for (let i = 0; i < sampleCount; i++) {
@@ -163,18 +175,115 @@ export class TrackSpline {
       const crossY = tPrev.z * tNext.x - tPrev.x * tNext.z;
       const curvature = crossY / (4 * ds);
 
+      // 인접 접선 변화량을 우측 법선(rightHoriz)에 투영해 방향과 무관하게 우회전(+), 좌회전(-) 판단
+      const turnDir =
+        (tNext.x - tPrev.x) * rightHoriz.x + (tNext.z - tPrev.z) * rightHoriz.z;
+      const isRightTurn = turnDir > 0;
+      const absCurv = Math.abs(curvature);
+
+      // 예비 프로파일 (연속 연석 구간 단위로 아래 assignKerbProfiles에서 보정됨)
+      const provisionalProfile = (
+        hasKerb: boolean,
+        side: 'left' | 'right'
+      ): KerbProfile => {
+        if (!hasKerb) return 'none';
+        const isInside = (side === 'right') === isRightTurn;
+        return isInside && absCurv >= 0.011 ? 'high' : 'low';
+      };
+      const leftProf = provisionalProfile(raw.kerbLeft, 'left');
+      const rightProf = provisionalProfile(raw.kerbRight, 'right');
+
       return {
         ...raw,
         tangent,
         right: rightHoriz,
         up: up.y >= 0 ? up : worldUp,
         curvature,
+        kerbProfileLeft: leftProf,
+        kerbProfileRight: rightProf,
+        kerbHeightLeft: leftProf === 'high' ? 0.24 : leftProf === 'low' ? 0.09 : 0,
+        kerbHeightRight: rightProf === 'high' ? 0.24 : rightProf === 'low' ? 0.09 : 0,
         targetSpeedMps: 90,
         brakeIntensity: 0,
       };
     });
 
+    this.assignKerbProfiles();
     this.computeTargetSpeeds(ds);
+  }
+
+  /**
+   * 각 연속 연석 구간을 단위로 코너 방향(인사이드/아웃사이드) 및 곡률을 분석해
+   * 공략 시 이득인 낮은 연석('low', ~0.09m)과 밟으면 차가 튀어 손해인 높은 소시지 연석('high', ~0.24m)을 일관되게 배정한다.
+   */
+  private assignKerbProfiles(): void {
+    const n = this.samples.length;
+    if (n < 5) return;
+
+    const assignSide = (side: 'left' | 'right'): void => {
+      const hasKerb = (i: number): boolean =>
+        side === 'left' ? this.samples[i].kerbLeft : this.samples[i].kerbRight;
+
+      const visited = new Uint8Array(n);
+      const runs: number[][] = [];
+      for (let i = 0; i < n; i++) {
+        if (!hasKerb(i) || visited[i]) continue;
+        const run: number[] = [];
+        let cur = i;
+        while (hasKerb(cur) && !visited[cur]) {
+          visited[cur] = 1;
+          run.push(cur);
+          cur = (cur + 1) % n;
+        }
+        runs.push(run);
+      }
+
+      // 인덱스 0과 n-1에서 끊긴 wrap-around 구간 병합
+      if (runs.length >= 2 && runs[0][0] === 0 && runs[runs.length - 1][runs[runs.length - 1].length - 1] === n - 1) {
+        const last = runs.pop()!;
+        runs[0] = [...last, ...runs[0]];
+      }
+
+      // 각 연석 구간의 최대 곡률 및 방향별 판별
+      const runInfos = runs.map((run) => {
+        let peakAbsCurv = 0;
+        let netTurnDir = 0;
+        let insidePeakCurv = 0;
+        for (const idx of run) {
+          const s = this.samples[idx];
+          const tPrev = this.samples[(idx - 2 + n) % n].tangent;
+          const tNext = this.samples[(idx + 2) % n].tangent;
+          const turnDir =
+            (tNext.x - tPrev.x) * s.right.x + (tNext.z - tPrev.z) * s.right.z;
+          const absC = Math.abs(s.curvature);
+          if (absC > peakAbsCurv) peakAbsCurv = absC;
+          netTurnDir += turnDir * Math.max(0.002, absC);
+          const localInside = (side === 'right') === (turnDir > 0);
+          if (localInside && absC > insidePeakCurv) insidePeakCurv = absC;
+        }
+        const isInsideOverall = (side === 'right') === (netTurnDir > 0);
+        return { run, peakAbsCurv, insidePeakCurv, isInsideOverall };
+      });
+
+      // 급격한 코너(시케인·헤어핀)의 인사이드 에이펙스 구간을 'high' 소시지 연석으로 분류
+      for (const info of runInfos) {
+        const profile: KerbProfile =
+          info.isInsideOverall && info.insidePeakCurv >= 0.0115 ? 'high' : 'low';
+        const height = profile === 'high' ? 0.24 : 0.09;
+        for (const idx of info.run) {
+          if (side === 'left') {
+            this.samples[idx].kerbProfileLeft = profile;
+            this.samples[idx].kerbHeightLeft = height;
+          } else {
+            this.samples[idx].kerbProfileRight = profile;
+            this.samples[idx].kerbHeightRight = height;
+          }
+        }
+      }
+    };
+
+    assignSide('left');
+    assignSide('right');
   }
 
   private computeTargetSpeeds(ds: number): void {
@@ -302,38 +411,141 @@ export class TrackSpline {
     };
   }
 
+  /** 피트레인이 본선 기준 좌측(-1)인지 우측(+1)인지 반환한다. */
+  public getPitSideSign(): -1 | 1 {
+    return this.definition.pitLane.side === 'left' ? -1 : 1;
+  }
+
+  /** 피트월(출구 분리 벽 포함) 종료 S 좌표를 반환한다. */
+  public getPitWallEndS(): number {
+    return this.definition.pitLane.wallEndS ?? 25;
+  }
+
+  /** 피트 출구 합류 종료 S 좌표를 반환한다. */
+  public getPitExitEndS(defaultEndS = 95): number {
+    return this.definition.pitLane.exitMergeEndS ?? defaultEndS;
+  }
+
   /**
-   * 피트 진입 램프 구간(S/F 기준 -255m ~ -185m)에서 본선 우측 경계 바깥쪽으로
-   * 확장된 피트 진입로 아스팔트 폭(m)을 반환한다. 구간 밖이면 0을 반환한다.
+   * 피트 진입·출구 구간에서 본선 피트 쪽 경계 바깥쪽으로 확장된
+   * 피트 도로 아스팔트 폭(m)을 반환한다. 구간 밖이면 0을 반환한다.
    */
+  /** 피트 진입 램프 시작 S 좌표(m, 음수는 결승선 이전)를 반환한다. */
+  public getPitEntryStartS(defaultStartS = -255): number {
+    return this.definition.pitLane?.entryStartS ?? defaultStartS;
+  }
+
+  /** 피트 진입 차선 추가 폭(m)을 반환한다. (입구 구간 외에는 0) */
   public getPitEntryExtraWidth(s: number): number {
-    const ENTRY_START_S = -255;
+    const ENTRY_START_S = this.getPitEntryStartS(-255);
     const WALL_START_S = -185;
+    const WALL_END_S = this.getPitWallEndS();
+    const EXIT_END_S = this.getPitExitEndS(100);
     const OUTER_EXTRA = 15.8;
-    const sSigned = s - this.totalLength;
-    if (sSigned < ENTRY_START_S || sSigned > WALL_START_S) {
-      return 0;
+    const sSigned = s > this.totalLength * 0.5 ? s - this.totalLength : s;
+
+    if (sSigned >= ENTRY_START_S && sSigned <= WALL_START_S) {
+      const u = Math.max(
+        0,
+        Math.min(1, (sSigned - ENTRY_START_S) / (WALL_START_S - ENTRY_START_S))
+      );
+      const rampBlend = u * u * (3 - 2 * u);
+      return 0.35 + (OUTER_EXTRA - 0.35) * rampBlend;
     }
-    const u = Math.max(0, Math.min(1, (sSigned - ENTRY_START_S) / (WALL_START_S - ENTRY_START_S)));
-    const rampBlend = u * u * (3 - 2 * u);
-    return 0.35 + (OUTER_EXTRA - 0.35) * rampBlend;
+    if (sSigned > WALL_END_S && sSigned <= EXIT_END_S) {
+      const u = Math.max(0, Math.min(1, (sSigned - WALL_END_S) / Math.max(1, EXIT_END_S - WALL_END_S)));
+      const rampBlend = 1 - u * u * (3 - 2 * u);
+      return 0.35 + (OUTER_EXTRA - 0.35) * rampBlend;
+    }
+    return 0;
   }
 
   public classifySurface(sample: TrackSample, lateralOffset: number): SurfaceType {
     const kerbWidth = 1.45;
+    const pitSign = this.getPitSideSign();
     if (lateralOffset < 0) {
       const dist = -lateralOffset;
       if (dist <= sample.widthLeft) return 'asphalt';
+      if (pitSign < 0) {
+        const pitExtra = this.getPitEntryExtraWidth(sample.s);
+        if (pitExtra > 0 && dist <= sample.widthLeft + pitExtra) return 'asphalt';
+      }
       if (sample.kerbLeft && dist <= sample.widthLeft + kerbWidth) return 'kerb';
       return sample.runoffLeft;
     } else {
       const dist = lateralOffset;
       if (dist <= sample.widthRight) return 'asphalt';
-      const pitExtra = this.getPitEntryExtraWidth(sample.s);
-      if (pitExtra > 0 && dist <= sample.widthRight + pitExtra) return 'asphalt';
+      if (pitSign > 0) {
+        const pitExtra = this.getPitEntryExtraWidth(sample.s);
+        if (pitExtra > 0 && dist <= sample.widthRight + pitExtra) return 'asphalt';
+      }
       if (sample.kerbRight && dist <= sample.widthRight + kerbWidth) return 'kerb';
       return sample.runoffRight;
     }
+  }
+
+  /**
+   * 횡방향 위치의 3D 볼록 연석 높이 및 프로파일을 샘플링한다.
+   * 피트 진입/출구 차선 구간은 아스팔트로 우선 처리해 연석 충돌이 발생하지 않도록 한다.
+   */
+  public sampleKerbAt(
+    sample: TrackSample,
+    lateralOffset: number
+  ): {
+    onKerb: boolean;
+    side: 'left' | 'right' | 'none';
+    profile: KerbProfile;
+    elevation: number;
+    u: number;
+    lateralSlope: number;
+  } {
+    const kerbWidth = 1.45;
+    const pitSign = this.getPitSideSign();
+    const absLat = Math.abs(lateralOffset);
+    const isLeft = lateralOffset < 0;
+    const trackHalfW = isLeft ? sample.widthLeft : sample.widthRight;
+    const hasKerb = isLeft ? sample.kerbLeft : sample.kerbRight;
+    const profile = isLeft ? sample.kerbProfileLeft : sample.kerbProfileRight;
+    const maxHeight = isLeft ? sample.kerbHeightLeft : sample.kerbHeightRight;
+
+    if (!hasKerb || profile === 'none') {
+      return { onKerb: false, side: 'none', profile: 'none', elevation: 0, u: 0, lateralSlope: 0 };
+    }
+
+    if ((isLeft && pitSign < 0) || (!isLeft && pitSign > 0)) {
+      const pitExtra = this.getPitEntryExtraWidth(sample.s);
+      if (pitExtra > 0 && absLat <= trackHalfW + pitExtra) {
+        return { onKerb: false, side: 'none', profile: 'none', elevation: 0, u: 0, lateralSlope: 0 };
+      }
+    }
+
+    if (absLat < trackHalfW || absLat > trackHalfW + kerbWidth) {
+      return { onKerb: false, side: 'none', profile: 'none', elevation: 0, u: 0, lateralSlope: 0 };
+    }
+
+    const u = Math.max(0, Math.min(1, (absLat - trackHalfW) / kerbWidth));
+    const archElev = Math.sin(Math.PI * u) * maxHeight;
+    let archDerivU = Math.PI * Math.cos(Math.PI * u) * maxHeight;
+    let ridgeElev = 0;
+    let ridgeDerivU = 0;
+    if (profile === 'high' && u > 0.22 && u < 0.78) {
+      const ru = (u - 0.22) / 0.56;
+      ridgeElev = Math.sin(Math.PI * ru) * 0.08;
+      ridgeDerivU = (Math.PI / 0.56) * Math.cos(Math.PI * ru) * 0.08;
+    }
+    const elevation = archElev + ridgeElev;
+    // 외측(+dist) 기준 기울기이므로 좌측 연석은 부호가 반전됨
+    const dhDdist = (archDerivU + ridgeDerivU) / kerbWidth;
+    const lateralSlope = isLeft ? -dhDdist : dhDdist;
+
+    return {
+      onKerb: true,
+      side: isLeft ? 'left' : 'right',
+      profile,
+      elevation,
+      u,
+      lateralSlope,
+    };
   }
 
   public getControlPoints(): TrackControlPoint[] {

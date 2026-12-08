@@ -20,6 +20,11 @@ const CAR_HALF_WIDTH = 1.16;
 const CAR_HALF_LENGTH = 2.68;
 const CAR_CENTER_FWD_OFFSET = 0.25;
 const BARRIER_WALL_OFFSET = 30.3;
+/** 본선과 피트레인을 구분하는 콘크리트 피트월 물리·메시 공통 제원 */
+export const PIT_WALL_START_S = -185;
+export const PIT_WALL_END_S = 25;
+export const PIT_WALL_EXTRA = 2.2;
+export const PIT_WALL_HALF_THICK = 0.22;
 const FRONT_WING_DURABILITY_MULT = 1.5; // 프론트윙 내구도 +50% 상향
 const BASE_TIRE_WEAR_RATE = 0.00038 * 1.3; // 타이어 기본 마모 속도 +30% 상향
 
@@ -201,11 +206,15 @@ export interface CarState {
   z: number;
   yaw: number; // radians, forward = (sin(yaw), 0, cos(yaw))
   pitch: number;
+  roll: number; // rad (+ = 좌측 들림/우측 기울기, - = 우측 들림/좌측 기울기)
+  bounceY: number; // 연석 등 서스펜션 수직 바운스 변위 (m)
   prevX: number;
   prevY: number;
   prevZ: number;
   prevYaw: number;
   prevPitch: number;
+  prevRoll: number;
+  prevBounceY: number;
   prevSteerAngle: number;
   prevWheelSpinAngle: number;
   vx: number;
@@ -223,6 +232,8 @@ export interface CarState {
   surface: SurfaceType;
   slipRatio: number; // 0..1 for skid SFX
   kerbIntensity: number; // 0..1 for kerb SFX
+  /** 연석 위험도 (0..1: low 연석 <= 0.45, high 소시지 연석 >= 0.7) */
+  kerbSeverity: number;
   wallImpactIntensity: number; // 0..1 for haptic rumble on barrier collision
   wheelSpinAngle: number;
 
@@ -341,6 +352,12 @@ export class CarPhysics {
   private currentSteerRad = 0;
   private autoShiftCooldown = 0;
   private downshiftBlipTimer = 0;
+  // 서스펜션 바운스·롤·피치 댐퍼 상태
+  private bounceVel = 0;
+  private rollVel = 0;
+  private pitchBounce = 0;
+  private pitchBounceVel = 0;
+  private kerbRipplePhase = 0;
 
   constructor(track: TrackSpline) {
     this.track = track;
@@ -374,11 +391,15 @@ export class CarPhysics {
       z: 0,
       yaw: 0,
       pitch: 0,
+      roll: 0,
+      bounceY: 0,
       prevX: 0,
       prevY: 0,
       prevZ: 0,
       prevYaw: 0,
       prevPitch: 0,
+      prevRoll: 0,
+      prevBounceY: 0,
       prevSteerAngle: 0,
       prevWheelSpinAngle: 0,
       vx: 0,
@@ -396,6 +417,7 @@ export class CarPhysics {
       surface: 'asphalt',
       slipRatio: 0,
       kerbIntensity: 0,
+      kerbSeverity: 0,
       wallImpactIntensity: 0,
       wheelSpinAngle: 0,
       tireCompound: 'medium',
@@ -457,11 +479,15 @@ export class CarPhysics {
     this.state.z = sample.position.z + sample.right.z * lateralOffset;
     this.state.yaw = yaw;
     this.state.pitch = 0;
+    this.state.roll = 0;
+    this.state.bounceY = 0;
     this.state.prevX = this.state.x;
     this.state.prevY = this.state.y;
     this.state.prevZ = this.state.z;
     this.state.prevYaw = yaw;
     this.state.prevPitch = 0;
+    this.state.prevRoll = 0;
+    this.state.prevBounceY = 0;
     this.state.prevSteerAngle = 0;
     this.state.prevWheelSpinAngle = this.state.wheelSpinAngle;
     this.state.vx = sample.tangent.x * initialSpeedMps;
@@ -474,11 +500,17 @@ export class CarPhysics {
     this.currentSteerRad = 0;
     this.autoShiftCooldown = 0;
     this.downshiftBlipTimer = 0;
+    this.bounceVel = 0;
+    this.rollVel = 0;
+    this.pitchBounce = 0;
+    this.pitchBounceVel = 0;
+    this.kerbRipplePhase = 0;
     this.state.gear = initialSpeedMps > 45 ? 5 : 1;
     this.state.rpm = this.computeRpm(this.state.gear, initialSpeedMps, 0);
     this.state.surface = 'asphalt';
     this.state.slipRatio = 0;
     this.state.kerbIntensity = 0;
+    this.state.kerbSeverity = 0;
     this.state.wallImpactIntensity = 0;
     this.state.tireLife = 1.0;
     this.state.tireDirt = 0;
@@ -527,6 +559,11 @@ export class CarPhysics {
     this.state.prevZ = this.state.z;
     this.state.prevYaw = this.state.yaw;
     this.state.prevPitch = this.state.pitch;
+    this.state.roll = 0;
+    this.state.prevRoll = 0;
+    this.state.bounceY = 0;
+    this.state.prevBounceY = 0;
+    this.state.kerbSeverity = 0;
     this.state.prevSteerAngle = this.state.steerAngle;
     this.state.prevWheelSpinAngle = this.state.wheelSpinAngle;
     this.state.vx = 0;
@@ -539,6 +576,11 @@ export class CarPhysics {
     this.currentSteerRad = 0;
     this.autoShiftCooldown = 0;
     this.downshiftBlipTimer = 0;
+    this.bounceVel = 0;
+    this.rollVel = 0;
+    this.pitchBounce = 0;
+    this.pitchBounceVel = 0;
+    this.kerbRipplePhase = 0;
     this.state.gear = 1;
     this.state.rpm = 4200;
     this.prevTrackS = sample.s;
@@ -572,11 +614,20 @@ export class CarPhysics {
     s.z = z;
     s.yaw = yaw;
     s.pitch = pitch;
+    s.roll = 0;
+    s.bounceY = 0;
     s.prevX = x;
     s.prevY = y;
     s.prevZ = z;
     s.prevYaw = yaw;
     s.prevPitch = pitch;
+    s.prevRoll = 0;
+    s.prevBounceY = 0;
+    this.bounceVel = 0;
+    this.rollVel = 0;
+    this.pitchBounce = 0;
+    this.pitchBounceVel = 0;
+    this.kerbRipplePhase = 0;
     s.steerAngle = 0;
     s.prevSteerAngle = 0;
     s.wheelSpinAngle = 0;
@@ -595,6 +646,7 @@ export class CarPhysics {
     s.inTrackLimits = true;
     s.slipRatio = 0;
     s.kerbIntensity = 0;
+    s.kerbSeverity = 0;
     s.wallImpactIntensity = 0;
     s.drsActive = false;
     s.drsArmed = false;
@@ -630,6 +682,8 @@ export class CarPhysics {
     s.prevZ = s.z;
     s.prevYaw = s.yaw;
     s.prevPitch = s.pitch;
+    s.prevRoll = s.roll;
+    s.prevBounceY = s.bounceY;
     s.prevSteerAngle = s.steerAngle;
     s.prevWheelSpinAngle = s.wheelSpinAngle;
 
@@ -638,6 +692,12 @@ export class CarPhysics {
     s.z = z;
     s.yaw = yaw;
     s.pitch = pitch;
+    s.roll = 0;
+    s.bounceY = 0;
+    this.bounceVel = 0;
+    this.rollVel = 0;
+    this.pitchBounce = 0;
+    this.pitchBounceVel = 0;
     s.steerAngle = steerAngle;
     s.speedMps = speedMps;
     s.forwardSpeed = speedMps;
@@ -649,6 +709,7 @@ export class CarPhysics {
     s.inTrackLimits = true;
     s.slipRatio = 0;
     s.kerbIntensity = 0;
+    s.kerbSeverity = 0;
     s.wallImpactIntensity = 0;
     s.drsActive = false;
     s.aquaplaning = 0;
@@ -732,6 +793,8 @@ export class CarPhysics {
     s.prevZ = s.z;
     s.prevYaw = s.yaw;
     s.prevPitch = s.pitch;
+    s.prevRoll = s.roll;
+    s.prevBounceY = s.bounceY;
     s.prevSteerAngle = s.steerAngle;
     s.prevWheelSpinAngle = s.wheelSpinAngle;
     s.wallImpactIntensity = 0;
@@ -1117,7 +1180,14 @@ export class CarPhysics {
       }
     }
 
-    // 5. 스텝 이후 투영, 차체 외곽 가드레일, 타이어 마모 및 4바퀴 트랙 리미트 판정
+    const totalLen = this.track.totalLength;
+    const prevSignedS = proj.s > totalLen * 0.5 ? proj.s - totalLen : proj.s;
+    const prevCenterLat =
+      proj.lateralOffset +
+      (prevForwardX * proj.sample.right.x + prevForwardZ * proj.sample.right.z) *
+        CAR_CENTER_FWD_OFFSET;
+
+    // 5. 스텝 이후 투영, 차체 외곽 가드레일·피트월 물리 충돌, 타이어 마모 및 4바퀴 트랙 리미트 판정
     let postProj = this.track.projectPoint(s.x, s.z, s.splineIndex);
     const srx = postProj.sample.right.x;
     const srz = postProj.sample.right.z;
@@ -1129,14 +1199,30 @@ export class CarPhysics {
     const maxPosLat = bodyCenterLat + carLatExtent;
     const minNegLat = bodyCenterLat - carLatExtent;
 
+    const isLasVegas = this.track.definition.environmentTheme === 'lasvegas';
+    const pitSign = this.track.getPitSideSign();
+    const pitEntryOpenStartS = this.track.getPitEntryStartS(-255) - 20;
+    const pitWallEndS = this.track.getPitWallEndS();
+    const pitExitEndS = this.track.getPitExitEndS(95);
+    const postSignedS = postProj.s > totalLen * 0.5 ? postProj.s - totalLen : postProj.s;
+    const inPitOpenZone = postSignedS >= pitEntryOpenStartS && postSignedS <= pitExitEndS + 25;
+    const rightWallOffset =
+      isLasVegas && !(inPitOpenZone && pitSign > 0)
+        ? postProj.sample.widthRight + 2.9
+        : BARRIER_WALL_OFFSET;
+    const leftWallOffset =
+      isLasVegas && !(inPitOpenZone && pitSign < 0)
+        ? postProj.sample.widthLeft + 2.9
+        : BARRIER_WALL_OFFSET;
+
     let wallSign = 0;
     let wallExcess = 0;
-    if (maxPosLat > BARRIER_WALL_OFFSET) {
+    if (maxPosLat > rightWallOffset) {
       wallSign = 1;
-      wallExcess = maxPosLat - BARRIER_WALL_OFFSET;
-    } else if (minNegLat < -BARRIER_WALL_OFFSET) {
+      wallExcess = maxPosLat - rightWallOffset;
+    } else if (minNegLat < -leftWallOffset) {
       wallSign = -1;
-      wallExcess = -BARRIER_WALL_OFFSET - minNegLat;
+      wallExcess = -leftWallOffset - minNegLat;
     }
 
     if (wallSign !== 0) {
@@ -1163,6 +1249,79 @@ export class CarPhysics {
       postProj = this.track.projectPoint(s.x, s.z, postProj.sampleIndex);
     }
 
+    // 5.5 본선과 피트레인을 구분하는 피트월(s ∈ [-185m, pitWallEndS], 좌/우 피트 모두 대칭) 실물리 양면 충돌
+    const postSignedForPit = postProj.s > totalLen * 0.5 ? postProj.s - totalLen : postProj.s;
+    if (postSignedForPit >= PIT_WALL_START_S && postSignedForPit <= pitWallEndS) {
+      const prx = postProj.sample.right.x;
+      const prz = postProj.sample.right.z;
+      const pfDotR = nForwardX * prx + nForwardZ * prz;
+      const prDotR = nRightX * prx + nRightZ * prz;
+      const pLatExtent =
+        Math.abs(pfDotR) * CAR_HALF_LENGTH + Math.abs(prDotR) * CAR_HALF_WIDTH;
+      const pCenterLat = postProj.lateralOffset + pfDotR * CAR_CENTER_FWD_OFFSET;
+
+      // 피트 방향(pitSign: +1=우측, -1=좌측)을 양의 축으로 정규화해 본선↔피트월 좌/우 완전 대칭 충돌 계산
+      const pPitMax = pitSign > 0 ? pCenterLat + pLatExtent : -(pCenterLat - pLatExtent);
+      const pPitMin = pitSign > 0 ? pCenterLat - pLatExtent : -(pCenterLat + pLatExtent);
+      const prevPitLat = prevCenterLat * pitSign;
+      const pitEdgeW = pitSign > 0 ? postProj.sample.widthRight : postProj.sample.widthLeft;
+
+      const wallCenterMag = pitEdgeW + PIT_WALL_EXTRA;
+      const wallInnerMag = wallCenterMag - PIT_WALL_HALF_THICK;
+      const wallOuterMag = wallCenterMag + PIT_WALL_HALF_THICK;
+
+      let pitWallLocalSign = 0;
+      let pitWallExcess = 0;
+      let pitNoseHit = false;
+      if (prevSignedS < PIT_WALL_START_S && prevPitLat <= wallCenterMag && pPitMax > wallInnerMag) {
+        pitWallLocalSign = 1;
+        pitWallExcess = pPitMax - wallInnerMag;
+        pitNoseHit = true;
+      } else if (prevPitLat <= wallCenterMag && pPitMax > wallInnerMag) {
+        pitWallLocalSign = 1;
+        pitWallExcess = pPitMax - wallInnerMag;
+      } else if (prevPitLat > wallCenterMag && pPitMin < wallOuterMag) {
+        pitWallLocalSign = -1;
+        pitWallExcess = wallOuterMag - pPitMin;
+      }
+
+      if (pitWallLocalSign !== 0) {
+        const worldWallSign = pitWallLocalSign * pitSign;
+        s.x -= prx * worldWallSign * pitWallExcess;
+        s.z -= prz * worldWallSign * pitWallExcess;
+
+        const normX = prx * worldWallSign;
+        const normZ = prz * worldWallSign;
+        const vOut = s.vx * normX + s.vz * normZ;
+        const spd = Math.hypot(s.vx, s.vz);
+        const impactMetric = pitNoseHit ? Math.max(vOut, spd * 0.65) : vOut;
+
+        if (impactMetric > 3.5) {
+          s.wallImpactIntensity = Math.max(
+            s.wallImpactIntensity,
+            Math.min(1, (impactMetric - 3.0) / 20)
+          );
+        }
+        if (ext?.enableDamage && impactMetric > 7.0 && this.barrierDamageCooldown <= 0) {
+          this.applyImpactDamage((impactMetric - 5.0) / 22, Boolean(ext.allowRetirement));
+          this.barrierDamageCooldown = 0.8;
+        }
+        if (vOut > 0) {
+          s.vx -= normX * vOut * 1.15;
+          s.vz -= normZ * vOut * 1.15;
+        }
+        if (pitNoseHit) {
+          s.vx *= 0.68;
+          s.vz *= 0.68;
+        } else {
+          s.vx *= 0.94;
+          s.vz *= 0.94;
+        }
+        s.yawRate *= 0.35;
+        postProj = this.track.projectPoint(s.x, s.z, postProj.sampleIndex);
+      }
+    }
+
     const postFootprint = this.evaluateFootprint(
       s.x,
       s.z,
@@ -1181,11 +1340,76 @@ export class CarPhysics {
 
     const alignDot =
       nForwardX * postProj.sample.tangent.x + nForwardZ * postProj.sample.tangent.z;
-    s.pitch = Math.atan(postProj.slope * alignDot);
+    const baseSlopePitch = Math.atan(postProj.slope * alignDot);
 
     s.forwardSpeed = vForward;
     s.lateralSpeed = vLateral;
     s.speedMps = Math.hypot(s.vx, s.vz);
+
+    // 3D 볼록 연석 서스펜션 바운스·롤·피치 스프링-댐퍼 응답 (low 연석 = 부드러운 승차감/이득, high 소시지 연석 = 크게 튀고 흔들림)
+    const suspSubSteps = 2;
+    const subSuspDt = dt / suspSubSteps;
+    const spdNorm = Math.min(1, s.speedMps / 45);
+    this.kerbRipplePhase =
+      (this.kerbRipplePhase + s.speedMps * dt * 2.2) % (Math.PI * 2);
+
+    const anyKerb = postFootprint.anyWheelOnKerb;
+    const isHighKerb = postFootprint.anyHighKerb;
+    const rippleAmp = anyKerb ? (isHighKerb ? 0.055 : 0.012) * spdNorm : 0;
+    const targetBounceY = anyKerb
+      ? postFootprint.maxKerbHeight * (0.48 + 0.52 * spdNorm) +
+        Math.sin(this.kerbRipplePhase) * rippleAmp
+      : 0;
+    // carMeshBuilder 회전 규약(+X=좌측, -X=우측, Z축 회전=+roll 시 좌측 상승)에 맞춰 좌측 연석 접촉 시 +roll, 우측 연석 접촉 시 -roll
+    const rawElevDiffRoll = Math.atan2(
+      postFootprint.leftKerbElev - postFootprint.rightKerbElev,
+      1.9
+    );
+    const lateralShakeRoll =
+      anyKerb && isHighKerb
+        ? Math.sin(this.kerbRipplePhase * 1.45) * 0.042 * spdNorm
+        : anyKerb
+          ? Math.sin(this.kerbRipplePhase * 1.45) * 0.008 * spdNorm
+          : 0;
+    const targetRoll = Math.max(
+      -0.28,
+      Math.min(0.28, rawElevDiffRoll * (0.75 + 0.45 * spdNorm) + lateralShakeRoll)
+    );
+    const targetPitchBump = Math.max(
+      -0.12,
+      Math.min(0.12, Math.atan2(postFootprint.frontKerbElev - postFootprint.rearKerbElev, WHEELBASE) * 0.9)
+    );
+
+    // 높은 소시지 연석을 고속으로 밟을 때 초기 상향 충격 및 차체 요(Yaw) 흔들림 인가
+    if (isHighKerb && s.speedMps > 12) {
+      this.bounceVel += postFootprint.maxKerbHeight * (3.2 + 3.8 * spdNorm) * dt;
+      if (postFootprint.highKerbLatBias !== 0) {
+        s.yawRate += -postFootprint.highKerbLatBias * (0.35 + 0.55 * spdNorm) * dt;
+      }
+    }
+
+    const omegaY = isHighKerb ? 17.5 : 19.0;
+    const zetaY = isHighKerb ? 0.34 : 0.68;
+    const omegaR = isHighKerb ? 15.0 : 18.0;
+    const zetaR = isHighKerb ? 0.38 : 0.72;
+    for (let k = 0; k < suspSubSteps; k++) {
+      const ay =
+        omegaY * omegaY * (targetBounceY - s.bounceY) -
+        2 * zetaY * omegaY * this.bounceVel;
+      this.bounceVel += ay * subSuspDt;
+      s.bounceY = Math.max(-0.08, Math.min(0.48, s.bounceY + this.bounceVel * subSuspDt));
+
+      const ar =
+        omegaR * omegaR * (targetRoll - s.roll) - 2 * zetaR * omegaR * this.rollVel;
+      this.rollVel += ar * subSuspDt;
+      s.roll = Math.max(-0.34, Math.min(0.34, s.roll + this.rollVel * subSuspDt));
+
+      const ap = 18 * 18 * (targetPitchBump - this.pitchBounce) - 2 * 0.55 * 18 * this.pitchBounceVel;
+      this.pitchBounceVel += ap * subSuspDt;
+      this.pitchBounce = Math.max(-0.14, Math.min(0.14, this.pitchBounce + this.pitchBounceVel * subSuspDt));
+    }
+
+    s.pitch = baseSlopePitch + this.pitchBounce;
     s.throttle = input.throttle;
     s.brake = input.brake;
     s.wheelSpinAngle = (s.wheelSpinAngle + (vForward / 0.33) * dt) % (Math.PI * 2);
@@ -1229,7 +1453,14 @@ export class CarPhysics {
     s.slipRatio =
       s.speedMps > 8 ? Math.min(1, Math.max(0, (effectiveSlip - 0.065) / 0.15)) : 0;
     s.kerbIntensity =
-      postFootprint.anyWheelOnKerb && s.speedMps > 6 ? Math.min(1, s.speedMps / 45) : 0;
+      postFootprint.anyWheelOnKerb && s.speedMps > 6
+        ? Math.min(1, (s.speedMps / 45) * (postFootprint.anyHighKerb ? 1.0 : 0.48))
+        : 0;
+    s.kerbSeverity = postFootprint.anyWheelOnKerb
+      ? postFootprint.anyHighKerb
+        ? Math.min(1, 0.7 + (Math.min(1, s.speedMps / 45)) * 0.3)
+        : Math.min(0.45, 0.16 + (Math.min(1, s.speedMps / 45)) * 0.24)
+      : Math.max(0, s.kerbSeverity - dt * 4.5);
 
     // Track Limits detection & Time Trial 랩 무효화 판정
     let event: StepEvent | null = null;
@@ -1420,6 +1651,13 @@ export class CarPhysics {
     maxSpeedMult: number;
     dominantSurface: SurfaceType;
     anyWheelOnKerb: boolean;
+    anyHighKerb: boolean;
+    maxKerbHeight: number;
+    leftKerbElev: number;
+    rightKerbElev: number;
+    frontKerbElev: number;
+    rearKerbElev: number;
+    highKerbLatBias: number;
     inTrackLimits: boolean;
   } {
     let frontGripSum = 0;
@@ -1428,6 +1666,13 @@ export class CarPhysics {
     let maxSpeedSum = 0;
     let worstSurface: SurfaceType = 'asphalt';
     let anyWheelOnKerb = false;
+    let anyHighKerb = false;
+    let maxKerbHeight = 0;
+    let leftKerbElev = 0;
+    let rightKerbElev = 0;
+    let frontKerbElevSum = 0;
+    let rearKerbElevSum = 0;
+    let highKerbLatBias = 0;
     let anyWheelInLimits = false;
 
     for (let i = 0; i < WHEEL_SPECS.length; i++) {
@@ -1436,14 +1681,42 @@ export class CarPhysics {
       const wz = z + rightZ * w.lx + fwdZ * w.lz;
       const wp = this.track.projectPoint(wx, wz, centerProj.sampleIndex);
       const ws = wp.surface;
+      const kerbHit = this.track.sampleKerbAt(wp.sample, wp.lateralOffset);
       const phys = SURFACE_PHYSICS[ws];
-      if (w.isFront) {
-        frontGripSum += phys.grip;
-      } else {
-        rearGripSum += phys.grip;
+      let wGrip = phys.grip;
+      let wDrag = phys.dragMult;
+      let wMaxSpeed = phys.maxSpeedMult;
+
+      if (kerbHit.onKerb) {
+        anyWheelOnKerb = true;
+        if (kerbHit.elevation > maxKerbHeight) maxKerbHeight = kerbHit.elevation;
+        if (w.lx < 0) leftKerbElev = Math.max(leftKerbElev, kerbHit.elevation);
+        else rightKerbElev = Math.max(rightKerbElev, kerbHit.elevation);
+        if (w.isFront) frontKerbElevSum += kerbHit.elevation * 0.5;
+        else rearKerbElevSum += kerbHit.elevation * 0.5;
+
+        if (kerbHit.profile === 'low') {
+          // 공략 시 이득인 낮은 연석: 그립·감속 손실 최소화
+          wGrip = 0.985;
+          wDrag = 1.005;
+          wMaxSpeed = 0.996;
+        } else if (kerbHit.profile === 'high') {
+          // 밟으면 차가 튀어 손해인 소시지 연석: 접지력 급감 + 강한 항력 손실
+          anyHighKerb = true;
+          wGrip = 0.74;
+          wDrag = 1.12;
+          wMaxSpeed = 0.89;
+          highKerbLatBias += w.lx < 0 ? -1 : 1;
+        }
       }
-      dragSum += phys.dragMult;
-      maxSpeedSum += phys.maxSpeedMult;
+
+      if (w.isFront) {
+        frontGripSum += wGrip;
+      } else {
+        rearGripSum += wGrip;
+      }
+      dragSum += wDrag;
+      maxSpeedSum += wMaxSpeed;
 
       if (ws === 'kerb') anyWheelOnKerb = true;
       if (SURFACE_PRIORITY[ws] > SURFACE_PRIORITY[worstSurface]) {
@@ -1456,11 +1729,14 @@ export class CarPhysics {
         Math.abs(fwdX * wp.sample.right.x + fwdZ * wp.sample.right.z) * 0.22;
 
       // FIA 흰선 기준: 타이어 접지면의 안쪽 끝이 트랙 폭(흰선 포함, +0.03m 스플라인 보정)에 걸쳐 있으면 정상
-      // 피트 진입 램프 구간 우측 이탈은 트랙 리미트 위반으로 간주하지 않는다.
+      // 피트 진입/출구 램프 구간 피트 쪽 이탈은 트랙 리미트 위반으로 간주하지 않는다.
       const pitEntryExtra = allowPitEntryLane ? this.track.getPitEntryExtraWidth(wp.s) : 0;
+      const pitSign = this.track.getPitSideSign();
+      const leftExtra = pitSign < 0 ? pitEntryExtra : 0;
+      const rightExtra = pitSign > 0 ? pitEntryExtra : 0;
       const wheelInLimits =
-        wp.lateralOffset + wheelLatExtent >= -(wp.sample.widthLeft + 0.03) &&
-        wp.lateralOffset - wheelLatExtent <= wp.sample.widthRight + 0.03 + pitEntryExtra;
+        wp.lateralOffset + wheelLatExtent >= -(wp.sample.widthLeft + 0.03 + leftExtra) &&
+        wp.lateralOffset - wheelLatExtent <= wp.sample.widthRight + 0.03 + rightExtra;
       if (wheelInLimits) anyWheelInLimits = true;
     }
 
@@ -1475,6 +1751,13 @@ export class CarPhysics {
       maxSpeedMult: maxSpeedSum * 0.25,
       dominantSurface: worstSurface,
       anyWheelOnKerb,
+      anyHighKerb,
+      maxKerbHeight,
+      leftKerbElev,
+      rightKerbElev,
+      frontKerbElev: frontKerbElevSum,
+      rearKerbElev: rearKerbElevSum,
+      highKerbLatBias,
       inTrackLimits: anyWheelInLimits,
     };
   }

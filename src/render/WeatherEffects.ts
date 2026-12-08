@@ -9,8 +9,26 @@ export interface WeatherSprayCarPose {
   visible: boolean;
 }
 
+/** 11개 팀 개러지 지붕 내부에서 빗줄기 렌더링을 차단하기 위한 로컬 좌표 배제 구역 */
+export interface GarageRoofExclusionZone {
+  originX: number;
+  originY: number;
+  originZ: number;
+  tx: number;
+  tz: number;
+  rx: number;
+  rz: number;
+  sMin: number;
+  sMax: number;
+  latMin: number;
+  latMax: number;
+  roofHeight: number;
+  slopeYPerS: number;
+}
+
 export interface WeatherEffectsVisuals {
   group: THREE.Group;
+  setGarageRoofExclusion: (zone: GarageRoofExclusionZone | null) => void;
   update: (
     dt: number,
     cameraPos: THREE.Vector3,
@@ -88,6 +106,7 @@ export function buildWeatherEffects(): WeatherEffectsVisuals {
   }
   let sprayCursor = 0;
   let sprayEmitAccum = 0;
+  let garageExclusion: GarageRoofExclusionZone | null = null;
 
   const sprayGeo = new THREE.BufferGeometry();
   const sprayPosAttr = new THREE.BufferAttribute(sprayPos, 3);
@@ -131,6 +150,9 @@ export function buildWeatherEffects(): WeatherEffectsVisuals {
 
   return {
     group,
+    setGarageRoofExclusion: (zone) => {
+      garageExclusion = zone;
+    },
     update: (
       dt: number,
       cameraPos: THREE.Vector3,
@@ -174,13 +196,40 @@ export function buildWeatherEffects(): WeatherEffectsVisuals {
           const wx = cameraPos.x + ox;
           const wy = cameraPos.y + oy;
           const wz = cameraPos.z + oz;
+          let occludedByGarage = false;
+          if (garageExclusion !== null) {
+            const dxG = wx - garageExclusion.originX;
+            const dzG = wz - garageExclusion.originZ;
+            const along = dxG * garageExclusion.tx + dzG * garageExclusion.tz;
+            if (along >= garageExclusion.sMin && along <= garageExclusion.sMax) {
+              const right = dxG * garageExclusion.rx + dzG * garageExclusion.rz;
+              if (right >= garageExclusion.latMin && right <= garageExclusion.latMax) {
+                const localRoofY =
+                  garageExclusion.originY +
+                  along * garageExclusion.slopeYPerS +
+                  garageExclusion.roofHeight;
+                if (wy <= localRoofY) {
+                  occludedByGarage = true;
+                }
+              }
+            }
+          }
           const vBase = i * 6;
-          rainPositions[vBase] = wx;
-          rainPositions[vBase + 1] = wy;
-          rainPositions[vBase + 2] = wz;
-          rainPositions[vBase + 3] = wx - windX * 0.045;
-          rainPositions[vBase + 4] = wy + streakLen;
-          rainPositions[vBase + 5] = wz - 0.02;
+          if (occludedByGarage) {
+            rainPositions[vBase] = wx;
+            rainPositions[vBase + 1] = -9999;
+            rainPositions[vBase + 2] = wz;
+            rainPositions[vBase + 3] = wx;
+            rainPositions[vBase + 4] = -9999;
+            rainPositions[vBase + 5] = wz;
+          } else {
+            rainPositions[vBase] = wx;
+            rainPositions[vBase + 1] = wy;
+            rainPositions[vBase + 2] = wz;
+            rainPositions[vBase + 3] = wx - windX * 0.045;
+            rainPositions[vBase + 4] = wy + streakLen;
+            rainPositions[vBase + 5] = wz - 0.02;
+          }
         }
         rainGeo.setDrawRange(0, activeCount * 2);
         rainPosAttr.needsUpdate = true;

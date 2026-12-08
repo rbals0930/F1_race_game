@@ -16,7 +16,11 @@ import { buildCarVisuals, type CarVisuals } from './render/CarMeshBuilder';
 import { buildTrackEnvironment } from './render/EnvironmentBuilder';
 import { buildPodiumCeremony } from './render/PodiumCeremony';
 import { buildTrackVisuals } from './render/TrackMeshBuilder';
-import { buildWeatherEffects, type WeatherSprayCarPose } from './render/WeatherEffects';
+import {
+  buildWeatherEffects,
+  type GarageRoofExclusionZone,
+  type WeatherSprayCarPose,
+} from './render/WeatherEffects';
 import { computeRacingLineProfile } from './track/RacingLineOptimizer';
 import { TrackSpline } from './track/TrackSpline';
 import {
@@ -34,6 +38,60 @@ function lerpAngle(a: number, b: number, t: number): number {
   while (diff > Math.PI) diff -= Math.PI * 2;
   while (diff < -Math.PI) diff += Math.PI * 2;
   return a + diff * t;
+}
+
+/** 차량 클리어코트·메탈릭 반사용 경량 절차적 PMREM 환경맵을 생성한다. */
+function createProceduralEnvMap(renderer: THREE.WebGLRenderer, isNight: boolean): THREE.Texture {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileEquirectangularShader();
+  const envScene = new THREE.Scene();
+
+  const domeGeo = new THREE.SphereGeometry(40, 16, 12);
+  const domeMat = new THREE.MeshBasicMaterial({
+    color: isNight ? 0x0b1224 : 0xdceeff,
+    side: THREE.BackSide,
+  });
+  envScene.add(new THREE.Mesh(domeGeo, domeMat));
+
+  const groundGeo = new THREE.CircleGeometry(38, 16);
+  groundGeo.rotateX(-Math.PI / 2);
+  const groundMat = new THREE.MeshBasicMaterial({
+    color: isNight ? 0x111827 : 0x334155,
+  });
+  const groundMesh = new THREE.Mesh(groundGeo, groundMat);
+  groundMesh.position.y = -6;
+  envScene.add(groundMesh);
+
+  // 스튜디오/스트리트 오버헤드 반사 스트립 배치
+  const strips: Array<{ pos: [number, number, number]; scale: [number, number, number]; color: number }> = isNight
+    ? [
+        { pos: [0, 22, 0], scale: [28, 0.5, 4], color: 0xe2e8f0 },
+        { pos: [16, 10, 14], scale: [14, 2, 2], color: 0x38bdf8 },
+        { pos: [-16, 10, -14], scale: [14, 2, 2], color: 0xf472b6 },
+        { pos: [0, 8, -20], scale: [18, 2, 2], color: 0xfacc15 },
+      ]
+    : [
+        { pos: [12, 24, -10], scale: [22, 1, 10], color: 0xfffbeb },
+        { pos: [-14, 18, 12], scale: [20, 1, 8], color: 0xe0f2fe },
+        { pos: [0, 26, 0], scale: [30, 0.6, 5], color: 0xffffff },
+      ];
+
+  for (const st of strips) {
+    const mesh = new THREE.Mesh(
+      new THREE.BoxGeometry(st.scale[0], st.scale[1], st.scale[2]),
+      new THREE.MeshBasicMaterial({ color: st.color })
+    );
+    mesh.position.set(st.pos[0], st.pos[1], st.pos[2]);
+    envScene.add(mesh);
+  }
+
+  const target = pmrem.fromScene(envScene, 0.04);
+  domeGeo.dispose();
+  domeMat.dispose();
+  groundGeo.dispose();
+  groundMat.dispose();
+  pmrem.dispose();
+  return target.texture;
 }
 
 /** 트랙 길이에 비례한 스플라인 샘플 개수를 반환한다(Imola 1600, Spa ~2240). */
@@ -103,8 +161,13 @@ async function bootstrap(): Promise<void> {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.04;
 
   const scene = new THREE.Scene();
+  const dayEnvTex = createProceduralEnvMap(renderer, false);
+  const nightEnvTex = createProceduralEnvMap(renderer, true);
+  scene.environment = dayEnvTex;
 
   const hemiLight = new THREE.HemisphereLight(0xf0f9ff, 0x334155, 1.2);
   scene.add(hemiLight);
@@ -113,6 +176,11 @@ async function bootstrap(): Promise<void> {
   sunLight.position.set(320, 460, -240);
   scene.add(sunLight);
 
+  // 라스베이거스 야간 트랙 주행 시 노면·연석 시인성을 보강하는 오버헤드 추종 투광 라이트
+  const nightTrackLight = new THREE.PointLight(0xfff5e4, 0, 155, 0.5);
+  const nightAheadLight = new THREE.PointLight(0xe8f2ff, 0, 175, 0.5);
+  scene.add(nightTrackLight, nightAheadLight);
+
   let envVisuals = buildTrackEnvironment(trackSpline);
   scene.add(envVisuals.group);
 
@@ -120,7 +188,38 @@ async function bootstrap(): Promise<void> {
   scene.add(trackVisuals.group);
   trackVisuals.setGantryLights(0);
 
+  /** 현재 서킷의 11개 팀 개러지 지붕 구역을 계산해 개러지 내부에 비가 내리지 않도록 차단한다. */
+  const computeGarageRoofExclusion = (spline: TrackSpline): GarageRoofExclusionZone => {
+    const total = spline.totalLength;
+    const sampleAt = (sSigned: number) => {
+      const sNorm = ((total + sSigned) % total + total) % total;
+      const idx = Math.floor((sNorm / total) * spline.samples.length) % spline.samples.length;
+      return spline.samples[idx];
+    };
+    const origin = sampleAt(-90);
+    const start = sampleAt(-175);
+    const end = sampleAt(-5);
+    const pitSign = spline.getPitSideSign();
+    const edgeW = pitSign > 0 ? origin.widthRight : origin.widthLeft;
+    return {
+      originX: origin.position.x,
+      originY: origin.position.y,
+      originZ: origin.position.z,
+      tx: origin.tangent.x,
+      tz: origin.tangent.z,
+      rx: origin.right.x * pitSign,
+      rz: origin.right.z * pitSign,
+      sMin: -86,
+      sMax: 86,
+      latMin: edgeW + 15.2,
+      latMax: edgeW + 25.0,
+      roofHeight: 5.15,
+      slopeYPerS: (end.position.y - start.position.y) / 170,
+    };
+  };
+
   const weatherEffects = buildWeatherEffects();
+  weatherEffects.setGarageRoofExclusion(computeGarageRoofExclusion(trackSpline));
   scene.add(weatherEffects.group);
 
   const podiumCeremony = buildPodiumCeremony();
@@ -156,6 +255,9 @@ async function bootstrap(): Promise<void> {
   const weatherStormFogColor = new THREE.Color(0x3b495c);
   const workingFogColor = new THREE.Color();
   const workingBgColor = new THREE.Color();
+  let isNightTheme = false;
+  const nightCloudFogColor = new THREE.Color(0x0c1328);
+  const nightStormFogColor = new THREE.Color(0x050814);
 
   /** 서킷 크기 및 테마에 맞춰 카메라 원거리 클리핑과 씬 안개 범위를 동적으로 조정한다. */
   const applySceneBoundsForTrack = (spline: TrackSpline): void => {
@@ -173,12 +275,31 @@ async function bootstrap(): Promise<void> {
     camera.far = Math.max(3200, boundRadius * 4.2);
     camera.updateProjectionMatrix();
 
-    const fogHex = spline.definition.environmentTheme === 'spa' ? 0xcce0f0 : 0xcbe4f7;
+    isNightTheme = spline.definition.environmentTheme === 'lasvegas';
+    const fogHex = isNightTheme
+      ? 0x070c1c
+      : spline.definition.environmentTheme === 'redbullring'
+        ? 0xd4eaf9
+        : spline.definition.environmentTheme === 'spa'
+          ? 0xcce0f0
+          : 0xcbe4f7;
+    if (isNightTheme) {
+      hemiLight.color.setHex(0x6378b8);
+      hemiLight.groundColor.setHex(0x161b2c);
+      sunLight.color.setHex(0x9bb5ff);
+      sunLight.position.set(-280, 420, 240);
+    } else {
+      hemiLight.color.setHex(0xf0f9ff);
+      hemiLight.groundColor.setHex(0x334155);
+      sunLight.color.setHex(0xfffbeb);
+      sunLight.position.set(320, 460, -240);
+    }
     baseFogColor = new THREE.Color(fogHex);
     baseFogNear = Math.max(420, boundRadius * 0.55);
     baseFogFar = Math.max(2000, boundRadius * 2.55);
     scene.background = baseFogColor.clone();
     scene.fog = new THREE.Fog(fogHex, baseFogNear, baseFogFar);
+    scene.environment = isNightTheme ? nightEnvTex : dayEnvTex;
   };
   applySceneBoundsForTrack(trackSpline);
 
@@ -188,13 +309,25 @@ async function bootstrap(): Promise<void> {
     const r = Math.max(0, Math.min(1, rainIntensity));
     const w = Math.max(0, Math.min(1, wetness));
 
-    hemiLight.intensity = 1.2 - c * 0.35 - r * 0.2;
-    sunLight.intensity = 1.5 * Math.max(0.24, 1 - c * 0.52 - r * 0.28);
+    if (isNightTheme) {
+      // 야간 서킷은 트랙 투광등과 네온 발광을 유지하면서도 노면·연석 시인성을 확보한다
+      hemiLight.intensity = 0.92 - c * 0.16 - r * 0.12;
+      sunLight.intensity = 0.72 * Math.max(0.45, 1 - c * 0.35 - r * 0.2);
 
-    if (r > 0.05) {
-      workingFogColor.copy(weatherCloudFogColor).lerp(weatherStormFogColor, r);
+      if (r > 0.05) {
+        workingFogColor.copy(nightCloudFogColor).lerp(nightStormFogColor, r);
+      } else {
+        workingFogColor.copy(baseFogColor).lerp(nightCloudFogColor, c * 0.7);
+      }
     } else {
-      workingFogColor.copy(baseFogColor).lerp(weatherCloudFogColor, c * 0.85);
+      hemiLight.intensity = 1.2 - c * 0.35 - r * 0.2;
+      sunLight.intensity = 1.5 * Math.max(0.24, 1 - c * 0.52 - r * 0.28);
+
+      if (r > 0.05) {
+        workingFogColor.copy(weatherCloudFogColor).lerp(weatherStormFogColor, r);
+      } else {
+        workingFogColor.copy(baseFogColor).lerp(weatherCloudFogColor, c * 0.85);
+      }
     }
 
     if (scene.background instanceof THREE.Color) {
@@ -224,21 +357,32 @@ async function bootstrap(): Promise<void> {
   let lobbyController!: LobbyController;
   let menuNavigator!: GamepadMenuNavigator;
   let lastTimeTrialWeather: WeatherPreset = 'dry';
-  let lastQuickConfig: { difficulty: AiDifficulty; laps: number; weather: WeatherPreset } = {
+  let lastTimeTrialCompound: TireCompound = 'medium';
+  let lastQuickConfig: {
+    difficulty: AiDifficulty;
+    laps: number;
+    weather: WeatherPreset;
+    ghostMode: boolean;
+    startCompound: TireCompound;
+  } = {
     difficulty: 'normal',
     laps: trackDef.quickLaps,
     weather: 'dry',
+    ghostMode: false,
+    startCompound: 'medium',
   };
   let lastFullConfig: {
     difficulty: AiDifficulty;
     laps: number;
     startCompound: TireCompound;
     weather: WeatherPreset;
+    ghostMode: boolean;
   } = {
     difficulty: 'normal',
     laps: trackDef.fullLaps,
     startCompound: 'medium',
     weather: 'dry',
+    ghostMode: false,
   };
 
   const unlockAudioOnce = (): void => {
@@ -267,9 +411,14 @@ async function bootstrap(): Promise<void> {
       const cv = carPool[i];
       if (i < racers.length) {
         const r = racers[i];
-        cv.setLivery(r.team.colors.primary, r.team.colors.secondary);
+        cv.setLivery(r.team.colors.primary, r.team.colors.secondary, {
+          driverNumber: r.driver.number,
+          teamShortName: r.team.shortName,
+          tCamYellow: r.team.drivers[1]?.number === r.driver.number,
+        });
         cv.setDrsOpen(false);
         cv.setDamage(0);
+        cv.setTelemetryVisuals(0, 0, 0, 0);
         cv.root.visible = r.isPlayer || !hideAi;
         carVisualMap.set(r.id, cv);
       } else {
@@ -321,6 +470,7 @@ async function bootstrap(): Promise<void> {
         scene.add(trackVisuals.group);
 
         applySceneBoundsForTrack(trackSpline);
+        weatherEffects.setGarageRoofExclusion(computeGarageRoofExclusion(trackSpline));
         podiumCeremony.setTrackAnchor(trackSpline);
         raceManager.setTrack(trackSpline);
         hud.setTrack(trackSpline);
@@ -328,6 +478,8 @@ async function bootstrap(): Promise<void> {
           difficulty: lastQuickConfig.difficulty,
           laps: nextDef.quickLaps,
           weather: lastQuickConfig.weather,
+          ghostMode: lastQuickConfig.ghostMode,
+          startCompound: lastQuickConfig.startCompound,
         };
       }
 
@@ -363,7 +515,10 @@ async function bootstrap(): Promise<void> {
     void ensureTrackLoaded(trackId, team, driver);
   };
 
-  const enterTimeTrialRace = async (weather: WeatherPreset): Promise<void> => {
+  const enterTimeTrialRace = async (
+    weather: WeatherPreset,
+    startCompound: TireCompound = 'medium'
+  ): Promise<void> => {
     if (isStartingSession) return;
     isStartingSession = true;
     try {
@@ -372,12 +527,13 @@ async function bootstrap(): Promise<void> {
       lobbyController.setScreenMode('race', false);
       haptics.stopTestSequence();
       lastTimeTrialWeather = weather;
+      lastTimeTrialCompound = startCompound;
       const team = lobbyController.getSelectedTeam();
       const driver = lobbyController.getSelectedDriver();
       podiumCeremony.setVisible(false);
       podiumStartedForSession = false;
       audioEngine.stopPodiumAudio();
-      raceManager.setupTimeTrial(team, driver, weather);
+      raceManager.setupTimeTrial(team, driver, weather, startCompound);
       applyRacingLineForTeam(team);
       syncCarPoolToRacers();
       trackVisuals.setGantryLights(0);
@@ -399,7 +555,9 @@ async function bootstrap(): Promise<void> {
   const enterQuickRace = async (
     difficulty: AiDifficulty,
     raceLaps: number,
-    weather: WeatherPreset
+    weather: WeatherPreset,
+    ghostMode = false,
+    startCompound: TireCompound = 'medium'
   ): Promise<void> => {
     if (isStartingSession) return;
     isStartingSession = true;
@@ -408,13 +566,21 @@ async function bootstrap(): Promise<void> {
       if (!ok) return;
       lobbyController.setScreenMode('race', false);
       haptics.stopTestSequence();
-      lastQuickConfig = { difficulty, laps: raceLaps, weather };
+      lastQuickConfig = { difficulty, laps: raceLaps, weather, ghostMode, startCompound };
       const team = lobbyController.getSelectedTeam();
       const driver = lobbyController.getSelectedDriver();
       podiumCeremony.setVisible(false);
       podiumStartedForSession = false;
       audioEngine.stopPodiumAudio();
-      raceManager.setupQuickRace(team, driver, difficulty, raceLaps, weather);
+      raceManager.setupQuickRace(
+        team,
+        driver,
+        difficulty,
+        raceLaps,
+        weather,
+        ghostMode,
+        startCompound
+      );
       applyRacingLineForTeam(team);
       syncCarPoolToRacers();
       trackVisuals.setGantryLights(0);
@@ -438,7 +604,8 @@ async function bootstrap(): Promise<void> {
     difficulty: AiDifficulty,
     raceLaps: number,
     startCompound: TireCompound,
-    weather: WeatherPreset
+    weather: WeatherPreset,
+    ghostMode = false
   ): Promise<void> => {
     if (isStartingSession) return;
     isStartingSession = true;
@@ -447,13 +614,13 @@ async function bootstrap(): Promise<void> {
       if (!ok) return;
       lobbyController.setScreenMode('race', false);
       haptics.stopTestSequence();
-      lastFullConfig = { difficulty, laps: raceLaps, startCompound, weather };
+      lastFullConfig = { difficulty, laps: raceLaps, startCompound, weather, ghostMode };
       const team = lobbyController.getSelectedTeam();
       const driver = lobbyController.getSelectedDriver();
       podiumCeremony.setVisible(false);
       podiumStartedForSession = false;
       audioEngine.stopPodiumAudio();
-      raceManager.setupFullRace(team, driver, difficulty, raceLaps, startCompound, weather);
+      raceManager.setupFullRace(team, driver, difficulty, raceLaps, startCompound, weather, ghostMode);
       applyRacingLineForTeam(team);
       syncCarPoolToRacers();
       trackVisuals.setGantryLights(0);
@@ -521,20 +688,23 @@ async function bootstrap(): Promise<void> {
       onRestartSession: () => {
         unlockAudioOnce();
         if (raceManager.mode === 'TIME_TRIAL') {
-          void enterTimeTrialRace(lastTimeTrialWeather);
+          void enterTimeTrialRace(lastTimeTrialWeather, lastTimeTrialCompound);
         } else if (raceManager.phase === 'QUALIFYING') {
           if (raceManager.mode === 'FULL_RACE') {
             void enterFullRace(
               lastFullConfig.difficulty,
               lastFullConfig.laps,
               lastFullConfig.startCompound,
-              lastFullConfig.weather
+              lastFullConfig.weather,
+              lastFullConfig.ghostMode
             );
           } else {
             void enterQuickRace(
               lastQuickConfig.difficulty,
               lastQuickConfig.laps,
-              lastQuickConfig.weather
+              lastQuickConfig.weather,
+              lastQuickConfig.ghostMode,
+              lastQuickConfig.startCompound
             );
           }
         } else {
@@ -581,13 +751,15 @@ async function bootstrap(): Promise<void> {
             lastFullConfig.difficulty,
             lastFullConfig.laps,
             lastFullConfig.startCompound,
-            lastFullConfig.weather
+            lastFullConfig.weather,
+            lastFullConfig.ghostMode
           );
         } else {
           void enterQuickRace(
             lastQuickConfig.difficulty,
             lastQuickConfig.laps,
-            lastQuickConfig.weather
+            lastQuickConfig.weather,
+            lastQuickConfig.ghostMode
           );
         }
       },
@@ -636,10 +808,6 @@ async function bootstrap(): Promise<void> {
       onQualiLaunchFromGarage: () => {
         unlockAudioOnce();
         raceManager.launchPlayerFromGarage();
-      },
-      onQualiReturnToGarage: () => {
-        unlockAudioOnce();
-        raceManager.returnPlayerToGarage();
       },
       onBindingsChanged: (nextBindings) => {
         inputManager.setBindings(nextBindings);
@@ -701,7 +869,8 @@ async function bootstrap(): Promise<void> {
       applyPreviewCar(team, driver);
     },
     onTrackChanged: (trackId) => {
-      if (lobbyController.getScreenMode() === 'solo') {
+      const m = lobbyController.getScreenMode();
+      if (m === 'solo' || m === 'setup') {
         void ensureTrackLoaded(
           trackId,
           lobbyController.getSelectedTeam(),
@@ -714,22 +883,23 @@ async function bootstrap(): Promise<void> {
         showRandomLobbyShowcase();
       } else if (mode === 'garage') {
         applyPreviewCar(lobbyController.getSelectedTeam(), lobbyController.getSelectedDriver());
-      } else if (mode === 'solo') {
+      } else if (mode === 'solo' || mode === 'setup') {
         void ensureTrackLoaded(
           lobbyController.getSelectedTrack().id,
           lobbyController.getSelectedTeam(),
           lobbyController.getSelectedDriver()
         );
       }
+      menuNavigator?.syncButtons();
     },
-    onStartTimeTrial: (weather) => {
-      void enterTimeTrialRace(weather);
+    onStartTimeTrial: (weather, startCompound) => {
+      void enterTimeTrialRace(weather, startCompound);
     },
-    onStartQuickRace: (diff, laps, weather) => {
-      void enterQuickRace(diff, laps, weather);
+    onStartQuickRace: (diff, laps, weather, ghostMode, startCompound) => {
+      void enterQuickRace(diff, laps, weather, ghostMode, startCompound);
     },
-    onStartFullRace: (diff, laps, startCompound, weather) => {
-      void enterFullRace(diff, laps, startCompound, weather);
+    onStartFullRace: (diff, laps, startCompound, weather, ghostMode) => {
+      void enterFullRace(diff, laps, startCompound, weather, ghostMode);
     },
     onOpenSettings: () => hud.openSettings(),
     isSettingsOpen: () => hud.isSettingsOpen(),
@@ -748,7 +918,10 @@ async function bootstrap(): Promise<void> {
         return;
       }
       const mode = lobbyController.getScreenMode();
-      if (mode === 'solo' || mode === 'garage') {
+      if (mode === 'setup') {
+        lobbyController.setScreenMode('solo');
+        menuNavigator.syncButtons();
+      } else if (mode === 'solo' || mode === 'garage') {
         lobbyController.setScreenMode('lobby');
         menuNavigator.syncButtons();
       }
@@ -991,6 +1164,7 @@ async function bootstrap(): Promise<void> {
         mode === 'race' && (snapshot.phase === 'PODIUM' || snapshot.phase === 'RACE_RESULTS');
 
       // 물리(60Hz)와 디스플레이 주사율(120Hz 등) 간 지터 제거를 위해 직전↔현재 포즈를 보간해 그린다.
+      const visualTimeSec = performance.now() * 0.001;
       const sprayCars: WeatherSprayCarPose[] = [];
       for (const r of snapshot.racers) {
         const cv = carVisualMap.get(r.id);
@@ -1012,13 +1186,22 @@ async function bootstrap(): Promise<void> {
         const iz = st.prevZ + (st.z - st.prevZ) * t;
         const iyaw = lerpAngle(st.prevYaw, st.yaw, t);
         const ipitch = st.prevPitch + (st.pitch - st.prevPitch) * t;
+        const iroll = st.prevRoll + (st.roll - st.prevRoll) * t;
+        const ibounceY = st.prevBounceY + (st.bounceY - st.prevBounceY) * t;
         const isteer = st.prevSteerAngle + (st.steerAngle - st.prevSteerAngle) * t;
         const iwheel = lerpAngle(st.prevWheelSpinAngle, st.wheelSpinAngle, t);
-        cv.updatePose(ix, iy, iz, iyaw, ipitch, isteer, iwheel);
+        cv.updatePose(ix, iy + ibounceY, iz, iyaw, ipitch, isteer, iwheel, iroll);
         cv.setDrsOpen(st.drsActive);
         cv.setDamage(st.frontWingDamage);
         cv.setTireCompound(st.tireCompound);
         cv.setPitAnimation(r.pit.jackLiftM, r.pit.wheelDetachM);
+        cv.setGhostMode(snapshot.ghostMode && !r.isPlayer);
+        cv.setTelemetryVisuals(
+          st.brake,
+          st.speedMps,
+          snapshot.weather.trackWetness,
+          visualTimeSec
+        );
         sprayCars.push({
           x: ix,
           y: iy,
@@ -1087,6 +1270,9 @@ async function bootstrap(): Promise<void> {
             z: camSt.prevZ + (camSt.z - camSt.prevZ) * t,
             yaw: lerpAngle(camSt.prevYaw, camSt.yaw, t),
             pitch: camSt.prevPitch + (camSt.pitch - camSt.prevPitch) * t,
+            roll: camSt.prevRoll + (camSt.roll - camSt.prevRoll) * t,
+            bounceY: camSt.prevBounceY + (camSt.bounceY - camSt.prevBounceY) * t,
+            kerbIntensity: camSt.kerbIntensity,
             speedMps: camSt.speedMps,
             steerAngle: camSt.prevSteerAngle + (camSt.steerAngle - camSt.prevSteerAngle) * t,
           };
@@ -1099,6 +1285,11 @@ async function bootstrap(): Promise<void> {
             snapshot.qualiState.mode === 'TIMED' &&
             snapshot.qualiState.subPhase === 'PIT_OUT' &&
             snapshot.qualiState.garageExitProgress < 1;
+          const inQualiGarageReturn =
+            snapshot.phase === 'QUALIFYING' &&
+            snapshot.qualiState.mode === 'TIMED' &&
+            snapshot.qualiState.subPhase === 'PIT_IN' &&
+            snapshot.qualiState.garageReturnProgress > 0;
           if (inQualiGarage) {
             garageCameraElapsed += renderDt;
             cameraController.updateGarageView(camera, interpTarget, renderDt, garageCameraElapsed);
@@ -1108,6 +1299,13 @@ async function bootstrap(): Promise<void> {
               interpTarget,
               renderDt,
               snapshot.qualiState.garageExitProgress
+            );
+          } else if (inQualiGarageReturn) {
+            cameraController.updateGarageReturnView(
+              camera,
+              interpTarget,
+              renderDt,
+              snapshot.qualiState.garageReturnProgress
             );
           } else if (camTargetRacer.pit.stage === 'SERVICING') {
             const pitProgress = Math.min(
@@ -1172,7 +1370,7 @@ async function bootstrap(): Promise<void> {
         const camZ = playerState.z + Math.sin(menuOrbitAngle) * radius;
         camera.position.set(camX, playerState.y + height, camZ);
 
-        if (mode === 'lobby' || mode === 'solo') {
+        if (mode === 'lobby' || mode === 'solo' || mode === 'setup') {
           const rightDirX = Math.sin(menuOrbitAngle);
           const rightDirZ = -Math.cos(menuOrbitAngle);
           camera.lookAt(
@@ -1186,6 +1384,81 @@ async function bootstrap(): Promise<void> {
         if (Math.abs(camera.fov - 52) > 0.1) {
           camera.fov = 52;
           camera.updateProjectionMatrix();
+        }
+      }
+
+      if (isNightTheme) {
+        const lightCar =
+          mode === 'race' && snapshot.phase === 'POST_RACE_SPECTATE' && snapshot.spectateRacerId
+            ? (snapshot.racers.find((r) => r.id === snapshot.spectateRacerId)?.physics.state ??
+              playerState)
+            : playerState;
+        nightTrackLight.position.set(lightCar.x, lightCar.y + 14, lightCar.z);
+        nightTrackLight.intensity = 4.6;
+        nightAheadLight.position.set(
+          lightCar.x + Math.sin(lightCar.yaw) * 46,
+          lightCar.y + 16,
+          lightCar.z + Math.cos(lightCar.yaw) * 46
+        );
+        nightAheadLight.intensity = 4.2;
+      } else {
+        nightTrackLight.intensity = 0;
+        nightAheadLight.intensity = 0;
+      }
+
+      if (envVisuals.updateRaceInfo) {
+        if (mode === 'race') {
+          const leader = snapshot.racers.find((r) => r.position === 1) ?? snapshot.player;
+          const isYellowFlag =
+            snapshot.sectorYellowFlags[0] ||
+            snapshot.sectorYellowFlags[1] ||
+            snapshot.sectorYellowFlags[2];
+          const isCheckered =
+            snapshot.phase === 'PODIUM' ||
+            snapshot.phase === 'RACE_RESULTS' ||
+            snapshot.phase === 'POST_RACE_SPECTATE' ||
+            (snapshot.phase === 'QUALIFYING' && snapshot.qualiState.subPhase === 'CHECKERED');
+          const sessionLabel =
+            snapshot.phase === 'QUALIFYING'
+              ? snapshot.qualiState.mode === 'ONESHOT'
+                ? 'QUALI'
+                : `QUALI Q${Math.max(1, snapshot.qualiRound)}`
+              : snapshot.mode === 'TIME_TRIAL'
+                ? 'TIME TRIAL'
+                : snapshot.phase === 'GRID_LIGHTS'
+                  ? 'LIGHTS OUT'
+                  : isCheckered
+                    ? 'FINISH'
+                    : trackSpline.definition.shortName.toUpperCase();
+          envVisuals.updateRaceInfo({
+            sessionLabel,
+            leaderCode: leader.driver.code,
+            leaderTeamColor: leader.team.colors.primary,
+            playerPos: snapshot.player.position,
+            totalRacers: snapshot.mode === 'TIME_TRIAL' ? 1 : snapshot.racers.length,
+            lap: playerState.lap,
+            raceLaps: snapshot.raceLaps,
+            isYellowFlag,
+            isCheckered,
+            isRain: snapshot.weather.rainIntensity > 0.08 || snapshot.weather.trackWetness > 0.25,
+            drsActive: playerState.drsActive,
+          });
+        } else {
+          const previewTeam = lobbyController.getSelectedTeam();
+          const previewDriver = lobbyController.getSelectedDriver();
+          envVisuals.updateRaceInfo({
+            sessionLabel: trackSpline.definition.shortName.toUpperCase(),
+            leaderCode: previewDriver.code,
+            leaderTeamColor: previewTeam.colors.primary,
+            playerPos: 1,
+            totalRacers: 1,
+            lap: 1,
+            raceLaps: trackSpline.definition.quickLaps,
+            isYellowFlag: false,
+            isCheckered: false,
+            isRain: false,
+            drsActive: false,
+          });
         }
       }
 

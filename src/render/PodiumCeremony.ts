@@ -399,7 +399,12 @@ export function buildPodiumCeremony(): PodiumCeremonyVisuals {
       for (let i = 0; i < 3; i++) {
         const entry = entries[i] ?? entries[0];
         if (!entry) continue;
-        podiumCars[i].setLivery(entry.primaryColor, entry.secondaryColor);
+        podiumCars[i].setLivery(entry.primaryColor, entry.secondaryColor, {
+          driverNumber: entry.driverNumber,
+          teamShortName: entry.teamShortName,
+          tCamYellow: i === 1,
+        });
+        podiumCars[i].setTelemetryVisuals(0, 0, 0, 0);
         driverRigs[i].suitMat.color.set(entry.primaryColor);
         driverRigs[i].trimMat.color.set(entry.secondaryColor);
         driverRigs[i].leftArmPivot.rotation.set(0, 0, 0);

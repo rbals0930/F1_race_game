@@ -125,7 +125,6 @@ export interface HudCallbacks {
   onQualiSelectTireSet: (setId: string) => void;
   onQualiSetTimeScale: (scale: 1 | 5 | 15) => void;
   onQualiLaunchFromGarage: () => void;
-  onQualiReturnToGarage: () => void;
   onBindingsChanged: (bindings: KeyBindings) => void;
   onGamepadSettingsChanged: (settings: GamepadSettings) => void;
   onDrivingAssistChanged: (level: DrivingAssistLevel) => void;
@@ -152,10 +151,16 @@ export class HudController {
   private readonly s2El = document.getElementById('hud-s2')!;
   private readonly s3El = document.getElementById('hud-s3')!;
   private readonly surfaceEl = document.getElementById('hud-surface')!;
+  private readonly hudSurfaceRowEl = document.getElementById('hud-surface-row')!;
   private readonly ttWeatherEl = document.getElementById('hud-tt-weather')!;
+  private readonly hudTtWeatherRowEl = document.getElementById('hud-tt-weather-row')!;
   private readonly circuitTitleEl = document.getElementById('hud-circuit-title')!;
   private readonly teamPillEl = document.getElementById('hud-team-pill')!;
 
+  private readonly statusBadgesEl = document.getElementById('hud-status-badges')!;
+  private readonly garageMapHeadEl = document.getElementById('hud-garage-map-head')!;
+  private readonly gmDensityEl = document.getElementById('hud-gm-density')!;
+  private readonly garageMapLegendEl = document.getElementById('hud-garage-map-legend')!;
   private readonly cameraBadgeEl = document.getElementById('hud-camera-badge')!;
   private readonly inputBadgeEl = document.getElementById('hud-input-badge')!;
   private readonly speedEl = document.getElementById('hud-speed')!;
@@ -173,6 +178,7 @@ export class HudController {
   private readonly rcPosEl = document.getElementById('hud-rc-pos')!;
   private readonly rcFlagEl = document.getElementById('hud-rc-flag')!;
   private readonly rcWeatherEl = document.getElementById('hud-rc-weather')!;
+  private readonly rcGhostEl = document.getElementById('hud-rc-ghost')!;
   private readonly rcBlueFlagEl = document.getElementById('hud-rc-blue')!;
   private readonly rcDrsEl = document.getElementById('hud-rc-drs')!;
   private readonly rcTowEl = document.getElementById('hud-rc-tow')!;
@@ -256,9 +262,7 @@ export class HudController {
   private readonly btnQgSkip = document.getElementById('btn-qg-skip')!;
   private readonly btnQgGoOut = document.getElementById('btn-qg-go-out')!;
   private readonly qualiTrackBarEl = document.getElementById('hud-quali-track-bar')!;
-  private readonly qtRoundTimerEl = document.getElementById('qt-round-timer')!;
   private readonly qtRunStageEl = document.getElementById('qt-run-stage')!;
-  private readonly btnQtReturnGarage = document.getElementById('btn-qt-return-garage')!;
   private lastQualiTireGridKey = '';
 
   // Qualifying / Race Summary Modal
@@ -368,6 +372,7 @@ export class HudController {
   private readonly minimapCtx = this.minimapCanvas.getContext('2d')!;
   private readonly minimapPoints: { x: number; y: number }[] = [];
   private minimapTransform = { minX: 0, minZ: 0, scale: 1, offsetX: 0, offsetY: 0 };
+  private minimapPitExitPoint: { x: number; y: number } | null = null;
   private sectors: [number, number, number] = [0, 0.33, 0.67];
   private circuitShortName: string;
 
@@ -465,7 +470,6 @@ export class HudController {
     this.btnQgX15.addEventListener('click', () => callbacks.onQualiSetTimeScale(15));
     this.btnQgSkip.addEventListener('click', callbacks.onSkipQualifying);
     this.btnQgGoOut.addEventListener('click', () => callbacks.onQualiLaunchFromGarage());
-    this.btnQtReturnGarage.addEventListener('click', () => callbacks.onQualiReturnToGarage());
     this.btnSummaryPrimary.addEventListener('click', () => {
       const phase = this.lastSummaryPhase;
       this.hideSummaryModal();
@@ -1316,6 +1320,15 @@ export class HudController {
         y: offsetY + (p.z - minZ) * scale,
       });
     }
+    // 피트 출구 합류 지점(s = +95m) 좌표 저장
+    const pitExitIdx = Math.min(
+      track.samples.length - 1,
+      Math.max(0, Math.round((95 / track.totalLength) * track.samples.length))
+    );
+    const pe = track.samples[pitExitIdx]?.position;
+    this.minimapPitExitPoint = pe
+      ? { x: offsetX + (pe.x - minX) * scale, y: offsetY + (pe.z - minZ) * scale }
+      : null;
   }
 
   public fadeHintBanner(): void {
@@ -1406,6 +1419,9 @@ export class HudController {
     const surf = SURFACE_LABEL[car.surface];
     this.surfaceEl.textContent = surf.text;
     this.surfaceEl.className = `surface-badge ${surf.cls}`;
+    // 레이스 모드에서는 좌측 중복 날씨·정상 아스팔트 노면 표기를 숨겨 HUD 겹침/소음을 줄인다 (이탈 시에만 노면 경고 표시)
+    this.hudSurfaceRowEl.classList.toggle('hidden', isQuick && car.surface === 'asphalt');
+    this.hudTtWeatherRowEl.classList.toggle('hidden', isQuick);
 
     const wBadge = formatWeatherBadge(snapshot.weather);
     this.ttWeatherEl.textContent = wBadge.label;
@@ -1459,7 +1475,18 @@ export class HudController {
     const inQualiTrack = isTimedQuali && !inQualiGarage;
 
     this.hudTopLeftEl.classList.toggle('hidden', isPodium || inQualiGarage);
-    this.hudTopRightEl.classList.toggle('hidden', isPodium || inQualiGarage);
+    // 개러지 대기 중에도 트랙 상황 확인용 라이브 맵을 표시한다
+    this.hudTopRightEl.classList.toggle('hidden', isPodium);
+    this.hudTopRightEl.classList.toggle('garage-map', inQualiGarage);
+    this.statusBadgesEl.classList.toggle('hidden', inQualiGarage);
+    this.garageMapHeadEl.classList.toggle('hidden', !inQualiGarage);
+    this.garageMapLegendEl.classList.toggle('hidden', !inQualiGarage);
+    if (inQualiGarage) {
+      const cnt = snapshot.qualiState.carsOnTrackCount;
+      this.gmDensityEl.textContent =
+        cnt <= 2 ? `클린 에어 · ${cnt}대` : cnt <= 6 ? `보통 · ${cnt}대` : `트래픽 혼잡 · ${cnt}대`;
+      this.gmDensityEl.className = `gm-density ${cnt <= 2 ? 'clean' : cnt <= 6 ? 'moderate' : 'busy'}`;
+    }
     this.hudBottomCenterEl.classList.toggle('hidden', isPodium || isSpectate || inQualiGarage);
     this.qualiGarageEl.classList.toggle('hidden', !inQualiGarage);
     this.qualiTrackBarEl.classList.toggle('hidden', !inQualiTrack);
@@ -1500,9 +1527,6 @@ export class HudController {
       }
     } else if (inQualiTrack) {
       const qs = snapshot.qualiState;
-      const mins = Math.floor(qs.timeRemainingSec / 60);
-      const secs = Math.floor(qs.timeRemainingSec % 60);
-      this.qtRoundTimerEl.textContent = `Q${qs.round} · ${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
       this.qtRunStageEl.textContent =
         qs.subPhase === 'PIT_OUT'
           ? 'PIT EXIT'
@@ -1513,7 +1537,6 @@ export class HudController {
               : qs.runStage === 'OUT_LAP'
                 ? 'OUT LAP'
                 : 'HOT LAP';
-      this.btnQtReturnGarage.classList.toggle('hidden', qs.subPhase !== 'ON_TRACK');
     }
 
     this.raceControlEl.classList.toggle(
@@ -1660,9 +1683,8 @@ export class HudController {
         const [opt1, opt2] = strat.options;
         const k1 = formatKeyCode(this.bindings.strategy1);
         const k2 = formatKeyCode(this.bindings.strategy2);
-        const s1 = TIRE_COMPOUND_SPECS[opt1.compound].short;
-        const s2 = TIRE_COMPOUND_SPECS[opt2.compound].short;
-        const isUrgent = strat.triggerReason !== 'initial';
+        const isUrgent =
+          strat.triggerReason !== 'initial' && strat.triggerReason !== 'position_shift';
 
         this.pitStratHeadEl.textContent = strat.manualOverride
           ? '수동 제어 (MANUAL)'
@@ -1673,18 +1695,75 @@ export class HudController {
               : '팀 전략 제안';
         this.pitStratHeadEl.className = `pit-strat-head${strat.manualOverride ? ' manual' : ''}`;
 
-        if (strat.contextSummary) {
-          this.pitStratContextEl.textContent = strat.contextSummary;
+        const cliffSuffix =
+          strat.predictedCliffLap !== null &&
+          strat.predictedCliffLap !== undefined &&
+          strat.predictedCliffLap < snapshot.raceLaps
+            ? ` · 절벽 ~L${strat.predictedCliffLap}`
+            : '';
+        const contextText = strat.contextSummary
+          ? `${strat.contextSummary}${cliffSuffix}`
+          : cliffSuffix.replace(/^ · /, '');
+
+        if (contextText) {
+          this.pitStratContextEl.textContent = contextText;
           this.pitStratContextEl.classList.remove('hidden');
         } else {
           this.pitStratContextEl.classList.add('hidden');
         }
 
-        this.btnPitStrat1.textContent = `[${k1}] A · L${opt1.targetLap} ${s1} (${opt1.label})`;
-        this.btnPitStrat1.className = `pit-strat-btn${strat.selectedId === 1 ? ' selected' : ''}${isUrgent ? ' urgent' : ''}`;
+        const renderStrategyBtn = (
+          btn: HTMLButtonElement,
+          keyLabel: string,
+          opt: typeof opt1,
+          selected: boolean
+        ): void => {
+          const short = TIRE_COMPOUND_SPECS[opt.compound].short;
+          const codeShort = opt.code === 'PLAN A' ? 'A' : 'B';
+          const mainSpan = document.createElement('span');
+          mainSpan.className = 'pit-strat-main';
+          mainSpan.textContent = `[${keyLabel}] ${codeShort} · L${opt.targetLap} ${short} (${opt.label})`;
 
-        this.btnPitStrat2.textContent = `[${k2}] B · L${opt2.targetLap} ${s2} (${opt2.label})`;
-        this.btnPitStrat2.className = `pit-strat-btn${strat.selectedId === 2 ? ' selected' : ''}${isUrgent ? ' urgent' : ''}`;
+          const metaParts: HTMLElement[] = [];
+          if (opt.rejoinPos !== undefined) {
+            const rejoinSpan = document.createElement('span');
+            const trafficTag = opt.rejoinTraffic ?? 'clean';
+            const trafficKo =
+              trafficTag === 'clean' ? '클린' : trafficTag === 'moderate' ? '보통' : '트래픽';
+            rejoinSpan.className = `strat-traffic-${trafficTag}`;
+            rejoinSpan.textContent = `→ P${opt.rejoinPos} ${trafficKo}`;
+            metaParts.push(rejoinSpan);
+          }
+          if (opt.stopsHint) {
+            const stopSpan = document.createElement('span');
+            stopSpan.textContent = opt.stopsHint;
+            metaParts.push(stopSpan);
+          }
+          if (opt.tireStockTag) {
+            const stockSpan = document.createElement('span');
+            stockSpan.className = opt.tireStockTag === 'USED' ? 'strat-stock-used' : 'strat-stock-new';
+            stockSpan.textContent = opt.tireStockTag;
+            metaParts.push(stockSpan);
+          }
+
+          if (metaParts.length > 0) {
+            const metaSpan = document.createElement('span');
+            metaSpan.className = 'pit-strat-meta';
+            metaParts.forEach((node, idx) => {
+              if (idx > 0) {
+                metaSpan.appendChild(document.createTextNode(' · '));
+              }
+              metaSpan.appendChild(node);
+            });
+            btn.replaceChildren(mainSpan, metaSpan);
+          } else {
+            btn.replaceChildren(mainSpan);
+          }
+          btn.className = `pit-strat-btn${selected ? ' selected' : ''}${isUrgent ? ' urgent' : ''}`;
+        };
+
+        renderStrategyBtn(this.btnPitStrat1, k1, opt1, strat.selectedId === 1);
+        renderStrategyBtn(this.btnPitStrat2, k2, opt2, strat.selectedId === 2);
       }
     }
     this.updatePitOverlay(snapshot);
@@ -1747,8 +1826,11 @@ export class HudController {
 
     const active =
       (snapshot.mode === 'QUICK_RACE' || snapshot.mode === 'FULL_RACE') &&
-      snapshot.phase === 'RACING' &&
-      snapshot.player.pit.stage === 'NONE';
+      ((snapshot.phase === 'RACING' && snapshot.player.pit.stage === 'NONE') ||
+        (snapshot.phase === 'QUALIFYING' &&
+          snapshot.qualiState.mode === 'TIMED' &&
+          snapshot.qualiState.subPhase !== 'GARAGE' &&
+          snapshot.qualiState.subPhase !== 'PIT_IN'));
     if (!active || snapshot.proximityBlips.length === 0) return;
 
     const cx = w * 0.5;
@@ -2025,7 +2107,12 @@ export class HudController {
   private drawProximityRadar(snapshot: SessionSnapshot): void {
     const inActiveRace =
       (snapshot.mode === 'QUICK_RACE' || snapshot.mode === 'FULL_RACE') &&
-      (snapshot.phase === 'RACING' || snapshot.phase === 'GRID_LIGHTS');
+      (snapshot.phase === 'RACING' ||
+        snapshot.phase === 'GRID_LIGHTS' ||
+        (snapshot.phase === 'QUALIFYING' &&
+          snapshot.qualiState.mode === 'TIMED' &&
+          snapshot.qualiState.subPhase !== 'GARAGE' &&
+          snapshot.qualiState.subPhase !== 'PIT_IN'));
     if (!inActiveRace) {
       this.radarWrapEl.classList.remove('visible');
       this.radarWrapEl.classList.add('hidden');
@@ -2158,14 +2245,21 @@ export class HudController {
     const isFull = snapshot.mode === 'FULL_RACE';
 
     if (isQuali) {
-      this.rcSessionEl.textContent =
-        isFull && snapshot.qualiRound > 0
-          ? `FULL RACE · Q${snapshot.qualiRound} QUALIFYING`
-          : 'ONE-SHOT QUALIFYING';
+      if (isFull && snapshot.qualiState.mode === 'TIMED' && snapshot.qualiRound > 0) {
+        const mins = Math.floor(snapshot.qualiState.timeRemainingSec / 60);
+        const secs = Math.floor(snapshot.qualiState.timeRemainingSec % 60);
+        this.rcSessionEl.textContent = `Q${snapshot.qualiRound} · ${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+      } else {
+        this.rcSessionEl.textContent =
+          isFull && snapshot.qualiRound > 0
+            ? `FULL RACE · Q${snapshot.qualiRound} QUALIFYING`
+            : 'ONE-SHOT QUALIFYING';
+      }
     } else {
       this.rcSessionEl.textContent = `${isFull ? 'FULL RACE' : 'QUICK RACE'} · LAP ${Math.min(car.lap, snapshot.raceLaps)}/${snapshot.raceLaps}`;
     }
     this.btnSkipQuali.classList.toggle('hidden', !isQuali);
+    this.rcGhostEl.classList.toggle('hidden', !snapshot.ghostMode);
     this.rcBlueFlagEl.classList.toggle('hidden', !snapshot.playerBlueFlag);
 
     const wInfo = formatWeatherBadge(snapshot.weather);
@@ -2487,18 +2581,46 @@ export class HudController {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(this.minimapPoints[0].x - 2.5, this.minimapPoints[0].y - 2.5, 5, 5);
 
+    const inTimedQuali =
+      snapshot.phase === 'QUALIFYING' && snapshot.qualiState.mode === 'TIMED';
+
+    // 시간제 퀄리파잉 중 피트 출구 합류 지점(+95m) 청록색 다이아몬드 마커 표시
+    if (inTimedQuali && this.minimapPitExitPoint) {
+      const pe = this.minimapPitExitPoint;
+      ctx.save();
+      ctx.translate(pe.x, pe.y);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = '#22d3ee';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1;
+      ctx.fillRect(-3.2, -3.2, 6.4, 6.4);
+      ctx.strokeRect(-3.2, -3.2, 6.4, 6.4);
+      ctx.restore();
+    }
+
     const { minX, minZ, scale, offsetX, offsetY } = this.minimapTransform;
 
-    // Draw AI dots in Quick/Full Race (except during solo Qualifying)
-    if (snapshot.mode !== 'TIME_TRIAL' && snapshot.phase !== 'QUALIFYING') {
+    // 본 레이스 및 시간제 퀄리파잉 트랙/피트 출입차 AI 차량 마커 표시
+    if (snapshot.mode !== 'TIME_TRIAL' && (snapshot.phase !== 'QUALIFYING' || inTimedQuali)) {
       for (const r of snapshot.racers) {
         if (r.isPlayer) continue;
+        if (inTimedQuali && !r.qualiOnTrack && !r.qualiInPitExit) continue;
         const px = offsetX + (r.physics.state.x - minX) * scale;
         const py = offsetY + (r.physics.state.z - minZ) * scale;
         ctx.beginPath();
-        ctx.arc(px, py, 2.8, 0, Math.PI * 2);
-        ctx.fillStyle = r.team.colors.primary;
-        ctx.fill();
+        if (inTimedQuali) {
+          const isFlying = r.qualiRunStage === 'FLYING_LAP' && !r.qualiInPitExit;
+          ctx.arc(px, py, isFlying ? 3.8 : 3.0, 0, Math.PI * 2);
+          ctx.fillStyle = r.qualiInPitExit ? '#38bdf8' : r.team.colors.primary;
+          ctx.fill();
+          ctx.lineWidth = isFlying ? 1.7 : 1.0;
+          ctx.strokeStyle = isFlying ? '#facc15' : 'rgba(248, 250, 252, 0.85)';
+          ctx.stroke();
+        } else {
+          ctx.arc(px, py, 2.8, 0, Math.PI * 2);
+          ctx.fillStyle = r.team.colors.primary;
+          ctx.fill();
+        }
       }
     }
 

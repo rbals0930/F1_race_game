@@ -1,12 +1,21 @@
 import type { TireCompound } from '../physics/CarPhysics';
 
-/** 풀 레이스 주말(퀄리파잉 + 본 레이스) 타이어 컴파운드별 할당 세트 수 (총 14세트) */
+/** 풀 레이스 주말(퀄리파잉 + 본 레이스) 타이어 컴파운드별 할당 세트 수 (총 7세트: S2/M2/H1/I1/W1) */
 export const WEEKEND_TIRE_ALLOCATION: Record<TireCompound, number> = {
-  soft: 5,
-  medium: 3,
-  hard: 2,
-  intermediate: 2,
-  wet: 2,
+  soft: 2,
+  medium: 2,
+  hard: 1,
+  intermediate: 1,
+  wet: 1,
+};
+
+/** 퀵 레이스 단일 세션 타이어 컴파운드별 할당 세트 수 (총 5세트: S1/M1/H1/I1/W1) */
+export const QUICK_RACE_TIRE_ALLOCATION: Record<TireCompound, number> = {
+  soft: 1,
+  medium: 1,
+  hard: 1,
+  intermediate: 1,
+  wet: 1,
 };
 
 const COMPOUND_SHORT: Record<TireCompound, string> = {
@@ -37,10 +46,12 @@ export interface CompoundStockSummary {
   fresh: number;
   used: number;
   availableForPit: number;
+  /** 미장착 새 타이어 잔여 수 */
+  freshForPit: number;
 }
 
 /**
- * 풀 레이스(퀄리파잉 + 본 레이스) 주말 동안 사용할 수 있는 타이어 14세트를 관리한다.
+ * 풀 레이스(7세트: S2/M2/H1/I1/W1) 및 퀵 레이스(5세트: S1/M1/H1/I1/W1)에서 사용할 수 있는 타이어 세트를 관리한다.
  * 사용한 타이어는 잔여 내구도(life)와 함께 중고(used)로 보존되며, 소진 시 추가 장착이 제한된다.
  */
 export class TireInventory {
@@ -50,11 +61,11 @@ export class TireInventory {
     this.reset();
   }
 
-  /** 주말 타이어 14세트(S5/M3/H2/I2/W2)를 전부 새 상태로 초기화한다. */
-  public reset(): void {
+  /** 지정된 할당량(기본: 풀 레이스 7세트 S2/M2/H1/I1/W1)으로 타이어 세트를 전부 새 상태로 초기화한다. */
+  public reset(allocation: Record<TireCompound, number> = WEEKEND_TIRE_ALLOCATION): void {
     const next: TireSetItem[] = [];
     for (const compound of COMPOUND_ORDER) {
-      const count = WEEKEND_TIRE_ALLOCATION[compound];
+      const count = allocation[compound] ?? 0;
       const short = COMPOUND_SHORT[compound];
       for (let idx = 1; idx <= count; idx++) {
         next.push({
@@ -149,6 +160,7 @@ export class TireInventory {
         fresh: list.filter((s) => !s.used).length,
         used: list.filter((s) => s.used).length,
         availableForPit: list.filter((s) => !s.fitted && s.life > 0.35).length,
+        freshForPit: list.filter((s) => !s.fitted && !s.used).length,
       };
     }
     return result;

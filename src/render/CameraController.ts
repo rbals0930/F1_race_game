@@ -9,6 +9,9 @@ export interface CameraTargetPose {
   z: number;
   yaw: number;
   pitch: number;
+  roll?: number;
+  bounceY?: number;
+  kerbIntensity?: number;
   speedMps: number;
   steerAngle: number;
 }
@@ -78,30 +81,45 @@ export class CameraController {
       const rightX = -fwdZ;
       const rightZ = fwdX;
 
+      const carBounceY = car.bounceY ?? 0;
+      const carRoll = car.roll ?? 0;
+      camera.up.set(0, 1, 0);
       camera.position.set(
         car.x - fwdX * this.smoothDist + rightX * this.smoothSideLag,
-        car.y + this.smoothHeight,
+        car.y + carBounceY * 0.35 + this.smoothHeight,
         car.z - fwdZ * this.smoothDist + rightZ * this.smoothSideLag
       );
       camera.lookAt(
         car.x + fwdX * 15,
-        car.y + 1.05,
+        car.y + carBounceY * 0.25 + 1.05,
         car.z + fwdZ * 15
       );
+      if (Math.abs(carRoll) > 0.001) {
+        camera.rotateZ(carRoll * 0.25);
+      }
       targetFov = 60 + speedRatio * 12;
     } else if (this.mode === 'TCAM') {
       const fwdX = Math.sin(car.yaw);
       const fwdZ = Math.cos(car.yaw);
+      const carBounceY = car.bounceY ?? 0;
+      const carRoll = car.roll ?? 0;
+      const kerbInt = car.kerbIntensity ?? 0;
+      const shakeTime = typeof performance !== 'undefined' ? performance.now() * 0.055 : 0;
+      const vibY = kerbInt > 0.05 ? Math.sin(shakeTime) * 0.014 * kerbInt : 0;
+      camera.up.set(0, 1, 0);
       camera.position.set(
         car.x - fwdX * 0.25,
-        car.y + 1.38,
+        car.y + carBounceY * 0.65 + vibY + 1.38,
         car.z - fwdZ * 0.25
       );
       camera.lookAt(
         car.x + fwdX * 26,
-        car.y + 0.82 - Math.sin(car.pitch) * 6,
+        car.y + carBounceY * 0.4 + 0.82 - Math.sin(car.pitch) * 6,
         car.z + fwdZ * 26
       );
+      if (Math.abs(carRoll) > 0.001) {
+        camera.rotateZ(carRoll * 0.55);
+      }
       this.initialized = true;
       targetFov = 72 + speedRatio * 8;
     } else {
@@ -123,6 +141,7 @@ export class CameraController {
 
       const fwdX = Math.sin(this.followYaw);
       const fwdZ = Math.cos(this.followYaw);
+      camera.up.set(0, 1, 0);
       camera.position.set(
         car.x + fwdX * this.smoothTopLead,
         car.y + this.smoothTopHeight,
@@ -311,5 +330,54 @@ export class CameraController {
     this.smoothTopHeight = topHeight;
     this.smoothTopLead = topLead;
     this.initialized = true;
+  }
+
+  /**
+   * 퀄리파잉 피트박스 정차 후 크루 안내에 맞춰 개러지 베이로 후진 입차할 때,
+   * 차량 후방에서 개방된 피트 에이프런을 돌아 개러지 내부 대기 시점까지 컷 없이 이어지는 역방향 원테이크를 갱신한다.
+   */
+  public updateGarageReturnView(
+    camera: THREE.PerspectiveCamera,
+    car: CameraTargetPose,
+    dt: number,
+    progress01: number
+  ): void {
+    this.exitLocked = false;
+    const safeDt = Math.max(0.001, Math.min(0.05, dt));
+    const u = Math.max(0, Math.min(1, progress01));
+    const s = u * u * u * (u * (u * 6 - 15) + 10);
+
+    const fwdX = Math.sin(car.yaw);
+    const fwdZ = Math.cos(car.yaw);
+    const leftX = Math.cos(car.yaw);
+    const leftZ = -Math.sin(car.yaw);
+
+    const endAzimuth = 0.59;
+    const azimuth = Math.PI + (endAzimuth - Math.PI) * s;
+    const radius = 7.2 + (4.55 - 7.2) * s;
+    const height = 2.85 + (1.55 - 2.85) * s;
+    const lookAhead = 12.0 + (0.35 - 12.0) * s;
+    const lookY = 1.0 + (0.62 - 1.0) * s;
+    const targetFov = 60 + (48 - 60) * s;
+
+    const targetX = car.x + (fwdX * Math.cos(azimuth) + leftX * Math.sin(azimuth)) * radius;
+    const targetY = car.y + height;
+    const targetZ = car.z + (fwdZ * Math.cos(azimuth) + leftZ * Math.sin(azimuth)) * radius;
+
+    // 초반부는 TCAM/TOP 등 어떤 시점에서 진입해도 튐이 없도록 지수 보간하고, 후반부는 정확한 개러지 뷰로 수렴
+    const blendRate = 6.5 + s * 14.0;
+    const alpha = 1 - Math.exp(-blendRate * safeDt);
+    camera.position.x += (targetX - camera.position.x) * alpha;
+    camera.position.y += (targetY - camera.position.y) * alpha;
+    camera.position.z += (targetZ - camera.position.z) * alpha;
+    camera.lookAt(car.x + fwdX * lookAhead, car.y + lookY, car.z + fwdZ * lookAhead);
+
+    if (Math.abs(camera.fov - targetFov) > 0.05) {
+      camera.fov += (targetFov - camera.fov) * Math.min(1, safeDt * 7);
+      camera.updateProjectionMatrix();
+    }
+
+    this.garageLastAzimuth = endAzimuth;
+    this.initialized = false;
   }
 }
