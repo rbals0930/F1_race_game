@@ -4,6 +4,16 @@ import { AiDriver } from '../src/ai/AiDriver';
 import { DEFAULT_AUDIO_VOLUMES, loadAudioVolumes } from '../src/audio/AudioEngine';
 import type { ControlInput, QteDirection } from '../src/input/InputManager';
 import { DEFAULT_KEY_BINDINGS } from '../src/input/KeyBindings';
+import { GuestInterpolator } from '../src/net/GuestInterpolator';
+import { HostAuthority } from '../src/net/HostAuthority';
+import {
+  decodePoseSnapshot,
+  encodePoseSnapshot,
+  type DecodedCarPose,
+  type GuestStatePacket,
+  type RaceMetaSnapshot,
+} from '../src/net/Protocol';
+import type { RoomClient } from '../src/net/RoomClient';
 import {
   CarPhysics,
   PIT_WALL_EXTRA,
@@ -2730,9 +2740,343 @@ runSuite('시간제 퀄리파잉 근접 레이더 · 체커기 피트 진입 개
   );
 });
 
+// 22. 멀티플레이 UDP 포즈 정렬·게스트 충돌/슬립스트림·역순 투표·재연결·퀄리 재시작 검증
+runSuite('멀티플레이 UDP 포즈 정렬·게스트 충돌/슬립스트림·역순 투표·재연결·퀄리 재시작', () => {
+  const dt = 1 / 60;
+
+  // 1) 1바이트 비정렬 뷰 및 4바이트 정렬 뷰 포즈 디코딩 검증
+  const samplePose: DecodedCarPose = {
+    x: 125.5,
+    y: 2.25,
+    z: -48.75,
+    yaw: 1.15,
+    pitch: 0.02,
+    roll: -0.04,
+    bounceY: 0.015,
+    steerAngle: -0.18,
+    wheelSpinAngle: 2.4,
+    speedMps: 78.5,
+    rpm: 11400,
+    trackProgressT: 0.345,
+    gear: 7,
+    drsActive: true,
+    retired: false,
+    finished: false,
+    throttle: 1.0,
+    brake: 0,
+    frontWingDamage: 0.12,
+    tireCompound: 'soft',
+  };
+  const encoded = encodePoseSnapshot(42, 1234.5, [samplePose]);
+  const payloadBytes = new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+
+  const unaligned = new Uint8Array(1 + payloadBytes.length);
+  unaligned[0] = 0x01;
+  unaligned.set(payloadBytes, 1);
+  const decodedUnaligned = decodePoseSnapshot(unaligned.subarray(1));
+  assert(
+    decodedUnaligned !== null &&
+      decodedUnaligned.seq === 42 &&
+      Math.abs(decodedUnaligned.cars[0].x - 125.5) < 1e-3 &&
+      decodedUnaligned.cars[0].drsActive === true &&
+      decodedUnaligned.cars[0].tireCompound === 'soft',
+    '비정렬(offset=1) 포즈 스냅샷 디코딩 실패'
+  );
+
+  const aligned = new Uint8Array(4 + payloadBytes.length);
+  aligned[0] = 0x01;
+  aligned.set(payloadBytes, 4);
+  const decodedAligned = decodePoseSnapshot(aligned.subarray(4));
+  assert(
+    decodedAligned !== null &&
+      decodedAligned.seq === 42 &&
+      Math.abs(decodedAligned.cars[0].speedMps - 78.5) < 1e-3 &&
+      decodedAligned.cars[0].gear === 7,
+    '4바이트 정렬(offset=4) 포즈 스냅샷 디코딩 실패'
+  );
+
+  // 2) HostAuthority 역순 스킵 투표 보존 및 레이스 중 재연결 시 시퀀스 초기화 검증
+  let reconnectedId: string | null = null;
+  const mockClient = {
+    roomCode: 'TST001',
+    sendLobbyState: () => {},
+    sendRaceStart: () => {},
+    sendPoseSnapshot: () => {},
+    sendRaceMeta: () => {},
+    sendRaceEvent: () => {},
+    measurePing: async () => 12,
+  } as unknown as RoomClient;
+
+  const hostAuth = new HostAuthority(
+    mockClient,
+    'peer-host',
+    'client-host',
+    teamsData.teams,
+    {
+      fullName: 'Host Driver',
+      shortCode: 'HST',
+      teamId: teamsData.teams[0].id,
+      driverIndex: 0,
+      startCompound: 'medium',
+    },
+    {
+      trackId: 'imola',
+      raceMode: 'FULL_RACE',
+      enableQualifying: true,
+      raceLaps: 5,
+      difficulty: 'normal',
+      weather: 'dry',
+      ghostMode: false,
+    },
+    () => {},
+    () => {},
+    (_cid, rid) => {
+      reconnectedId = rid;
+    }
+  );
+
+  hostAuth.handleGuestHello('peer-g1', {
+    clientId: 'client-g1',
+    fullName: 'Guest One',
+    shortCode: 'GST',
+    teamId: teamsData.teams[1].id,
+    driverIndex: 0,
+    startCompound: 'soft',
+    ready: true,
+  });
+  const startPacket = hostAuth.buildAndBroadcastRaceStart();
+
+  const makeGuestState = (seq: number, x: number, qualiSkipVoteToggle = false): GuestStatePacket => ({
+    clientId: 'client-g1',
+    seq,
+    sessionSeq: 1,
+    clientTimeMs: seq * 33,
+    x,
+    y: 0,
+    z: 0,
+    yaw: 0,
+    pitch: 0,
+    roll: 0,
+    bounceY: 0,
+    steerAngle: 0,
+    wheelSpinAngle: 0,
+    speedMps: 70,
+    vx: 0,
+    vz: 70,
+    rpm: 11000,
+    trackProgressT: 0.2,
+    cumDist: 1000,
+    latOff: 0,
+    gear: 6,
+    throttle: 1,
+    brake: 0,
+    drsActive: false,
+    frontWingDamage: 0,
+    chassisDamage: 0,
+    tireCompound: 'soft',
+    tireLife: 1,
+    lap: 1,
+    penaltySeconds: 0,
+    retired: false,
+    finished: false,
+    finishTime: null,
+    bestLapTime: null,
+    pitStage: 'NONE',
+    pitStopsCompleted: 0,
+    jackLiftM: 0,
+    wheelDetachM: 0,
+    qualiSubPhase: 'ON_TRACK',
+    qualiRunStage: 'FLYING_LAP',
+    qualiOnTrack: true,
+    qualiInPitExit: false,
+    qualiTimeSec: null,
+    qualiSkipVoteToggle,
+    restartVote: null,
+  });
+
+  // UDP 상태(seq=101)가 신뢰 채널 퀄리 스킵 투표(seq=100)보다 먼저 도착하는 상황 시뮬레이션
+  hostAuth.handleGuestState('peer-g1', makeGuestState(101, 50, false));
+  hostAuth.handleGuestState('peer-g1', makeGuestState(100, 48, true));
+  const consumedVote = hostAuth.consumeRemoteStates(1);
+  assert(
+    consumedVote.qualiSkipVotes.includes('remote_client-g1'),
+    'UDP 선도착 시 신뢰 채널 퀄리 스킵 투표(이전 seq)가 유실됨'
+  );
+
+  // 레이스 중 빠른 재연결 후 게스트 시퀀스가 1부터 다시 시작할 때 즉시 수락되어야 함
+  hostAuth.handleGuestHello('peer-g1-reconn', {
+    clientId: 'client-g1',
+    fullName: 'Guest One',
+    shortCode: 'GST',
+    teamId: teamsData.teams[1].id,
+    driverIndex: 0,
+    startCompound: 'soft',
+    ready: true,
+  });
+  hostAuth.handleGuestState('peer-g1-reconn', makeGuestState(1, 321.5, false));
+  const consumedReconn = hostAuth.consumeRemoteStates(1);
+  assert(
+    reconnectedId === 'remote_client-g1' &&
+      consumedReconn.states.get('remote_client-g1')?.packet.seq === 1 &&
+      consumedReconn.states.get('remote_client-g1')?.packet.x === 321.5,
+    '레이스 중 게스트 재연결 시 seq 초기화 및 즉시 상태 수락 실패'
+  );
+  hostAuth.dispose(false);
+
+  // 3) 게스트 applyGuestPoseSnapshot() vx/vz/lateralOffset 복원 및 고속 근접 스침 안정성 검증
+  const guestSess = new RaceSessionManager(imolaSpline, teamsData.teams);
+  guestSess.startMultiplayerRace(
+    {
+      ...startPacket,
+      settings: { ...startPacket.settings, enableQualifying: false },
+    },
+    'remote_client-g1',
+    true
+  );
+  const baseRacersMeta = guestSess.racers.map((r) => ({
+    id: r.id,
+    position: r.position,
+    lap: 1,
+    tireLife: 1,
+    tireCompound: r.physics.state.tireCompound,
+  }));
+  const raceMeta: RaceMetaSnapshot = {
+    seq: 1,
+    startId: startPacket.startId,
+    sessionSeq: 2,
+    phase: 'RACING',
+    qualiRound: 1,
+    qualiMode: 'TIMED',
+    qualiTimeRemainingSec: 0,
+    qualiTotalDurationSec: 0,
+    trackEvolution01: 0,
+    carsOnTrackCount: 22,
+    qualiSkipRequired: 2,
+    playerCanAdvanceQuali: false,
+    lightsCount: 0,
+    raceElapsedSec: 10,
+    sectorYellowFlags: [false, false, false],
+    weather: guestSess.consumeSnapshot().weather,
+    racers: baseRacersMeta,
+  };
+  guestSess.applyGuestRaceMeta(raceMeta);
+
+  const sampleIdx = Math.floor((600 / imolaSpline.totalLength) * imolaSpline.samples.length);
+  const aheadSample = imolaSpline.samples[sampleIdx];
+  const aheadYaw = Math.atan2(aheadSample.tangent.x, aheadSample.tangent.z);
+  const targetLat = 1.6;
+  const aheadX = aheadSample.position.x + aheadSample.right.x * targetLat;
+  const aheadZ = aheadSample.position.z + aheadSample.right.z * targetLat;
+
+  const slotCars: DecodedCarPose[] = guestSess.getRacersInNetSlotOrder().map((r) => {
+    const st = r.physics.state;
+    if (r.id === 'player') {
+      return {
+        x: aheadX,
+        y: aheadSample.position.y,
+        z: aheadZ,
+        yaw: aheadYaw,
+        pitch: 0,
+        roll: 0,
+        bounceY: 0,
+        steerAngle: 0,
+        wheelSpinAngle: 0,
+        speedMps: 80,
+        rpm: 11500,
+        trackProgressT: 600 / imolaSpline.totalLength,
+        gear: 7,
+        drsActive: false,
+        retired: false,
+        finished: false,
+        throttle: 1,
+        brake: 0,
+        frontWingDamage: 0,
+        tireCompound: 'medium',
+      };
+    }
+    return {
+      x: st.x,
+      y: st.y,
+      z: st.z,
+      yaw: st.yaw,
+      pitch: st.pitch,
+      roll: st.roll,
+      bounceY: st.bounceY,
+      steerAngle: st.steerAngle,
+      wheelSpinAngle: st.wheelSpinAngle,
+      speedMps: st.speedMps,
+      rpm: st.rpm,
+      trackProgressT: st.trackProgressT,
+      gear: st.gear,
+      drsActive: st.drsActive,
+      retired: st.retired,
+      finished: st.finished,
+      throttle: st.throttle,
+      brake: st.brake,
+      frontWingDamage: st.frontWingDamage,
+      tireCompound: st.tireCompound,
+    };
+  });
+  guestSess.applyGuestPoseSnapshot(slotCars);
+  const hostCarOnGuest = guestSess.racers.find((r) => r.id === 'player')!;
+  assert(
+    Math.abs(hostCarOnGuest.physics.state.vx - Math.sin(aheadYaw) * 80) < 0.1 &&
+      Math.abs(hostCarOnGuest.physics.state.vz - Math.cos(aheadYaw) * 80) < 0.1 &&
+      Math.abs(hostCarOnGuest.physics.state.lateralOffset - targetLat) < 0.25,
+    `게스트 포즈 반영 후 vx/vz/latOff 복원 실패: vx=${hostCarOnGuest.physics.state.vx.toFixed(2)}, lat=${hostCarOnGuest.physics.state.lateralOffset.toFixed(2)}`
+  );
+
+  // 게스트가 시속 288km/h(81 m/s)로 80 m/s 앞차와 살짝 접촉해도 정지 물체 충돌처럼 리타이어되지 않아야 함
+  guestSess.player.physics.placeAtTrackS(595.4, targetLat, 81, 595.4);
+  for (let i = 0; i < 3; i++) {
+    guestSess.stepGuestLocalSimulation(dt, makeNeutralInput({ throttle: 1 }));
+  }
+  assert(
+    !guestSess.player.physics.state.retired && guestSess.player.physics.state.frontWingDamage < 0.08,
+    `게스트 고속 근접 접촉 시 과다 파손/DNF 발생: retired=${guestSess.player.physics.state.retired}, dmg=${guestSess.player.physics.state.frontWingDamage.toFixed(3)}`
+  );
+
+  // 4) 게스트 퀄리파잉 주행 중 호스트 ESC 재시작(sessionSeq 증가, 동일 qualiRound) 시 개러지 리셋 검증
+  const qualiGuestSess = new RaceSessionManager(imolaSpline, teamsData.teams);
+  qualiGuestSess.startMultiplayerRace(startPacket, 'remote_client-g1', true);
+  assert(
+    qualiGuestSess.launchPlayerFromGarage() &&
+      qualiGuestSess.consumeSnapshot().qualiState.subPhase === 'PIT_OUT',
+    '게스트 퀄리파잉 개러지 출차 실패'
+  );
+  const qualiRestartMeta: RaceMetaSnapshot = {
+    ...raceMeta,
+    sessionSeq: qualiGuestSess.getNetSessionSeq() + 1,
+    phase: 'QUALIFYING',
+    qualiRound: 1,
+    qualiMode: 'TIMED',
+    qualiTimeRemainingSec: 300,
+    qualiTotalDurationSec: 300,
+    carsOnTrackCount: 0,
+  };
+  qualiGuestSess.applyGuestRaceMeta(qualiRestartMeta);
+  assert(
+    qualiGuestSess.consumeSnapshot().qualiState.subPhase === 'GARAGE' &&
+      qualiGuestSess.getNetSessionSeq() === qualiRestartMeta.sessionSeq,
+    `호스트 퀄리 재시작 메타 수신 후 게스트 개러지 리셋 실패: sub=${qualiGuestSess.consumeSnapshot().qualiState.subPhase}`
+  );
+
+  // 5) GuestInterpolator(50) 저지연 하한 적용 검증 (60ms에 클램프되지 않고 ~50ms 지점으로 보간)
+  const lowDelayInterp = new GuestInterpolator(50);
+  lowDelayInterp.setTrack(imolaSpline);
+  const mkPose = (x: number): DecodedCarPose => ({ ...samplePose, x });
+  lowDelayInterp.pushSnapshot({ seq: 1, serverTimeMs: 0, cars: [mkPose(0)] }, 0);
+  lowDelayInterp.pushSnapshot({ seq: 2, serverTimeMs: 100, cars: [mkPose(10)] }, 100);
+  const sampledLowDelay = lowDelayInterp.sample(110, dt);
+  assert(
+    sampledLowDelay !== null && sampledLowDelay[0].x > 5.5 && sampledLowDelay[0].x < 6.5,
+    `GuestInterpolator(50) 저지연 보간 범위 이상: x=${sampledLowDelay?.[0].x.toFixed(2)}`
+  );
+});
+
 if (failed > 0) {
   console.error(`\n총 ${failed}개 테스트 스위트 실패`);
   process.exitCode = 1;
 } else {
-  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (21/21 PASS)');
+  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (22/22 PASS)');
 }

@@ -109,8 +109,8 @@ export class GuestInterpolator {
   private dynamicDelayMs: number;
 
   constructor(baseDelayMs = 75) {
-    this.minDelayMs = Math.max(60, baseDelayMs);
-    this.maxDelayMs = Math.max(155, this.minDelayMs + 80);
+    this.minDelayMs = Math.max(40, baseDelayMs);
+    this.maxDelayMs = Math.max(130, this.minDelayMs + 80);
     this.dynamicDelayMs = this.minDelayMs;
   }
 

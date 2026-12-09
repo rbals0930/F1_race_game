@@ -314,12 +314,20 @@ export function encodePoseSnapshot(
 
 /** 수신한 Float32Array/ArrayBuffer 바이너리 포즈 스냅샷을 차량 포즈 배열로 복원한다. */
 export function decodePoseSnapshot(raw: ArrayBuffer | ArrayBufferView): DecodedPoseSnapshot | null {
-  const buf =
-    raw instanceof Float32Array
-      ? raw
-      : ArrayBuffer.isView(raw)
-        ? new Float32Array(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / 4))
-        : new Float32Array(raw);
+  let buf: Float32Array;
+  if (raw instanceof Float32Array) {
+    buf = raw;
+  } else if (ArrayBuffer.isView(raw)) {
+    if (raw.byteOffset % 4 === 0) {
+      buf = new Float32Array(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / 4));
+    } else {
+      // 4바이트 비정렬 뷰가 전달될 경우 정렬된 복사본을 생성해 RangeError 방지
+      const aligned = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+      buf = new Float32Array(aligned, 0, Math.floor(aligned.byteLength / 4));
+    }
+  } else {
+    buf = new Float32Array(raw, 0, Math.floor(raw.byteLength / 4));
+  }
 
   if (buf.length < POSE_HEADER_FLOATS) return null;
   const seq = buf[0];

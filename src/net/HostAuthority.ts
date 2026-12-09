@@ -125,9 +125,12 @@ export class HostAuthority {
     };
 
     // 3초마다 연결된 게스트들의 RTT(핑)를 측정해 대기실에 반영한다.
-    this.pingTimer = window.setInterval(() => {
-      void this.refreshPings();
-    }, 3000);
+    this.pingTimer =
+      typeof window !== 'undefined'
+        ? window.setInterval(() => {
+            void this.refreshPings();
+          }, 3000)
+        : null;
   }
 
   public getLobbyState(): RoomLobbyState {
@@ -263,9 +266,10 @@ export class HostAuthority {
           participant.peerId = peerId;
         }
         this.disconnectedSinceMs.delete(clientId);
-        if (this.convertedToAiClients.delete(clientId)) {
-          this.onGuestReconnectedInRace(clientId, existingRacerId);
-        }
+        // 재연결 시 게스트 로컬 시퀀스가 0부터 다시 시작하므로 이전 시퀀스 버퍼를 초기화한다.
+        this.guestStates.delete(clientId);
+        this.convertedToAiClients.delete(clientId);
+        this.onGuestReconnectedInRace(clientId, existingRacerId);
         this.client.sendLobbyState(this.lobbyState, peerId);
         if (this.lastStartPacket) {
           const updatedAssigns = this.lastStartPacket.assignments.map((a) =>
@@ -377,6 +381,11 @@ export class HostAuthority {
 
     const prev = this.guestStates.get(clientId);
     if (prev && packet.seq < prev.packet.seq) {
+      // UDP 상태 패킷이 먼저 도착해 신뢰 채널 퀄리 스킵 투표 패킷(이전 seq)이 늦게 온 경우 투표를 보존한다.
+      if (packet.qualiSkipVoteToggle) {
+        prev.pendingQualiSkipVote = true;
+        this.metaAccumSec = 999;
+      }
       return;
     }
     this.guestStates.set(clientId, {
@@ -700,10 +709,10 @@ export class HostAuthority {
 
   /** 방장이 방을 닫을 때 모든 게스트에게 알리고 타이머를 정리한다. */
   public dispose(notifyGuests = true): void {
-    if (this.pingTimer !== null) {
+    if (this.pingTimer !== null && typeof window !== 'undefined') {
       window.clearInterval(this.pingTimer);
-      this.pingTimer = null;
     }
+    this.pingTimer = null;
     if (notifyGuests) {
       this.client.sendRaceEvent({
         type: 'host_closing',

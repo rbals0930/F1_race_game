@@ -708,13 +708,18 @@ async function bootstrap(): Promise<void> {
 
   const leaveMultiplayerRoom = async (notifyHostClose = true): Promise<void> => {
     stopGuestHelloRetry();
+    const hadHostWithRoom = Boolean(hostAuthority && notifyHostClose && roomClient);
     if (hostAuthority) {
       hostAuthority.dispose(notifyHostClose);
       hostAuthority = null;
     }
-    if (roomClient) {
-      const clientToClose = roomClient;
-      roomClient = null;
+    const clientToClose = roomClient;
+    roomClient = null;
+    if (clientToClose) {
+      if (hadHostWithRoom) {
+        // 방 종료 알림(host_closing)이 WebRTC 채널을 통해 게스트에게 전송될 여유 확보
+        await new Promise((resolve) => window.setTimeout(resolve, 80));
+      }
       await clientToClose.leave();
     }
     netRole = 'solo';
@@ -1584,7 +1589,9 @@ async function bootstrap(): Promise<void> {
       viewportTooSmall = tooSmall;
       if (lobbyController.getScreenMode() === 'race') {
         const blockingModal =
-          raceManager.phase === 'QUALI_RESULTS' || raceManager.phase === 'RACE_RESULTS';
+          raceManager.phase === 'QUALI_RESULTS' ||
+          raceManager.phase === 'PODIUM' ||
+          raceManager.phase === 'RACE_RESULTS';
         const shouldPause = tooSmall || hud.isAnyMenuOpen() || blockingModal;
         inputManager.resetState();
         inputManager.setInputPaused(shouldPause);

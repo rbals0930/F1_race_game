@@ -231,13 +231,18 @@ export class RoomClient {
         }
         if (!bytes || bytes.length < 2) return;
         const tag = bytes[0];
-        const body = bytes.subarray(1);
         if (tag === 0x01) {
-          const decoded = decodePoseSnapshot(body);
-          if (decoded) {
-            this.handlers.onPoseSnapshot?.(decoded, peerId);
+          if (bytes.length < 4) return;
+          try {
+            const decoded = decodePoseSnapshot(bytes.subarray(4));
+            if (decoded) {
+              this.handlers.onPoseSnapshot?.(decoded, peerId);
+            }
+          } catch {
+            // 비신뢰 포즈 패킷 손상 무시
           }
         } else if (tag === 0x02) {
+          const body = bytes.subarray(1);
           try {
             const parsed = JSON.parse(this.textDecoder.decode(body));
             if (parsed && typeof parsed === 'object') {
@@ -364,9 +369,10 @@ export class RoomClient {
       if (udp && udp.readyState === 'open') {
         if (udp.bufferedAmount <= 32768) {
           if (!udpPacket) {
-            udpPacket = new Uint8Array(new ArrayBuffer(1 + bytes.length));
+            // Float32Array 4바이트 정렬 유지를 위해 4바이트 헤더([0x01, 0, 0, 0]) 사용
+            udpPacket = new Uint8Array(new ArrayBuffer(4 + bytes.length));
             udpPacket[0] = 0x01;
-            udpPacket.set(bytes, 1);
+            udpPacket.set(bytes, 4);
           }
           try {
             udp.send(udpPacket);

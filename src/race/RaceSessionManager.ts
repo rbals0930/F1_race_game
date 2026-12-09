@@ -1904,6 +1904,9 @@ export class RaceSessionManager {
   public restoreRemotePlayerFromAi(racerId: string): void {
     const r = this.racers.find((item) => item.id === racerId);
     if (!r || r.isPlayer) return;
+    // 빠른 재연결(유예 시간 내)에서도 게스트 시퀀스·보간기 상태를 초기화해 seq=1 패킷을 즉시 수용한다.
+    this.remoteInterpolators.delete(r.id);
+    this.lastAppliedRemoteSeq.delete(r.id);
     if (!r.isRemotePlayer) {
       r.isRemotePlayer = true;
       r.ai = null;
@@ -1947,11 +1950,16 @@ export class RaceSessionManager {
       st.wheelSpinAngle = c.wheelSpinAngle;
       st.speedMps = c.speedMps;
       st.forwardSpeed = c.speedMps;
+      // 게스트 로컬 충돌 판정·슬립스트림 계산이 타 차량 정지 상태로 오판하지 않도록 속도·횡위치 복원
+      st.vx = Math.sin(c.yaw) * c.speedMps;
+      st.vz = Math.cos(c.yaw) * c.speedMps;
       st.rpm = c.rpm;
       st.trackProgressT = c.trackProgressT;
       if (sampleCount > 0) {
         const normT = (((c.trackProgressT % 1) + 1) % 1);
         st.splineIndex = Math.floor(normT * sampleCount) % sampleCount;
+        const smp = this.track.samples[st.splineIndex];
+        st.lateralOffset = (c.x - smp.position.x) * smp.right.x + (c.z - smp.position.z) * smp.right.z;
       }
       st.gear = c.gear;
       st.drsActive = c.drsActive;
@@ -2032,6 +2040,7 @@ export class RaceSessionManager {
     }
     const prevPhase = this.phase;
     const prevSessionSeq = this.appliedGuestSessionSeq;
+    const prevQualiRound = this.qualiRound;
     const sessionChanged = meta.sessionSeq !== this.appliedGuestSessionSeq;
 
     this.qualiRound = meta.qualiRound;
@@ -2121,16 +2130,25 @@ export class RaceSessionManager {
     if (sessionChanged) {
       this.appliedGuestSessionSeq = meta.sessionSeq;
       if (meta.phase === 'QUALIFYING') {
-        // 같은 퀄리파잉 라운드를 이미 주행/출차 중이면 초기 메타 재수신 시 개러지로 되돌리지 않음
+        // 같은 퀄리파잉 라운드를 이미 주행/출차 중이면 초기 메타 재수신 시 개러지로 되돌리지 않되,
+        // 호스트 ESC 재시작 등으로 sessionSeq가 증가했거나 라운드가 바뀌었으면 새로 초기화한다.
         const sameRoundAlreadyActive =
           prevPhase === 'QUALIFYING' &&
-          meta.qualiRound === this.qualiRound &&
-          (this.qualiState.subPhase !== 'GARAGE' || prevSessionSeq === meta.sessionSeq);
+          meta.qualiRound === prevQualiRound &&
+          meta.sessionSeq <= prevSessionSeq &&
+          this.qualiState.subPhase !== 'GARAGE';
         const shouldInitQuali =
           !sameRoundAlreadyActive &&
-          (prevPhase !== 'QUALIFYING' || prevSessionSeq !== -1 || meta.sessionSeq > prevSessionSeq);
+          (prevPhase !== 'QUALIFYING' ||
+            prevSessionSeq === -1 ||
+            meta.sessionSeq > prevSessionSeq ||
+            meta.qualiRound !== prevQualiRound);
         if (shouldInitQuali) {
           this.startQualifyingRound();
+          this.qualiState.timeRemainingSec = meta.qualiTimeRemainingSec;
+          this.qualiState.totalDurationSec = meta.qualiTotalDurationSec;
+          this.qualiState.trackEvolution01 = meta.trackEvolution01;
+          this.qualiState.carsOnTrackCount = meta.carsOnTrackCount;
         }
         this.netSessionSeq = meta.sessionSeq;
       } else if (meta.phase === 'GRID_LIGHTS') {
@@ -2839,7 +2857,8 @@ export class RaceSessionManager {
 
     let interp = this.remoteInterpolators.get(r.id);
     if (!interp) {
-      interp = new GuestInterpolator(75);
+      // 3인 이상 방에서 호스트·게스트 이중 보간 지연 누적을 줄이기 위해 호스트 측 버퍼 지연을 50ms로 완화
+      interp = new GuestInterpolator(50);
       interp.setTrack(this.track);
       this.remoteInterpolators.set(r.id, interp);
     }
