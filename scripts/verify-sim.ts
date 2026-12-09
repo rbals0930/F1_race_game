@@ -2785,14 +2785,15 @@ runSuite('멀티플레이 UDP 포즈 정렬·게스트 충돌/슬립스트림·�
 
   const aligned = new Uint8Array(4 + payloadBytes.length);
   aligned[0] = 0x01;
+  aligned[3] = 2; // v2 프로토콜 버전 바이트 포함 4바이트 정렬 헤더
   aligned.set(payloadBytes, 4);
-  const decodedAligned = decodePoseSnapshot(aligned.subarray(4));
+  const decodedAligned = aligned[3] === 2 ? decodePoseSnapshot(aligned.subarray(4)) : null;
   assert(
     decodedAligned !== null &&
       decodedAligned.seq === 42 &&
       Math.abs(decodedAligned.cars[0].speedMps - 78.5) < 1e-3 &&
       decodedAligned.cars[0].gear === 7,
-    '4바이트 정렬(offset=4) 포즈 스냅샷 디코딩 실패'
+    '4바이트 정렬(v2, offset=4) 포즈 스냅샷 디코딩 실패'
   );
 
   // 2) HostAuthority 역순 스킵 투표 보존 및 레이스 중 재연결 시 시퀀스 초기화 검증
@@ -3035,6 +3036,10 @@ runSuite('멀티플레이 UDP 포즈 정렬·게스트 충돌/슬립스트림·�
     !guestSess.player.physics.state.retired && guestSess.player.physics.state.frontWingDamage < 0.08,
     `게스트 고속 근접 접촉 시 과다 파손/DNF 발생: retired=${guestSess.player.physics.state.retired}, dmg=${guestSess.player.physics.state.frontWingDamage.toFixed(3)}`
   );
+
+  // 비정상 trackProgressT(NaN) 포즈 수신 시 예외 없이 안전 가드 처리 검증
+  const nanCars = slotCars.map((c, idx) => (idx === 0 ? { ...c, trackProgressT: Number.NaN } : c));
+  guestSess.applyGuestPoseSnapshot(nanCars);
 
   // 4) 게스트 퀄리파잉 주행 중 호스트 ESC 재시작(sessionSeq 증가, 동일 qualiRound) 시 개러지 리셋 검증
   const qualiGuestSess = new RaceSessionManager(imolaSpline, teamsData.teams);

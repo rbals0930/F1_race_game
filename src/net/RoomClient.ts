@@ -14,6 +14,13 @@ import {
 } from './Protocol';
 
 const APP_ID = 'apex-gp-f1-simcade-v1';
+const UDP_TAG_POSE = 0x01;
+const UDP_TAG_GUEST_STATE = 0x02;
+const UDP_TAG_PING = 0x03;
+const UDP_TAG_PONG = 0x04;
+const UDP_PROTO_VERSION = 2;
+const UDP_PROBE_INTERVAL_MS = 500;
+const UDP_MAX_PROBE_ATTEMPTS = 10;
 
 export interface RoomClientHandlers {
   onPeerJoin?: (peerId: string) => void;
@@ -46,9 +53,12 @@ export class RoomClient {
   private sendPoseFn: ((data: Uint8Array, target?: string | string[]) => Promise<void>) | null = null;
   private sendMetaFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
   private sendEventFn: ((data: JsonValue, target?: string) => Promise<void>) | null = null;
-  /** 피어별 비신뢰 UDP형 WebRTC DataChannel(ordered:false, maxRetransmits:0) 및 인코더 */
+  /** 피어별 비신뢰 UDP형 WebRTC DataChannel(ordered:false, maxRetransmits:0) 및 2-way 도달 검증 상태 */
   private readonly handlers: RoomClientHandlers;
   private readonly udpChannels = new Map<string, RTCDataChannel>();
+  private readonly udpChannelPc = new WeakMap<RTCDataChannel, RTCPeerConnection>();
+  private readonly udpVerifiedPeers = new Set<string>();
+  private readonly udpProbeState = new Map<string, { attempts: number; lastSentMs: number }>();
   private readonly textEncoder = new TextEncoder();
   private readonly textDecoder = new TextDecoder();
   /** 혼잡 시 오래된 포즈/상태를 버리고 최신 1프레임만 대기시키기 위한 백프레셔 상태 */
@@ -194,21 +204,50 @@ export class RoomClient {
     void this.sendStartFn(packet as unknown as JsonValue, targetPeerId).catch(() => {});
   }
 
+  /** UDP 채널로 2-way 도달 검증용 PING/PONG 프레임을 전송한다. */
+  private sendUdpProbe(ch: RTCDataChannel, tag: typeof UDP_TAG_PING | typeof UDP_TAG_PONG): void {
+    if (this.closed || ch.readyState !== 'open') return;
+    try {
+      ch.send(new Uint8Array([tag, 0, 0, UDP_PROTO_VERSION]));
+    } catch {
+      // 비신뢰 채널 미오픈/전송 실패 시 무시하고 신뢰 채널 폴백 유지
+    }
+  }
+
+  /** 아직 양방향 도달이 검증되지 않은 피어에게 주기적으로 UDP PING 프로브를 보낸다. */
+  private maybeProbeUdpPeer(peerId: string, ch: RTCDataChannel): void {
+    if (this.closed || this.udpVerifiedPeers.has(peerId) || ch.readyState !== 'open') return;
+    const now = performance.now();
+    const state = this.udpProbeState.get(peerId) ?? { attempts: 0, lastSentMs: 0 };
+    if (state.attempts >= UDP_MAX_PROBE_ATTEMPTS) return;
+    if (state.attempts > 0 && now - state.lastSentMs < UDP_PROBE_INTERVAL_MS) return;
+    state.attempts++;
+    state.lastSentMs = now;
+    this.udpProbeState.set(peerId, state);
+    this.sendUdpProbe(ch, UDP_TAG_PING);
+  }
+
   /**
    * trystero의 기본 신뢰성 DataChannel("data")과 충돌하지 않도록 Pre-Negotiated(id=77)
    * 비신뢰 UDP형 DataChannel(ordered: false, maxRetransmits: 0)을 개설한다.
+   * 단, 실제 2-way PING/PONG 검증을 통과한 피어에게만 사용한다.
    */
   private ensureUdpChannel(peerId: string): RTCDataChannel | null {
     if (this.closed || !this.room) return null;
-    const existing = this.udpChannels.get(peerId);
-    if (existing) {
-      if (existing.readyState !== 'closed' && existing.readyState !== 'closing') {
-        return existing;
-      }
-      this.udpChannels.delete(peerId);
-    }
     const peerInfo = this.room.getPeers()[peerId];
     const pc = peerInfo?.connection;
+    const existing = this.udpChannels.get(peerId);
+    if (existing) {
+      if (
+        existing.readyState !== 'closed' &&
+        existing.readyState !== 'closing' &&
+        (!pc || this.udpChannelPc.get(existing) === pc)
+      ) {
+        this.maybeProbeUdpPeer(peerId, existing);
+        return existing;
+      }
+      this.closeUdpChannel(peerId);
+    }
     if (!pc || typeof pc.createDataChannel !== 'function' || pc.connectionState === 'closed') {
       return null;
     }
@@ -220,6 +259,12 @@ export class RoomClient {
         maxRetransmits: 0,
       });
       ch.binaryType = 'arraybuffer';
+      this.udpChannelPc.set(ch, pc);
+      ch.onopen = () => {
+        if (!this.closed) {
+          this.maybeProbeUdpPeer(peerId, ch);
+        }
+      };
       ch.onmessage = (ev: MessageEvent) => {
         if (this.closed) return;
         const raw = ev.data;
@@ -231,21 +276,32 @@ export class RoomClient {
         }
         if (!bytes || bytes.length < 2) return;
         const tag = bytes[0];
-        if (tag === 0x01) {
-          if (bytes.length < 4) return;
+        if (tag === UDP_TAG_PING) {
+          if (bytes.length >= 4 && bytes[3] === UDP_PROTO_VERSION) {
+            this.sendUdpProbe(ch, UDP_TAG_PONG);
+            this.maybeProbeUdpPeer(peerId, ch);
+          }
+        } else if (tag === UDP_TAG_PONG) {
+          if (bytes.length >= 4 && bytes[3] === UDP_PROTO_VERSION) {
+            this.udpVerifiedPeers.add(peerId);
+          }
+        } else if (tag === UDP_TAG_POSE) {
+          if (bytes.length < 4 || bytes[3] !== UDP_PROTO_VERSION) return;
           try {
             const decoded = decodePoseSnapshot(bytes.subarray(4));
             if (decoded) {
+              this.udpVerifiedPeers.add(peerId);
               this.handlers.onPoseSnapshot?.(decoded, peerId);
             }
           } catch {
             // 비신뢰 포즈 패킷 손상 무시
           }
-        } else if (tag === 0x02) {
+        } else if (tag === UDP_TAG_GUEST_STATE) {
           const body = bytes.subarray(1);
           try {
             const parsed = JSON.parse(this.textDecoder.decode(body));
             if (parsed && typeof parsed === 'object') {
+              this.udpVerifiedPeers.add(peerId);
               this.handlers.onGuestState?.(parsed as GuestStatePacket, peerId);
             }
           } catch {
@@ -256,11 +312,16 @@ export class RoomClient {
       const cleanup = (): void => {
         if (this.udpChannels.get(peerId) === ch) {
           this.udpChannels.delete(peerId);
+          this.udpVerifiedPeers.delete(peerId);
+          this.udpProbeState.delete(peerId);
         }
       };
       ch.onclose = cleanup;
       ch.onerror = cleanup;
       this.udpChannels.set(peerId, ch);
+      if (ch.readyState === 'open') {
+        this.maybeProbeUdpPeer(peerId, ch);
+      }
       return ch;
     } catch {
       return null;
@@ -268,10 +329,13 @@ export class RoomClient {
   }
 
   private closeUdpChannel(peerId: string): void {
+    this.udpVerifiedPeers.delete(peerId);
+    this.udpProbeState.delete(peerId);
     const ch = this.udpChannels.get(peerId);
     if (!ch) return;
     this.udpChannels.delete(peerId);
     try {
+      ch.onopen = null;
       ch.onclose = null;
       ch.onerror = null;
       ch.onmessage = null;
@@ -298,12 +362,13 @@ export class RoomClient {
       const peerId = targetPeerId || this.getConnectedPeerIds()[0];
       if (peerId) {
         const udp = this.ensureUdpChannel(peerId);
-        if (udp && udp.readyState === 'open') {
+        // 양방향 도달이 검증된 피어만 UDP를 사용하고, 미검증 시 신뢰 채널 폴백 유지
+        if (udp && udp.readyState === 'open' && this.udpVerifiedPeers.has(peerId)) {
           if (udp.bufferedAmount <= 32768) {
             try {
               const jsonBytes = this.textEncoder.encode(JSON.stringify(packet));
               const framed = new Uint8Array(1 + jsonBytes.length);
-              framed[0] = 0x02;
+              framed[0] = UDP_TAG_GUEST_STATE;
               framed.set(jsonBytes, 1);
               udp.send(framed);
             } catch {
@@ -362,16 +427,19 @@ export class RoomClient {
     const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
     const targets = targetPeerId ? [targetPeerId] : this.getConnectedPeerIds();
     const fallbackTargets: string[] = [];
+    let udpSentCount = 0;
     let udpPacket: Uint8Array<ArrayBuffer> | null = null;
 
     for (const pid of targets) {
       const udp = this.ensureUdpChannel(pid);
-      if (udp && udp.readyState === 'open') {
+      if (udp && udp.readyState === 'open' && this.udpVerifiedPeers.has(pid)) {
+        udpSentCount++;
         if (udp.bufferedAmount <= 32768) {
           if (!udpPacket) {
-            // Float32Array 4바이트 정렬 유지를 위해 4바이트 헤더([0x01, 0, 0, 0]) 사용
+            // Float32Array 4바이트 정렬 및 프로토콜 버전 검증용 4바이트 헤더([tag, 0, 0, version])
             udpPacket = new Uint8Array(new ArrayBuffer(4 + bytes.length));
-            udpPacket[0] = 0x01;
+            udpPacket[0] = UDP_TAG_POSE;
+            udpPacket[3] = UDP_PROTO_VERSION;
             udpPacket.set(bytes, 4);
           }
           try {
@@ -385,12 +453,20 @@ export class RoomClient {
       }
     }
 
-    if (fallbackTargets.length === 0 || !this.sendPoseFn) {
+    if (!this.sendPoseFn) {
+      return;
+    }
+    if (udpSentCount > 0 && fallbackTargets.length === 0) {
       return;
     }
 
-    const fbTarget: string | string[] =
-      fallbackTargets.length === 1 ? fallbackTargets[0] : fallbackTargets;
+    // 아직 UDP 검증된 피어가 0명이면 전체 브로드캐스트(undefined)로 전송해 getPeers() 타이밍 경계 방지
+    const fbTarget: string | string[] | undefined =
+      !targetPeerId && udpSentCount === 0
+        ? undefined
+        : fallbackTargets.length === 1
+          ? fallbackTargets[0]
+          : fallbackTargets;
     if (this.poseSendInFlight) {
       if (performance.now() - this.poseSendInFlightSinceMs < 1500) {
         // 이전 포즈 전송이 아직 진행 중이면 오래된 중간 포즈는 덮어써 큐 누적을 방지
@@ -439,6 +515,8 @@ export class RoomClient {
     for (const pid of [...this.udpChannels.keys()]) {
       this.closeUdpChannel(pid);
     }
+    this.udpVerifiedPeers.clear();
+    this.udpProbeState.clear();
     for (const unsub of this.unsubscribers) {
       try {
         unsub();

@@ -1954,12 +1954,14 @@ export class RaceSessionManager {
       st.vx = Math.sin(c.yaw) * c.speedMps;
       st.vz = Math.cos(c.yaw) * c.speedMps;
       st.rpm = c.rpm;
-      st.trackProgressT = c.trackProgressT;
-      if (sampleCount > 0) {
+      st.trackProgressT = Number.isFinite(c.trackProgressT) ? c.trackProgressT : 0;
+      if (sampleCount > 0 && Number.isFinite(c.trackProgressT)) {
         const normT = (((c.trackProgressT % 1) + 1) % 1);
         st.splineIndex = Math.floor(normT * sampleCount) % sampleCount;
         const smp = this.track.samples[st.splineIndex];
-        st.lateralOffset = (c.x - smp.position.x) * smp.right.x + (c.z - smp.position.z) * smp.right.z;
+        if (smp) {
+          st.lateralOffset = (c.x - smp.position.x) * smp.right.x + (c.z - smp.position.z) * smp.right.z;
+        }
       }
       st.gear = c.gear;
       st.drsActive = c.drsActive;
