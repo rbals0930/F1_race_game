@@ -652,6 +652,8 @@ export class HostAuthority {
           ...snapshot.weather,
           rainIntensity: r3(snapshot.weather.rainIntensity),
           trackWetness: r3(snapshot.weather.trackWetness),
+          trackTempC: r2(snapshot.weather.trackTempC),
+          ambientTempC: r2(snapshot.weather.ambientTempC),
           cloudCover: r3(snapshot.weather.cloudCover),
           forecast: {
             ...snapshot.weather.forecast,

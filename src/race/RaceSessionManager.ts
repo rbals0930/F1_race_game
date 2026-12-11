@@ -9,7 +9,7 @@ import type {
   RaceMetaSnapshot,
   RaceStartPacket,
 } from '../net/Protocol';
-import { CarPhysics, type TireCompound } from '../physics/CarPhysics';
+import { CarPhysics, type MachineTroubleKind, type TireCompound } from '../physics/CarPhysics';
 import type { PodiumEntry } from '../render/PodiumCeremony';
 import { TrackSpline } from '../track/TrackSpline';
 import type { TeamDef, TeamDriverDef } from '../track/types';
@@ -698,6 +698,7 @@ export class RaceSessionManager {
   private radioMandatoryPitReminded = false;
   private radioMandatoryPitUrgent = false;
   private radioMandatoryPitDone = false;
+  private prevPlayerTroubleKind: MachineTroubleKind = 'none';
   private pitStrategy: PitStrategyState = {
     options: null,
     selectedId: null,
@@ -1007,6 +1008,7 @@ export class RaceSessionManager {
     this.radioMandatoryPitReminded = false;
     this.radioMandatoryPitUrgent = false;
     this.radioMandatoryPitDone = false;
+    this.prevPlayerTroubleKind = 'none';
     this.pitStrategy = {
       options: null,
       selectedId: null,
@@ -1478,7 +1480,11 @@ export class RaceSessionManager {
     this.playerInitialGridCum = 0;
     this.raceElapsedSec = 0;
     this.weatherPreset = weatherPreset;
-    this.weatherManager.reset(weatherPreset, Math.max(180, this.getReferenceLapSec() * 3));
+    this.weatherManager.reset(
+      weatherPreset,
+      Math.max(180, this.getReferenceLapSec() * 3),
+      this.track.definition.environmentTheme
+    );
     const initWet = this.weatherManager.getState().trackWetness;
     const initTtTire: TireCompound =
       startCompound ?? (initWet >= 0.65 ? 'wet' : initWet >= 0.22 ? 'intermediate' : 'medium');
@@ -1590,7 +1596,11 @@ export class RaceSessionManager {
       mode === 'FULL_RACE' ? WEEKEND_TIRE_ALLOCATION : QUICK_RACE_TIRE_ALLOCATION
     );
     this.weatherPreset = weatherPreset;
-    this.weatherManager.reset(weatherPreset, Math.max(150, raceLaps * this.getReferenceLapSec()));
+    this.weatherManager.reset(
+      weatherPreset,
+      Math.max(150, raceLaps * this.getReferenceLapSec()),
+      this.track.definition.environmentTheme
+    );
     this.playerBlueFlag = false;
     this.playerDnfFinishTimer = 0;
     this.lightsCount = 0;
@@ -1703,7 +1713,8 @@ export class RaceSessionManager {
     this.weatherPreset = packet.settings.weather;
     this.weatherManager.reset(
       packet.settings.weather,
-      Math.max(150, this.raceLaps * this.getReferenceLapSec())
+      Math.max(150, this.raceLaps * this.getReferenceLapSec()),
+      this.track.definition.environmentTheme
     );
     this.playerBlueFlag = false;
     this.playerDnfFinishTimer = 0;
@@ -2408,8 +2419,8 @@ export class RaceSessionManager {
       return;
     }
 
-    // 풀 레이스: 시간제(Q1 5분 / Q2 4분 / Q3 3분) 개러지 대기 + 직접 피트 출차
-    const roundDur = this.qualiRound === 1 ? 300 : this.qualiRound === 2 ? 240 : 180;
+    // 풀 레이스: 시간제(Q1 10분 / Q2 8분 / Q3 6분) 개러지 대기 + 직접 피트 출차
+    const roundDur = this.qualiRound === 1 ? 600 : this.qualiRound === 2 ? 480 : 360;
     const baseEvo = this.qualiRound === 1 ? 0.0 : this.qualiRound === 2 ? 0.45 : 0.7;
     const equipPref = this.tireInventory.equipBestAvailable(qualiTire, false) ??
       this.tireInventory.equipBestAvailable('soft', false) ??
@@ -2463,7 +2474,7 @@ export class RaceSessionManager {
           roundDur - refSec * 2.2 - 18 + (aiSlot % 5) * 2.5
         );
         const launchTimes = [run1Start];
-        if (this.qualiRound < 3 && run2Start + 28 < roundDur) {
+        if (run2Start + 28 < roundDur) {
           launchTimes.push(run2Start);
         }
         this.aiQualiStates.set(r.id, {
@@ -2489,10 +2500,10 @@ export class RaceSessionManager {
     this.sortQualiLiveStandings();
     const targetMsg =
       this.qualiRound === 1
-        ? 'Q1 개러지 대기 (5분) · 타이어를 선택하고 원하는 타이밍에 피트 출차하세요!'
+        ? 'Q1 개러지 대기 (10분) · 타이어를 선택하고 원하는 타이밍에 피트 출차하세요!'
         : this.qualiRound === 2
-          ? 'Q2 개러지 대기 (4분) · 상위 10위 이내 진출 시 Q3 진출!'
-          : 'Q3 파이널 슛아웃 (3분) · 폴 포지션에 도전하세요!';
+          ? 'Q2 개러지 대기 (8분) · 상위 10위 이내 진출 시 Q3 진출!'
+          : 'Q3 파이널 슛아웃 (6분) · 폴 포지션에 도전하세요!';
     if (this.player.qualiEliminatedRound > 0) {
       this.pushAlert(`Q${this.qualiRound} 관전 모드 · Q${this.player.qualiEliminatedRound}에서 탈락하여 개러지 대기`, 'info', 4.0);
     } else {
@@ -2638,8 +2649,10 @@ export class RaceSessionManager {
     const total = this.track.totalLength;
     this.weatherManager.reset(
       this.weatherPreset,
-      Math.max(150, this.raceLaps * this.getReferenceLapSec())
+      Math.max(150, this.raceLaps * this.getReferenceLapSec()),
+      this.track.definition.environmentTheme
     );
+    this.prevPlayerTroubleKind = 'none';
     const initWet = this.getActiveWeatherState().trackWetness;
     this.strategyWeatherBucket =
       initWet >= 0.65 ? 'wet' : initWet >= 0.22 ? 'inter' : 'dry';
@@ -2980,6 +2993,60 @@ export class RaceSessionManager {
     }
   }
 
+  /** 플레이어 머신 트러블 발생·해제 전환 시 팀 라디오 및 대처 가이드를 송출한다. */
+  private checkPlayerTroubleTransition(): void {
+    const tr = this.player.physics.state.machineTrouble;
+    if (tr.kind === this.prevPlayerTroubleKind) return;
+    this.prevPlayerTroubleKind = tr.kind;
+
+    if (tr.kind === 'none') {
+      this.pushTeamRadio('시스템 정상 복구 확인, 계속 푸시하세요!', 'info', 2.8, 3);
+      return;
+    }
+
+    if (tr.kind === 'gearbox_stuck') {
+      this.pushAlert(`GEARBOX TROUBLE · ${tr.stuckGear}단 고착 (스로틀 리프트/수동변속)`, 'warn', 4.2);
+      this.pushTeamRadio(
+        `기어박스 ${tr.stuckGear}단 싱크로 트러블! 스로틀을 잠깐 떼거나 수동 변속으로 리셋하세요!`,
+        'urgent',
+        4.5,
+        4
+      );
+    } else if (tr.kind === 'brake_fade') {
+      this.pushAlert('BRAKE OVERHEAT · 제동력 저하 (리프트 앤 코스트로 냉각)', 'warn', 4.2);
+      this.pushTeamRadio(
+        '브레이크 과열(페이드)! 제동력이 떨어졌습니다. 리프트 앤 코스트로 냉각하세요!',
+        'urgent',
+        4.5,
+        4
+      );
+    } else if (tr.kind === 'engine_overheat') {
+      this.pushAlert('PU OVERHEAT · 출력 제한 (클린 에어 주행 필요)', 'warn', 4.2);
+      this.pushTeamRadio(
+        '파워유닛 과열! 앞차 더티 에어에서 벗어나 클린 에어로 냉각하세요!',
+        'urgent',
+        4.5,
+        4
+      );
+    } else if (tr.kind === 'drs_stuck_open') {
+      this.pushAlert('DRS STUCK OPEN · 코너 리어 그립 급감 주의 (강제 제동 복구)', 'warn', 4.2);
+      this.pushTeamRadio(
+        'DRS 플랩 개방 고착! 코너 리어 그립 급감 주의 — 강하게 제동해 복구 시도!',
+        'urgent',
+        4.5,
+        4
+      );
+    } else if (tr.kind === 'drs_stuck_closed') {
+      this.pushAlert('DRS FAULT · DRS 일시 작동 불량', 'warn', 3.4);
+      this.pushTeamRadio(
+        'DRS 플랩 일시 작동 불량! 시스템 재가동 중입니다.',
+        'warn',
+        3.8,
+        3
+      );
+    }
+  }
+
   /** 공용(호스트·솔로·게스트): 그리드 신호등 대기 중 본인 차량 스텝 및 점프 스타트 판정을 수행한다. */
   private stepPlayerGridLights(dt: number, playerInput: ControlInput, remainingToGo: number): void {
     this.player.physics.step(dt, playerInput, {
@@ -3082,6 +3149,7 @@ export class RaceSessionManager {
 
     const activeWeather = this.getActiveWeatherState();
     const wetness = activeWeather.trackWetness;
+    const trackTempC = activeWeather.trackTempC;
 
     if (this.phase === 'QUALIFYING') {
       if (this.qualiState.mode === 'ONESHOT') {
@@ -3111,6 +3179,7 @@ export class RaceSessionManager {
               enableTireWear: false,
               enableDamage: false,
               trackWetness: wetness,
+              trackTempC,
             }
           );
           return;
@@ -3125,6 +3194,8 @@ export class RaceSessionManager {
           enableDamage: false,
           drivingAssist: this.drivingAssist,
           trackWetness: wetness,
+          trackTempC,
+          enableThermalModel: true,
         });
         if (ev?.type === 'corner_cut_penalty') {
           this.applyRacerSlowdown(this.player.id, 1.5, 44.4);
@@ -3172,7 +3243,7 @@ export class RaceSessionManager {
         this.player.qualiInPitExit = false;
         this.placeRacerInGarage(this.player);
       } else {
-        this.stepPlayerTimedQuali(dt, playerInput, wetness);
+        this.stepPlayerTimedQuali(dt, playerInput, wetness, trackTempC);
       }
       if (
         !this.ghostMode &&
@@ -3314,8 +3385,12 @@ export class RaceSessionManager {
           raceElapsedSec: this.raceElapsedSec,
           drivingAssist: !st.finished ? this.drivingAssist : 'off',
           trackWetness: wetness,
+          trackTempC,
+          enableThermalModel: !st.finished,
+          enableMachineTrouble: !st.finished && !st.retired,
           allowPitEntryLane: pitStopsEnabled && !st.finished,
         });
+        this.checkPlayerTroubleTransition();
 
         if (
           pitStopsEnabled &&
@@ -3451,11 +3526,13 @@ export class RaceSessionManager {
 
     if (this.mode === 'TIME_TRIAL') {
       this.weatherManager.step(dt, false);
-      const ttWetness = this.weatherManager.getState().trackWetness;
+      const ttWeather = this.weatherManager.getState();
+      const ttWetness = ttWeather.trackWetness;
       const ev = this.player.physics.step(dt, playerInput, {
         invalidateOnOffTrack: true,
         drivingAssist: this.drivingAssist,
         trackWetness: ttWetness,
+        trackTempC: ttWeather.trackTempC,
       });
       if (ev?.type === 'lap_invalidated') {
         const msg =
@@ -3506,7 +3583,9 @@ export class RaceSessionManager {
     if (this.phase === 'QUALIFYING') {
       if (this.isMultiplayerSession && this.qualiState.mode === 'ONESHOT') {
         this.weatherManager.step(dt, false);
-        const qWetness = this.weatherManager.getState().trackWetness;
+        const qWeather = this.weatherManager.getState();
+        const qWetness = qWeather.trackWetness;
+        const qTrackTempC = qWeather.trackTempC;
         const participants = this.racers.filter(
           (r) => (r.isPlayer || r.isRemotePlayer) && r.qualiEliminatedRound === 0
         );
@@ -3537,6 +3616,7 @@ export class RaceSessionManager {
                 enableTireWear: false,
                 enableDamage: false,
                 trackWetness: qWetness,
+                trackTempC: qTrackTempC,
               }
             );
             continue;
@@ -3550,6 +3630,8 @@ export class RaceSessionManager {
             enableDamage: false,
             drivingAssist: this.drivingAssist,
             trackWetness: qWetness,
+            trackTempC: qTrackTempC,
+            enableThermalModel: true,
           });
           if (ev?.type === 'corner_cut_penalty') {
             this.applyRacerSlowdown(r.id, 1.5, 44.4);
@@ -3594,7 +3676,8 @@ export class RaceSessionManager {
         return;
       }
       this.weatherManager.step(dt, false);
-      const qWetness = this.weatherManager.getState().trackWetness;
+      const qWeather = this.weatherManager.getState();
+      const qWetness = qWeather.trackWetness;
       const playerSlowRem = this.racerSlowdownTimers.get(this.player.id) ?? 0;
       const ev = this.player.physics.step(dt, playerInput, {
         trackLimitsEnabled: true,
@@ -3605,6 +3688,8 @@ export class RaceSessionManager {
         enableDamage: false,
         drivingAssist: this.drivingAssist,
         trackWetness: qWetness,
+        trackTempC: qWeather.trackTempC,
+        enableThermalModel: true,
       });
       if (ev?.type === 'corner_cut_penalty') {
         this.applyRacerSlowdown(this.player.id, 1.5, 44.4);
@@ -3716,7 +3801,9 @@ export class RaceSessionManager {
     if (!isPostRaceSpectate) {
       this.handleWeatherEvents(weatherEvents);
     }
-    const currentWetness = this.weatherManager.getState().trackWetness;
+    const curWeather = this.weatherManager.getState();
+    const currentWetness = curWeather.trackWetness;
+    const currentTrackTempC = curWeather.trackTempC;
 
     // 1. 스타트 유예 이후 섹터별 옐로우 플래그 및 DNF 마샬 철수 타이머 갱신
     this.updateRetiredClearTimers(dt);
@@ -4084,8 +4171,14 @@ export class RaceSessionManager {
         raceElapsedSec: this.raceElapsedSec,
         drivingAssist: r.isPlayer && !st.finished ? this.drivingAssist : 'off',
         trackWetness: currentWetness,
+        trackTempC: currentTrackTempC,
+        enableThermalModel: !st.finished,
+        enableMachineTrouble: r.isPlayer && !st.finished && !st.retired,
         allowPitEntryLane: pitStopsEnabled && !st.finished,
       });
+      if (r.isPlayer) {
+        this.checkPlayerTroubleTransition();
+      }
 
       if (
         r.isPlayer &&
@@ -5118,7 +5211,9 @@ export class RaceSessionManager {
       if (subSteps === 1) {
         this.handleWeatherEvents(weatherEvents);
       }
-      const qWet = this.weatherManager.getState().trackWetness;
+      const qWeatherState = this.weatherManager.getState();
+      const qWet = qWeatherState.trackWetness;
+      const qTrackTempC = qWeatherState.trackTempC;
 
       // 트랙 진화(러버링 인) 갱신
       const baseEvo = this.qualiRound === 1 ? 0.0 : this.qualiRound === 2 ? 0.45 : 0.7;
@@ -5329,6 +5424,8 @@ export class RaceSessionManager {
             tireWearScale: 1.0,
             enableDamage: !this.ghostMode,
             trackWetness: qWet,
+            trackTempC: qTrackTempC,
+            enableThermalModel: true,
             trackEvolutionGripBonus: this.qualiState.trackEvolution01 * 0.018,
           });
           const curS = r.physics.state.trackProgressT * total;
@@ -5517,7 +5614,7 @@ export class RaceSessionManager {
       this.qualiState.carsOnTrackCount = onTrackCount;
 
       // 2) 호스트/솔로 본인 차량 시간제 퀄리파잉 상태 머신 처리
-      if (this.stepPlayerTimedQuali(subDt, playerInput, qWet)) {
+      if (this.stepPlayerTimedQuali(subDt, playerInput, qWet, qTrackTempC)) {
         return;
       }
 
@@ -5581,7 +5678,12 @@ export class RaceSessionManager {
   }
 
   /** 공용(솔로·호스트·게스트): 본인 차량의 시간제 퀄리파잉 개러지/피트출차/온트랙/피트복귀 상태를 진행한다. */
-  private stepPlayerTimedQuali(subDt: number, playerInput: ControlInput, qWet: number): boolean {
+  private stepPlayerTimedQuali(
+    subDt: number,
+    playerInput: ControlInput,
+    qWet: number,
+    qTrackTempC = 34
+  ): boolean {
     const total = this.track.totalLength;
     const pitSign = this.track.getPitSideSign();
     const FAST_LANE_EXTRA = 5.8;
@@ -5905,6 +6007,8 @@ export class RaceSessionManager {
       enableDamage: !this.ghostMode,
       drivingAssist: this.drivingAssist,
       trackWetness: qWet,
+      trackTempC: qTrackTempC,
+      enableThermalModel: true,
       allowPitEntryLane: true,
       trackEvolutionGripBonus: this.qualiState.trackEvolution01 * 0.018,
     });

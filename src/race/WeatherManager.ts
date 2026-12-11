@@ -1,3 +1,5 @@
+import type { TrackEnvironmentTheme } from '../track/types';
+
 /** 로비에서 선택 가능한 날씨 프리셋 */
 export type WeatherPreset = 'dry' | 'wet' | 'dynamic';
 
@@ -45,6 +47,8 @@ export interface WeatherState {
   rainIntensity: number; // 0.0 ~ 1.0
   cloudCover: number; // 0.0 ~ 1.0
   trackWetness: number; // 0.0 ~ 1.0
+  trackTempC: number; // 노면 온도 (°C)
+  ambientTempC: number; // 대기 온도 (°C)
   drsDisabledByWeather: boolean;
   forecast: WeatherForecast;
 }
@@ -88,6 +92,14 @@ const CONDITION_RANK: Record<WeatherCondition, number> = {
   HEAVY_RAIN: 3,
 };
 
+/** 서킷 테마별 기본 건조 주간(라스베이거스는 야간) 대기·트랙 온도 */
+const THEME_BASE_TEMPS: Record<TrackEnvironmentTheme, { ambient: number; track: number }> = {
+  imola: { ambient: 25, track: 39 },
+  spa: { ambient: 20, track: 31 },
+  redbullring: { ambient: 23, track: 36 },
+  lasvegas: { ambient: 16, track: 21 },
+};
+
 function isRainCondition(c: WeatherCondition): boolean {
   return c === 'LIGHT_RAIN' || c === 'HEAVY_RAIN';
 }
@@ -103,6 +115,9 @@ export class WeatherManager {
   private cloudCover = 0;
   private trackWetness = 0;
   private drsDisabledByWeather = false;
+  private theme: TrackEnvironmentTheme = 'imola';
+  private ambientTempC = 25;
+  private trackTempC = 39;
 
   private elapsedSec = 0;
   private wetnessScale = 1.0;
@@ -113,9 +128,16 @@ export class WeatherManager {
     this.reset('dry', 420);
   }
 
-  /** 프리셋과 예상 레이스 시간에 맞춰 기상 타임라인과 초기 노면 상태를 구성한다. */
-  public reset(preset: WeatherPreset, estRaceDurationSec = 420): void {
+  /** 프리셋과 예상 레이스 시간에 맞춰 기상 타임라인과 초기 노면·온도 상태를 구성한다. */
+  public reset(
+    preset: WeatherPreset,
+    estRaceDurationSec = 420,
+    theme?: TrackEnvironmentTheme
+  ): void {
     this.preset = preset;
+    if (theme) {
+      this.theme = theme;
+    }
     this.elapsedSec = 0;
     this.activeSegmentIdx = 0;
 
@@ -130,6 +152,7 @@ export class WeatherManager {
       this.cloudCover = 0;
       this.trackWetness = 0;
       this.drsDisabledByWeather = false;
+      this.syncTempsImmediately(false);
       return;
     }
 
@@ -148,6 +171,7 @@ export class WeatherManager {
       this.cloudCover = 0.92;
       this.trackWetness = 0.72;
       this.drsDisabledByWeather = true;
+      this.syncTempsImmediately(false);
       return;
     }
 
@@ -205,6 +229,40 @@ export class WeatherManager {
     }
 
     this.drsDisabledByWeather = this.trackWetness >= WEATHER_DRS_DISABLE_WETNESS;
+    this.syncTempsImmediately(false);
+  }
+
+  /** 현재 서킷 테마, 운량, 강우, 젖음도 및 주행 열기를 바탕으로 목표 대기·노면 온도를 계산한다. */
+  private computeTargetTemps(hasTraffic: boolean): { ambient: number; track: number } {
+    const base = THEME_BASE_TEMPS[this.theme] ?? THEME_BASE_TEMPS.imola;
+    const drift = Math.sin(this.elapsedSec * 0.008) * 1.4;
+    const targetAmbient = Math.max(
+      10,
+      Math.min(
+        38,
+        base.ambient - this.cloudCover * 3.5 - this.rainIntensity * 3.5 + drift * 0.6
+      )
+    );
+    const targetTrack = Math.max(
+      12,
+      Math.min(
+        52,
+        base.track -
+          this.cloudCover * 6.5 -
+          this.trackWetness * 10.5 -
+          this.rainIntensity * 3.0 +
+          (hasTraffic ? 1.2 : 0) +
+          drift
+      )
+    );
+    return { ambient: targetAmbient, track: targetTrack };
+  }
+
+  /** 초기화 및 수동 테스트 시 목표 온도로 즉시 동기화한다. */
+  private syncTempsImmediately(hasTraffic: boolean): void {
+    const t = this.computeTargetTemps(hasTraffic);
+    this.ambientTempC = t.ambient;
+    this.trackTempC = t.track;
   }
 
   /** 고정 타임스텝마다 기상 상태, 노면 젖음도, 예보 및 상태 전환 이벤트를 갱신한다. */
@@ -315,6 +373,11 @@ export class WeatherManager {
       events.push({ type: nextDrsDisabled ? 'drs_disabled' : 'drs_enabled' });
     }
 
+    // 6. 기상·젖음도·주행 차량 열기에 따른 대기 및 노면 온도 연속 변동
+    const targetTemps = this.computeTargetTemps(activeTraffic);
+    this.ambientTempC += (targetTemps.ambient - this.ambientTempC) * Math.min(1, dt * 0.03);
+    this.trackTempC += (targetTemps.track - this.trackTempC) * Math.min(1, dt * 0.06);
+
     return events;
   }
 
@@ -336,6 +399,7 @@ export class WeatherManager {
     this.drsDisabledByWeather = this.trackWetness >= WEATHER_DRS_DISABLE_WETNESS;
     this.segments = [{ endSec: Infinity, condition, forecastEmitted: false }];
     this.activeSegmentIdx = 0;
+    this.syncTempsImmediately(false);
 
     if (!isRainCondition(prevCondition) && isRainCondition(condition)) {
       events.push({ type: 'rain_started' });
@@ -563,6 +627,8 @@ export class WeatherManager {
       rainIntensity: this.rainIntensity,
       cloudCover: this.cloudCover,
       trackWetness: this.trackWetness,
+      trackTempC: this.trackTempC,
+      ambientTempC: this.ambientTempC,
       drsDisabledByWeather: this.drsDisabledByWeather,
       forecast: {
         nextCondition,

@@ -34,6 +34,7 @@ import {
 import type { NetRole, RestartVoteState } from '../net/Protocol';
 import {
   TIRE_COMPOUND_SPECS,
+  TIRE_TEMP_WINDOWS,
   type TireCompound,
 } from '../physics/CarPhysics';
 import type {
@@ -84,7 +85,8 @@ const WEATHER_LABELS: Record<WeatherCondition, { text: string; short: string; cl
 function formatWeatherBadge(weather: WeatherState): { label: string; cls: string } {
   const meta = WEATHER_LABELS[weather.condition];
   const wetPct = Math.round(weather.trackWetness * 100);
-  let label = `${meta.text} · ${wetPct}%`;
+  const trkTemp = Math.round(weather.trackTempC);
+  let label = `${meta.text} · ${wetPct}% · ${trkTemp}°C`;
   const outlook = weather.forecast.outlook;
   if (
     outlook &&
@@ -198,10 +200,17 @@ export class HudController {
     (n) => document.getElementById(`light-pod-${n}`)!
   );
   private readonly quickTelemetryEl = document.getElementById('hud-quick-telemetry')!;
+  private readonly ttFlEl = document.getElementById('hud-tt-fl')!;
+  private readonly ttFrEl = document.getElementById('hud-tt-fr')!;
+  private readonly ttRlEl = document.getElementById('hud-tt-rl')!;
+  private readonly ttRrEl = document.getElementById('hud-tt-rr')!;
   private readonly tireLifeEl = document.getElementById('hud-tire-life')!;
+  private readonly trackTempPillEl = document.getElementById('hud-track-temp-pill')!;
+  private readonly thermalPillEl = document.getElementById('hud-thermal-pill')!;
   private readonly wingStatusEl = document.getElementById('hud-wing-status')!;
   private readonly trackLimitsPillEl = document.getElementById('hud-track-limits-pill')!;
   private readonly penaltyPillEl = document.getElementById('hud-penalty-pill')!;
+  private readonly troublePillEl = document.getElementById('hud-trouble-pill')!;
   private readonly radarWrapEl = document.getElementById('hud-proximity-radar-wrap')!;
   private readonly radarCanvas = document.getElementById('hud-proximity-radar') as HTMLCanvasElement;
   private readonly radarCtx = this.radarCanvas.getContext('2d')!;
@@ -1637,10 +1646,67 @@ export class HudController {
       this.updateRaceControlBanner(snapshot);
     }
 
-    // Quick/Full Race Tire / Wing / Track Limits / Penalty telemetry
-    const showQuickTel = isQuick && (snapshot.phase === 'GRID_LIGHTS' || snapshot.phase === 'RACING');
+    // Quick/Full Race Tire / Thermal / Wing / Track Limits / Penalty / Trouble telemetry
+    const showQuickTel =
+      isQuick &&
+      (snapshot.phase === 'QUALIFYING' ||
+        snapshot.phase === 'GRID_LIGHTS' ||
+        snapshot.phase === 'RACING');
     this.quickTelemetryEl.classList.toggle('hidden', !showQuickTel);
     if (showQuickTel) {
+      const win = TIRE_TEMP_WINDOWS[car.tireCompound];
+      const setWheelCell = (el: HTMLElement, code: string, temp: number): void => {
+        const rounded = Math.round(temp);
+        el.textContent = `${code} ${rounded}°`;
+        const cls =
+          temp < win.minOpt
+            ? 'cold'
+            : temp <= win.maxOpt
+              ? 'opt'
+              : temp < win.overheat
+                ? 'warm'
+                : 'hot';
+        el.className = `tt-cell ${cls}`;
+      };
+      setWheelCell(this.ttFlEl, 'FL', car.wheelTemps.fl);
+      setWheelCell(this.ttFrEl, 'FR', car.wheelTemps.fr);
+      setWheelCell(this.ttRlEl, 'RL', car.wheelTemps.rl);
+      setWheelCell(this.ttRrEl, 'RR', car.wheelTemps.rr);
+
+      const trkC = Math.round(snapshot.weather.trackTempC);
+      this.trackTempPillEl.textContent = `TRK ${trkC}°C`;
+      this.trackTempPillEl.className = `qt-pill${trkC >= 42 ? ' warn' : trkC <= 20 ? ' caution' : ''}`;
+
+      const brkC = Math.round(car.brakeTempC);
+      const engC = Math.round(car.engineTempC);
+      this.thermalPillEl.textContent = `BRK ${brkC}° · PU ${engC}°`;
+      this.thermalPillEl.className = `qt-pill${
+        brkC >= 820 || engC >= 122
+          ? ' danger'
+          : brkC >= 700 || engC >= 114
+            ? ' warn'
+            : ''
+      }`;
+
+      const tr = car.machineTrouble;
+      if (tr.kind !== 'none') {
+        const rem = Math.max(0, Math.ceil(tr.remainingSec));
+        const label =
+          tr.kind === 'gearbox_stuck'
+            ? `미션 ${tr.stuckGear}단 고착 (리프트/수동변속)`
+            : tr.kind === 'brake_fade'
+              ? '브레이크 과열 (제동력 저하)'
+              : tr.kind === 'engine_overheat'
+                ? '파워유닛 과열 (출력 제한)'
+                : tr.kind === 'drs_stuck_open'
+                  ? 'DRS 개방 고착 (강제제동 복구)'
+                  : 'DRS 일시 불량';
+        this.troublePillEl.textContent = `${label} ${rem}s`;
+        this.troublePillEl.classList.remove('hidden');
+      } else {
+        this.troublePillEl.classList.add('hidden');
+      }
+
       const tirePct = Math.round(car.tireLife * 100);
       const compShort = TIRE_COMPOUND_SPECS[car.tireCompound].short;
       const baseTireText = `[${compShort}] TIRE ${tirePct}%`;

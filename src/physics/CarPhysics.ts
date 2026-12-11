@@ -51,6 +51,78 @@ const SURFACE_PRIORITY: Record<SurfaceType, number> = {
 
 export type TireCompound = 'soft' | 'medium' | 'hard' | 'intermediate' | 'wet';
 
+/** 4바퀴 개별 타이어 온도 (°C) */
+export interface WheelTemps {
+  fl: number;
+  fr: number;
+  rl: number;
+  rr: number;
+}
+
+/** 주행 중 발생 가능한 대처형 머신 트러블 종류 */
+export type MachineTroubleKind =
+  | 'none'
+  | 'gearbox_stuck'
+  | 'brake_fade'
+  | 'engine_overheat'
+  | 'drs_stuck_closed'
+  | 'drs_stuck_open';
+
+/** 차량의 현재 머신 트러블 상태 */
+export interface MachineTroubleState {
+  kind: MachineTroubleKind;
+  severity: number; // 0..1
+  remainingSec: number;
+  stuckGear: number;
+}
+
+/** 타이어 컴파운드별 적정 온도 창 및 블랭킷 출차 온도 (°C) */
+export const TIRE_TEMP_WINDOWS: Record<
+  TireCompound,
+  { minOpt: number; maxOpt: number; overheat: number; blanket: number }
+> = {
+  soft: { minOpt: 85, maxOpt: 105, overheat: 118, blanket: 72 },
+  medium: { minOpt: 90, maxOpt: 110, overheat: 122, blanket: 72 },
+  hard: { minOpt: 95, maxOpt: 115, overheat: 126, blanket: 72 },
+  intermediate: { minOpt: 55, maxOpt: 80, overheat: 96, blanket: 52 },
+  wet: { minOpt: 45, maxOpt: 70, overheat: 86, blanket: 45 },
+};
+
+/**
+ * 4바퀴 타이어 온도와 컴파운드 적정 창을 비교해
+ * 전·후륜 그립 배율과 과열 마모 배율을 계산한다.
+ */
+export function computeTireThermalFactors(
+  temps: WheelTemps,
+  compound: TireCompound
+): { frontGripMult: number; rearGripMult: number; avgGripMult: number; wearMult: number } {
+  const win = TIRE_TEMP_WINDOWS[compound];
+  const evalWheel = (t: number): { grip: number; wear: number } => {
+    if (t < win.minOpt) {
+      const coldRatio = Math.max(0, Math.min(1, (win.minOpt - t) / 45));
+      return { grip: 1 - 0.14 * coldRatio, wear: 0.92 };
+    }
+    if (t <= win.maxOpt) {
+      return { grip: 1.0, wear: 1.0 };
+    }
+    const overRatio = Math.max(
+      0,
+      Math.min(1, (t - win.maxOpt) / Math.max(10, win.overheat - win.maxOpt + 12))
+    );
+    return { grip: 1 - 0.18 * overRatio, wear: 1 + 0.55 * overRatio };
+  };
+
+  const fl = evalWheel(temps.fl);
+  const fr = evalWheel(temps.fr);
+  const rl = evalWheel(temps.rl);
+  const rr = evalWheel(temps.rr);
+  const frontGripMult = (fl.grip + fr.grip) * 0.5;
+  const rearGripMult = (rl.grip + rr.grip) * 0.5;
+  const avgGripMult = (frontGripMult + rearGripMult) * 0.5;
+  const wearMult = (fl.wear + fr.wear + rl.wear + rr.wear) * 0.25;
+  return { frontGripMult, rearGripMult, avgGripMult, wearMult };
+}
+
 export const TIRE_COMPOUND_SPECS: Record<
   TireCompound,
   { gripMult: number; wearMult: number; label: string; short: string; color: string }
@@ -243,6 +315,11 @@ export interface CarState {
   tireDirt: number; // 0..1 (그래블·잔디 이탈 시 일시 타이어 오염도)
   dirtyAir: number; // 0..1 (앞차 후류로 인한 코너 다운포스 손실 강도)
   trackWetness: number; // 0..1 (현재 노면 젖음도)
+  trackTempC: number; // 노면 온도 (°C)
+  wheelTemps: WheelTemps; // 4바퀴 개별 타이어 온도 (°C)
+  brakeTempC: number; // 브레이크 디스크 온도 (°C)
+  engineTempC: number; // 파워유닛 냉각/오일 온도 (°C)
+  machineTrouble: MachineTroubleState;
   aquaplaning: number; // 0..1 (수막현상 강도)
   frontWingDamage: number; // 0.0 -> 0.40 cap
   chassisDamage: number; // 0.0 -> 1.0 (Full Race 치명 손상 시 DNF)
@@ -294,6 +371,12 @@ export interface ExternalRaceFactors {
   raceElapsedSec?: number;
   drivingAssist?: DrivingAssistLevel;
   trackWetness?: number;
+  /** 현재 서킷 노면 온도 (°C) */
+  trackTempC?: number;
+  /** 4바퀴 타이어·브레이크·엔진 온도 시뮬레이션 및 그립/마모 반영 여부 */
+  enableThermalModel?: boolean;
+  /** 온도·부하 기반 머신 트러블 발동 여부 */
+  enableMachineTrouble?: boolean;
   /** 퀵/풀 레이스에서 피트 진입 램프 우측 차로를 아스팔트·트랙 내로 허용할지 여부 */
   allowPitEntryLane?: boolean;
   /** 퀄리파잉 세션 트랙 진화(러버링 인)에 따른 그립 보너스 비율 (0.0 ~ 0.03) */
@@ -352,6 +435,12 @@ export class CarPhysics {
   private currentSteerRad = 0;
   private autoShiftCooldown = 0;
   private downshiftBlipTimer = 0;
+  // 온도·머신 트러블 상태 추적 타이머
+  private troubleCooldown = 22;
+  private throttleLiftTimer = 0;
+  private heavyBrakeResetTimer = 0;
+  private highRpmStressSec = 0;
+  private prevDrsRequested = false;
   // 서스펜션 바운스·롤·피치 댐퍼 상태
   private bounceVel = 0;
   private rollVel = 0;
@@ -425,6 +514,11 @@ export class CarPhysics {
       tireDirt: 0,
       dirtyAir: 0,
       trackWetness: 0,
+      trackTempC: 36,
+      wheelTemps: { fl: 72, fr: 72, rl: 72, rr: 72 },
+      brakeTempC: 280,
+      engineTempC: 96,
+      machineTrouble: { kind: 'none', severity: 0, remainingSec: 0, stuckGear: 0 },
       aquaplaning: 0,
       frontWingDamage: 0,
       chassisDamage: 0,
@@ -517,6 +611,10 @@ export class CarPhysics {
     this.state.dirtyAir = 0;
     this.state.trackWetness = 0;
     this.state.aquaplaning = 0;
+    this.initThermalState(this.state.tireCompound, false);
+    this.clearMachineTrouble();
+    this.troubleCooldown = 22;
+    this.prevDrsRequested = false;
     this.state.frontWingDamage = 0;
     this.state.chassisDamage = 0;
     this.state.retired = false;
@@ -584,11 +682,54 @@ export class CarPhysics {
     this.state.gear = 1;
     this.state.rpm = 4200;
     this.prevTrackS = sample.s;
+    this.clearMachineTrouble();
+  }
+
+  /** 컴파운드 블랭킷 온도를 기준으로 4바퀴·브레이크·엔진 온도를 초기화한다. */
+  private initThermalState(compound: TireCompound, inGarage = false): void {
+    const win = TIRE_TEMP_WINDOWS[compound] ?? TIRE_TEMP_WINDOWS.medium;
+    const base = inGarage ? Math.max(24, win.blanket - 8) : win.blanket;
+    this.state.wheelTemps = { fl: base, fr: base, rl: base, rr: base };
+    this.state.brakeTempC = inGarage ? 180 : 280;
+    this.state.engineTempC = inGarage ? 82 : 96;
+  }
+
+  /** 활성화된 머신 트러블 및 관련 리셋 타이머를 즉시 초기화한다. */
+  public clearMachineTrouble(): void {
+    this.state.machineTrouble = { kind: 'none', severity: 0, remainingSec: 0, stuckGear: 0 };
+    this.throttleLiftTimer = 0;
+    this.heavyBrakeResetTimer = 0;
+    this.highRpmStressSec = 0;
+  }
+
+  /** 테스트 또는 이벤트 트리거용으로 특정 머신 트러블을 즉시 발생시킨다. */
+  public triggerMachineTrouble(
+    kind: MachineTroubleKind,
+    durationSec = 10,
+    stuckGear?: number
+  ): void {
+    if (kind === 'none') {
+      this.clearMachineTrouble();
+      return;
+    }
+    const targetGear =
+      kind === 'gearbox_stuck'
+        ? Math.max(1, Math.min(7, stuckGear ?? Math.max(2, Math.min(6, this.state.gear))))
+        : 0;
+    this.state.machineTrouble = {
+      kind,
+      severity: 1.0,
+      remainingSec: Math.max(1, durationSec),
+      stuckGear: targetGear,
+    };
+    this.throttleLiftTimer = 0;
+    this.heavyBrakeResetTimer = 0;
   }
 
   /** 장착 타이어 컴파운드를 변경한다. */
   public setTireCompound(compound: TireCompound): void {
     this.state.tireCompound = compound;
+    this.initThermalState(compound, false);
   }
 
   /** 지정한 타이어 컴파운드와 잔여 수명(새 타이어 1.0 / 중고 0.15~0.99)을 즉시 장착한다. */
@@ -596,6 +737,7 @@ export class CarPhysics {
     this.state.tireCompound = compound;
     this.state.tireLife = Math.max(0.15, Math.min(1.0, life));
     this.state.tireDirt = 0;
+    this.initThermalState(compound, false);
   }
 
   /** 개러지 대기 등 정지 상태의 차량 3D 포즈 및 보간용 이전 좌표를 일괄 세팅한다. */
@@ -651,6 +793,8 @@ export class CarPhysics {
     s.drsActive = false;
     s.drsArmed = false;
     s.aquaplaning = 0;
+    this.initThermalState(s.tireCompound, true);
+    this.clearMachineTrouble();
   }
 
   /** 피트스톱 작업 완료 시 새 타이어를 장착하고 선택적으로 프론트윙을 수리한다. */
@@ -658,6 +802,11 @@ export class CarPhysics {
     this.state.tireCompound = nextCompound;
     this.state.tireLife = 1.0;
     this.state.tireDirt = 0;
+    this.initThermalState(nextCompound, false);
+    this.state.brakeTempC = 260;
+    this.state.engineTempC = 92;
+    this.clearMachineTrouble();
+    this.troubleCooldown = 24;
     if (repairWing) {
       this.state.frontWingDamage = 0;
       this.state.chassisDamage = Math.max(0, this.state.chassisDamage - 0.35);
@@ -818,7 +967,39 @@ export class CarPhysics {
     }
 
     s.slipstream = ext?.slipstream ?? 0;
-    s.drsActive = Boolean(ext?.drsActive);
+    const rawDrsActive = Boolean(ext?.drsActive);
+    const enableThermal = Boolean(ext?.enableThermalModel);
+    const enableTrouble = Boolean(ext?.enableMachineTrouble);
+    const trackTempC = ext?.trackTempC ?? 34;
+    s.trackTempC = trackTempC;
+    this.troubleCooldown = Math.max(0, this.troubleCooldown - dt);
+
+    if (
+      enableTrouble &&
+      !s.retired &&
+      !s.finished &&
+      s.machineTrouble.kind === 'none' &&
+      this.troubleCooldown <= 0 &&
+      (ext?.raceElapsedSec ?? 0) > 18 &&
+      s.lap >= 2 &&
+      rawDrsActive !== this.prevDrsRequested
+    ) {
+      // DRS 플랩 개폐 전환 시 드물게 플랩 작동 불량 또는 개방 고착 트러블 발생
+      if (Math.random() < 0.025) {
+        this.triggerMachineTrouble(
+          rawDrsActive ? 'drs_stuck_closed' : 'drs_stuck_open',
+          rawDrsActive ? 10 : 8
+        );
+      }
+    }
+    this.prevDrsRequested = rawDrsActive;
+
+    s.drsActive =
+      s.machineTrouble.kind === 'drs_stuck_closed'
+        ? false
+        : s.machineTrouble.kind === 'drs_stuck_open'
+          ? true
+          : rawDrsActive;
     s.drsArmed = Boolean(ext?.drsArmed);
 
     if (ext?.holdOnGrid) {
@@ -889,7 +1070,10 @@ export class CarPhysics {
     s.aquaplaning = wetFactors.aquaplaning;
 
     const compoundSpec = TIRE_COMPOUND_SPECS[s.tireCompound];
-    // 타이어 내구도 비례 그립 감소(100%->30%: 1.00->0.78) + 절벽(30% 미만: 0.78->0.58) + 트랙 진화 보너스
+    const thermal = enableThermal
+      ? computeTireThermalFactors(s.wheelTemps, s.tireCompound)
+      : null;
+    // 타이어 내구도 비례 그립 감소(100%->30%: 1.00->0.78) + 절벽(30% 미만: 0.78->0.58) + 온도 창 보정 + 트랙 진화 보너스
     const evoMult = 1 + Math.max(0, Math.min(0.03, ext?.trackEvolutionGripBonus ?? 0));
     const tireLifeGrip = computeTireLifeGrip(s.tireLife);
     const dirtGripMult = 1 - s.tireDirt * 0.14;
@@ -898,10 +1082,12 @@ export class CarPhysics {
       compoundSpec.gripMult *
       dirtGripMult *
       wetFactors.gripMult *
+      (thermal ? thermal.avgGripMult : 1.0) *
       evoMult;
     const frontAeroDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.55 : 1.0;
     const rearStabilityDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.22 : 1.0;
-    const brakeDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.16 : 1.0;
+    const brakeFadeMult = s.machineTrouble.kind === 'brake_fade' ? 0.72 : 1.0;
+    const brakeDamageMult = (ext?.enableDamage ? 1 - s.frontWingDamage * 0.16 : 1.0) * brakeFadeMult;
     const damageCornerMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.28 : 1.0;
 
     // 퀵 레이스(피트스톱 없음)에서는 프론트윙 손상을 서서히 자동 완화, 풀 레이스는 피트 수리 필요
@@ -941,7 +1127,10 @@ export class CarPhysics {
     const preStepRpm = this.computeRpm(s.gear, vForward, input.throttle);
     const rpmNorm = Math.max(0, Math.min(1, (preStepRpm - 4500) / 8800));
     const powerBand = 0.65 + 0.35 * Math.sin(rpmNorm * Math.PI * 0.85);
-    const baseMaxAccel = 16.0 * (1 - 0.32 * speedRatio) * this.accelMult * paceMult;
+    const engineTroubleAccelMult = s.machineTrouble.kind === 'engine_overheat' ? 0.86 : 1.0;
+    const engineTroubleTopMult = s.machineTrouble.kind === 'engine_overheat' ? 0.95 : 1.0;
+    const baseMaxAccel =
+      16.0 * (1 - 0.32 * speedRatio) * this.accelMult * paceMult * engineTroubleAccelMult;
 
     const drsBoostMult = s.drsActive ? 1.08 : 1.0;
     const towBoostMult = 1 + s.slipstream * 0.05;
@@ -1018,7 +1207,8 @@ export class CarPhysics {
       this.topSpeedMult *
       drsBoostMult *
       towBoostMult *
-      paceMult;
+      paceMult *
+      engineTroubleTopMult;
     const effectiveMaxForward =
       ext?.speedCapMps !== undefined && ext.speedCapMps > 0
         ? Math.min(maxForward, ext.speedCapMps)
@@ -1041,6 +1231,13 @@ export class CarPhysics {
     const dirtyAirFrontMult = 1 - dirtyAirLevel * 0.035;
     const downforceLatG = 40.0 + 29.0 * Math.pow(postSpeedRatio, 1.25) * dirtyAirAeroMult;
     const aLatBase = downforceLatG * this.corneringMult * tireGripFactor;
+    const thermalFrontBalance = thermal
+      ? thermal.frontGripMult / Math.max(0.5, thermal.avgGripMult)
+      : 1.0;
+    const thermalRearBalance = thermal
+      ? thermal.rearGripMult / Math.max(0.5, thermal.avgGripMult)
+      : 1.0;
+    const drsOpenCornerRearMult = s.machineTrouble.kind === 'drs_stuck_open' ? 0.84 : 1.0;
     const fyMaxF =
       CAR_MASS *
       (-REAR_AXLE_Z / WHEELBASE) *
@@ -1048,14 +1245,17 @@ export class CarPhysics {
       surfaceMod.frontGrip *
       0.96 *
       frontAeroDamageMult *
-      dirtyAirFrontMult;
+      dirtyAirFrontMult *
+      thermalFrontBalance;
     const fyMaxR =
       CAR_MASS *
       (FRONT_AXLE_Z / WHEELBASE) *
       aLatBase *
       surfaceMod.rearGrip *
       1.12 *
-      rearStabilityDamageMult;
+      rearStabilityDamageMult *
+      thermalRearBalance *
+      drsOpenCornerRearMult;
     const effectiveIz = CAR_IZ / this.corneringAgility;
     const aquaStiffMult = wetFactors.aquaplaning > 0.15 ? 1 - wetFactors.aquaplaning * 0.24 : 1.0;
     const bFront = 8.0 * aquaStiffMult;
@@ -1134,8 +1334,15 @@ export class CarPhysics {
     }
 
     // 4. F1 시퀀셜 기어박스 변속 (종방향 감속 반영 직후 판정해 브레이킹 시 즉각 다운쉬프트)
+    const gearboxStuckAtCurrent =
+      s.machineTrouble.kind === 'gearbox_stuck' && s.gear === s.machineTrouble.stuckGear;
     if (!s.autoGear) {
       if (input.shiftUpPressed && s.gear < 8) {
+        if (gearboxStuckAtCurrent) {
+          // 수동 변속으로 업쉬프트를 직접 시도하면 싱크로 고착을 강제 리셋한다.
+          this.clearMachineTrouble();
+          this.troubleCooldown = 28 + Math.random() * 16;
+        }
         s.gear = s.gear === 0 ? 1 : s.gear + 1;
       }
       if (input.shiftDownPressed && s.gear > -1) {
@@ -1152,13 +1359,15 @@ export class CarPhysics {
     } else {
       if (input.brake > 0.25 && vForward <= 1.0 && input.throttle < 0.1) {
         s.gear = -1;
-      } else if (s.gear === -1 && input.throttle > 0.15) {
+      } else if ((s.gear === -1 || s.gear === 0) && input.throttle > 0.15) {
         s.gear = 1;
       } else if (s.gear >= 1) {
-        const drsGearScale = s.drsActive ? 1.08 : 1.0;
+        // DRS 속도 부스트가 6단 이상에만 적용되므로 업쉬프트 임계치도 6단 이상만 스케일링해 1~5단 고착 버그를 방지한다.
+        const drsGearScale = s.drsActive && s.gear >= 6 ? 1.08 : 1.0;
         if (
+          !gearboxStuckAtCurrent &&
           s.gear < 8 &&
-          vForward > this.getGearTopSpeed(s.gear) * drsGearScale * 0.945 &&
+          vForward > this.getGearTopSpeed(s.gear) * drsGearScale * paceMult * 0.945 &&
           this.autoShiftCooldown <= 0
         ) {
           s.gear++;
@@ -1415,6 +1624,119 @@ export class CarPhysics {
     s.wheelSpinAngle = (s.wheelSpinAngle + (vForward / 0.33) * dt) % (Math.PI * 2);
     s.rpm = this.computeRpm(s.gear, vForward, input.throttle);
 
+    // 4바퀴 타이어·브레이크·파워유닛 온도 시뮬레이션 및 머신 트러블 생애주기 갱신
+    if (enableThermal) {
+      const spdNormThermal = Math.min(1, s.speedMps / 88);
+      // 좌회전(yawRate > 0) 시 우측 바퀴(FR/RR)에 외측 하중 집중, 우회전 시 좌측(FL/RL)에 집중
+      const aLatSigned = vForward * s.yawRate;
+      const rightLoadFactor = aLatSigned >= 0 ? 1.38 : 0.62;
+      const leftLoadFactor = aLatSigned >= 0 ? 0.62 : 1.38;
+      const latHeat = Math.min(42, Math.abs(aLatSigned)) * 0.13;
+      const brakeHeat = input.brake * spdNormThermal * 9.5;
+      const steerSlipHeat = maxFrontSlipAbs * spdNormThermal * 14.0;
+      const driveHeat = input.throttle * spdNormThermal * 8.0 + s.slipRatio * 10.5;
+      const wetMismatchHeat = wetFactors.mismatch && wetness < 0.25 ? 6.5 * spdNormThermal : 0;
+      const coolRate = (0.018 + 0.032 * spdNormThermal + wetness * 0.055) * (1 - s.dirtyAir * 0.25);
+      const ambientWheelTarget = trackTempC + 14;
+
+      const stepWheel = (cur: number, heat: number): number => {
+        const next = cur + (heat - (cur - ambientWheelTarget) * coolRate) * dt;
+        return Math.max(trackTempC, Math.min(145, next));
+      };
+
+      s.wheelTemps.fl = stepWheel(
+        s.wheelTemps.fl,
+        latHeat * leftLoadFactor + brakeHeat + steerSlipHeat + wetMismatchHeat
+      );
+      s.wheelTemps.fr = stepWheel(
+        s.wheelTemps.fr,
+        latHeat * rightLoadFactor + brakeHeat + steerSlipHeat + wetMismatchHeat
+      );
+      s.wheelTemps.rl = stepWheel(
+        s.wheelTemps.rl,
+        latHeat * leftLoadFactor + driveHeat + wetMismatchHeat
+      );
+      s.wheelTemps.rr = stepWheel(
+        s.wheelTemps.rr,
+        latHeat * rightLoadFactor + driveHeat + wetMismatchHeat
+      );
+
+      // 브레이크 디스크 온도: 제동 시 급상승, 직선 주행풍·수분으로 냉각(더티 에어 시 냉각 저하)
+      const brakeHeatGen = input.brake * (145 + 240 * spdNormThermal);
+      const brakeCool =
+        (s.brakeTempC - (trackTempC + 40)) *
+        Math.max(0.02, 0.045 + 0.14 * spdNormThermal + wetness * 0.08 - s.dirtyAir * 0.03);
+      s.brakeTempC = Math.max(
+        trackTempC + 20,
+        Math.min(1050, s.brakeTempC + (brakeHeatGen - brakeCool) * dt)
+      );
+
+      // 파워유닛 온도: 고부하·고RPM·더티 에어 추격 시 상승, 클린 에어 주행 시 냉각
+      const engineHeatGen =
+        (input.throttle * 4.6 + rpmNorm * 3.8) * (1 + s.dirtyAir * 0.58) +
+        Math.max(0, (trackTempC - 30) * 0.14);
+      const engineCool =
+        (s.engineTempC - (trackTempC + 55)) *
+        (0.055 + 0.085 * spdNormThermal * (1 - s.dirtyAir * 0.45));
+      s.engineTempC = Math.max(75, Math.min(140, s.engineTempC + (engineHeatGen - engineCool) * dt));
+    }
+
+    if (!enableTrouble || s.retired || s.finished) {
+      if (s.machineTrouble.kind !== 'none') {
+        this.clearMachineTrouble();
+      }
+    } else if (s.machineTrouble.kind !== 'none') {
+      s.machineTrouble.remainingSec = Math.max(0, s.machineTrouble.remainingSec - dt);
+      let resolved = s.machineTrouble.remainingSec <= 0;
+
+      if (s.machineTrouble.kind === 'gearbox_stuck') {
+        // 스로틀을 잠시 떼면(리프트) 싱크로 재정렬로 기어 고착이 즉시 풀린다.
+        if (input.throttle < 0.18) {
+          this.throttleLiftTimer += dt;
+          if (this.throttleLiftTimer >= 0.35) resolved = true;
+        } else {
+          this.throttleLiftTimer = 0;
+        }
+      } else if (s.machineTrouble.kind === 'brake_fade') {
+        if (s.brakeTempC <= 690) resolved = true;
+      } else if (s.machineTrouble.kind === 'engine_overheat') {
+        if (s.engineTempC <= 112) resolved = true;
+      } else if (s.machineTrouble.kind === 'drs_stuck_open') {
+        // 강한 제동으로 유압 리셋 시 플랩 복구
+        if (input.brake > 0.72) {
+          this.heavyBrakeResetTimer += dt;
+          if (this.heavyBrakeResetTimer >= 0.3) resolved = true;
+        } else {
+          this.heavyBrakeResetTimer = 0;
+        }
+      }
+
+      if (resolved) {
+        this.clearMachineTrouble();
+        this.troubleCooldown = 28 + Math.random() * 16;
+      }
+    } else if (this.troubleCooldown <= 0 && (ext?.raceElapsedSec ?? 0) > 18) {
+      // 1) 과열 누적에 따른 결정적 머신 트러블 트리거
+      if (s.brakeTempC >= 820) {
+        this.triggerMachineTrouble('brake_fade', 12);
+      } else if (s.engineTempC >= 122) {
+        this.triggerMachineTrouble('engine_overheat', 14);
+      } else {
+        // 2) 고RPM 지속 부하 시 기어박스 싱크로 트러블 확률 발동
+        if (rpmNorm > 0.88 && input.throttle > 0.8 && s.gear >= 3 && s.gear <= 6) {
+          this.highRpmStressSec += dt;
+          if (this.highRpmStressSec > 4.0) {
+            const pPerSec = 0.008 + (s.engineTempC > 112 ? 0.012 : 0);
+            if (Math.random() < pPerSec * dt) {
+              this.triggerMachineTrouble('gearbox_stuck', 10, s.gear);
+            }
+          }
+        } else {
+          this.highRpmStressSec = Math.max(0, this.highRpmStressSec - dt * 1.5);
+        }
+      }
+    }
+
     // 이탈 후 타이어 오염(Dirty Tires): 그래블·잔디 주행 시 이물질이 묻고 아스팔트 복귀 후 약 2.5~3초에 걸쳐 세척된다.
     if (s.surface === 'gravel' && s.speedMps > 2) {
       s.tireDirt = Math.min(1.0, s.tireDirt + dt * 1.45);
@@ -1439,6 +1761,7 @@ export class CarPhysics {
         this.tireMgmtMult *
         compoundSpec.wearMult *
         wetFactors.wearMult *
+        (thermal ? thermal.wearMult : 1.0) *
         wearScale *
         loadFactor *
         wingWearMult *

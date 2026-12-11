@@ -1170,6 +1170,8 @@ runSuite('능동 피트 전략 · 마지막 랩 피트 차단 · 완주 후 관�
     rainIntensity: 0,
     cloudCover: 0,
     trackWetness: 0,
+    trackTempC: 36,
+    ambientTempC: 24,
     drsDisabledByWeather: false,
     forecast: {
       nextCondition: null,
@@ -2281,7 +2283,7 @@ runSuite('레드불 링 실주행 퀄리 기록 현실성 & 체커기 차량 비
   let carsAliveAfterZero = 0;
 
   rbQuali.setQualiTimeScale(15);
-  for (let i = 0; i < 1300; i++) {
+  for (let i = 0; i < 2600; i++) {
     rbQuali.step(dt, makeNeutralInput());
     if (rbQuali.phase !== 'QUALIFYING') break;
 
@@ -2698,8 +2700,8 @@ runSuite('시간제 퀄리파잉 근접 레이더 · 체커기 피트 진입 개
   const qEndSess = new RaceSessionManager(imolaSpline, teamsData.teams);
   qEndSess.setupFullRace(team, drv, 'normal', 10, 'medium', 'dry', true);
   qEndSess.setQualiTimeScale(15);
-  // Q1 300초 중 ~278초 경과시켜 출차 완료 직후 타이머가 종료되도록 맞춤
-  for (let i = 0; i < 1112; i++) qEndSess.step(dt, makeNeutralInput());
+  // Q1 600초 중 ~578초 경과시켜 출차 완료 직후 타이머가 종료되도록 맞춤
+  for (let i = 0; i < 2312; i++) qEndSess.step(dt, makeNeutralInput());
   qEndSess.launchPlayerFromGarage();
   for (let i = 0; i < 1400; i++) {
     qEndSess.step(dt, makeNeutralInput());
@@ -3055,8 +3057,8 @@ runSuite('멀티플레이 UDP 포즈 정렬·게스트 충돌/슬립스트림·�
     phase: 'QUALIFYING',
     qualiRound: 1,
     qualiMode: 'TIMED',
-    qualiTimeRemainingSec: 300,
-    qualiTotalDurationSec: 300,
+    qualiTimeRemainingSec: 600,
+    qualiTotalDurationSec: 600,
     carsOnTrackCount: 0,
   };
   qualiGuestSess.applyGuestRaceMeta(qualiRestartMeta);
@@ -3079,9 +3081,268 @@ runSuite('멀티플레이 UDP 포즈 정렬·게스트 충돌/슬립스트림·�
   );
 });
 
+// 23. 퀄리파잉 2배 시간 · DRS 1~5단 기어 고착 버그 수정 · 4바퀴/트랙 온도 · 머신 트러블 검증
+runSuite('퀄리파잉 2배 · DRS 기어 버그 수정 · 온도 모델 · 머신 트러블', () => {
+  const team = teamsData.teams[0];
+  const drv = team.drivers[0];
+  const dt = 1 / 60;
+
+  // 1) 풀 레이스 퀄리파잉 2배 시간 검증 (Q1 600초 / Q2 480초 / Q3 360초)
+  const qDurSess = new RaceSessionManager(imolaSpline, teamsData.teams);
+  qDurSess.setupFullRace(team, drv, 'normal', 12, 'medium', 'dry', true);
+  assert(
+    qDurSess.consumeSnapshot().qualiState.totalDurationSec === 600,
+    `Q1 시간이 600초가 아님: ${qDurSess.consumeSnapshot().qualiState.totalDurationSec}`
+  );
+  // Q1 종료 -> Q2 (480초) -> Q3 (360초) 진행 확인 (P1 기록 부여 후 타이머 경과로 확실한 진출 검증)
+  qDurSess.player.qualiTimeSec = 60.0;
+  qDurSess.setQualiTimeScale(15);
+  for (let i = 0; i < 3200; i++) {
+    qDurSess.step(dt, makeNeutralInput());
+    if (qDurSess.phase === 'QUALI_RESULTS') break;
+  }
+  assert(qDurSess.phase === 'QUALI_RESULTS', `Q1 종료 후 결과 화면 미진입: ${qDurSess.phase}`);
+  qDurSess.proceedFromQualiResults();
+  assert(
+    qDurSess.consumeSnapshot().qualiState.round === 2 &&
+      qDurSess.consumeSnapshot().qualiState.totalDurationSec === 480,
+    `Q2 시간이 480초가 아님: round=${qDurSess.consumeSnapshot().qualiState.round}, dur=${qDurSess.consumeSnapshot().qualiState.totalDurationSec}`
+  );
+  qDurSess.player.qualiTimeSec = 60.0;
+  qDurSess.setQualiTimeScale(15);
+  for (let i = 0; i < 2800; i++) {
+    qDurSess.step(dt, makeNeutralInput());
+    if (qDurSess.phase === 'QUALI_RESULTS') break;
+  }
+  assert(qDurSess.phase === 'QUALI_RESULTS', `Q2 종료 후 결과 화면 미진입: ${qDurSess.phase}`);
+  qDurSess.proceedFromQualiResults();
+  assert(
+    qDurSess.consumeSnapshot().qualiState.round === 3 &&
+      qDurSess.consumeSnapshot().qualiState.totalDurationSec === 360,
+    `Q3 시간이 360초가 아님: round=${qDurSess.consumeSnapshot().qualiState.round}, dur=${qDurSess.consumeSnapshot().qualiState.totalDurationSec}`
+  );
+
+  // 2) DRS 개방 상태에서 1~5단 자동 업쉬프트가 막히지 않는지 검증 (기존 버그 수정)
+  const straightStartS = imolaSpline.totalLength - 110;
+  const drsGearCar = new CarPhysics(imolaSpline);
+  drsGearCar.setCarStats(team.carStats);
+  drsGearCar.placeAtTrackS(straightStartS, 0, 5, 0);
+  drsGearCar.state.autoGear = true;
+  drsGearCar.state.gear = 1;
+  let maxGear = 1;
+  for (let i = 0; i < 540; i++) {
+    const sample = imolaSpline.getSampleAt(drsGearCar.state.splineIndex);
+    const desiredYaw = Math.atan2(sample.tangent.x, sample.tangent.z);
+    const yawErr = Math.atan2(
+      Math.sin(desiredYaw - drsGearCar.state.yaw),
+      Math.cos(desiredYaw - drsGearCar.state.yaw)
+    );
+    const steer = Math.max(
+      -0.5,
+      Math.min(0.5, -yawErr * 1.5 - drsGearCar.state.lateralOffset * 0.04)
+    );
+    drsGearCar.step(dt, makeNeutralInput({ throttle: 1, steer }), {
+      drsActive: true,
+      drsArmed: true,
+      enableTireWear: false,
+      enableDamage: false,
+      trackLimitsEnabled: false,
+      enableThermalModel: false,
+      enableMachineTrouble: false,
+    });
+    if (drsGearCar.state.gear > maxGear) maxGear = drsGearCar.state.gear;
+  }
+  assert(
+    maxGear >= 6,
+    `DRS 개방 시 1~5단 기어 고착 버그 재발: maxGear=${maxGear}, gear=${drsGearCar.state.gear}, spd=${drsGearCar.state.speedMps.toFixed(1)}`
+  );
+
+  // 3) 트랙 온도(이몰라 주간 > 라스베이거스 야간, 우천 하강) 및 4바퀴 비대칭 발열/브레이크 온도 검증
+  const wmTemp = new WeatherManager();
+  wmTemp.reset('dry', 420, 'imola');
+  const imolaDryTemp = wmTemp.getState().trackTempC;
+  wmTemp.reset('dry', 420, 'lasvegas');
+  const vegasDryTemp = wmTemp.getState().trackTempC;
+  wmTemp.reset('wet', 420, 'imola');
+  const imolaWetTemp = wmTemp.getState().trackTempC;
+  assert(
+    imolaDryTemp > vegasDryTemp + 10 && imolaDryTemp > imolaWetTemp + 8,
+    `트랙 온도 차등 이상: imolaDry=${imolaDryTemp.toFixed(1)}, vegasDry=${vegasDryTemp.toFixed(1)}, imolaWet=${imolaWetTemp.toFixed(1)}`
+  );
+
+  const thermCar = new CarPhysics(imolaSpline);
+  thermCar.setCarStats(team.carStats);
+  thermCar.setTireCompound('soft');
+  thermCar.placeAtTrackS(straightStartS, 0, 62, 0);
+  const initBrk = thermCar.state.brakeTempC;
+  // 지속 우조향(우회전 → 좌측 바퀴 FL/RL 외측 하중 집중) + 제동 열 누적 확인
+  for (let i = 0; i < 35; i++) {
+    thermCar.step(dt, makeNeutralInput({ throttle: 0.9, steer: 0.45 }), {
+      trackTempC: 39,
+      enableThermalModel: true,
+      enableMachineTrouble: false,
+      trackLimitsEnabled: false,
+      enableDamage: false,
+    });
+  }
+  assert(
+    thermCar.state.wheelTemps.fl > thermCar.state.wheelTemps.fr + 0.3,
+    `우회전 시 좌측 외측 바퀴 발열 차등 미반영: FL=${thermCar.state.wheelTemps.fl.toFixed(1)}, FR=${thermCar.state.wheelTemps.fr.toFixed(1)}`
+  );
+  thermCar.placeAtTrackS(straightStartS, 0, 75, 0);
+  for (let i = 0; i < 60; i++) {
+    thermCar.step(dt, makeNeutralInput({ brake: 1.0 }), {
+      trackTempC: 39,
+      enableThermalModel: true,
+      enableMachineTrouble: false,
+      trackLimitsEnabled: false,
+      enableDamage: false,
+    });
+  }
+  assert(
+    thermCar.state.brakeTempC > initBrk + 60,
+    `풀 브레이킹 시 브레이크 온도 상승 부족: init=${initBrk}, now=${thermCar.state.brakeTempC.toFixed(1)}`
+  );
+
+  // 4) 머신 트러블 4종 작동 및 플레이어 능동 복구 검증
+  const trCar = new CarPhysics(imolaSpline);
+  trCar.setCarStats(team.carStats);
+  trCar.placeAtTrackS(0, 0, 56, 0);
+  trCar.state.autoGear = true;
+  trCar.state.gear = 4;
+  trCar.triggerMachineTrouble('gearbox_stuck', 12, 4);
+  for (let i = 0; i < 60; i++) {
+    trCar.step(dt, makeNeutralInput({ throttle: 1 }), {
+      enableThermalModel: false,
+      enableMachineTrouble: true,
+      trackLimitsEnabled: false,
+      raceElapsedSec: 40,
+    });
+  }
+  assert(
+    trCar.state.machineTrouble.kind === 'gearbox_stuck' && trCar.state.gear === 4,
+    `기어 고착 트러블 차단 실패: kind=${trCar.state.machineTrouble.kind}, gear=${trCar.state.gear}`
+  );
+  // 스로틀 리프트(0.45초)로 즉시 해제 후 정상 업쉬프트 확인
+  for (let i = 0; i < 28; i++) {
+    trCar.step(dt, makeNeutralInput({ throttle: 0 }), {
+      enableThermalModel: false,
+      enableMachineTrouble: true,
+      trackLimitsEnabled: false,
+      raceElapsedSec: 41,
+    });
+  }
+  assert(
+    trCar.state.machineTrouble.kind === 'none',
+    `스로틀 리프트 기어 고착 복구 실패: kind=${trCar.state.machineTrouble.kind}`
+  );
+
+  // 브레이크 과열(820°C+) -> brake_fade 발동 -> 냉각(<= 690°C) 후 복구 확인
+  const fadeCar = new CarPhysics(imolaSpline);
+  fadeCar.setCarStats(team.carStats);
+  fadeCar.placeAtTrackS(straightStartS, 0, 75, 0);
+  // 초기 22초 보호 쿨다운 소진(랜덤 트러블 간섭 없이 쿨다운만 소진)
+  for (let i = 0; i < 1400; i++) {
+    fadeCar.step(dt, makeNeutralInput({ throttle: 0.7 }), {
+      trackTempC: 38,
+      enableThermalModel: false,
+      enableMachineTrouble: false,
+      trackLimitsEnabled: false,
+      raceElapsedSec: 30 + i * dt,
+    });
+  }
+  fadeCar.state.brakeTempC = 860;
+  fadeCar.step(dt, makeNeutralInput({ throttle: 0.8 }), {
+    trackTempC: 38,
+    enableThermalModel: true,
+    enableMachineTrouble: true,
+    trackLimitsEnabled: false,
+    raceElapsedSec: 60,
+  });
+  assert(
+    fadeCar.state.machineTrouble.kind === 'brake_fade',
+    `브레이크 과열(860°C) 시 brake_fade 자동 트리거 실패: kind=${fadeCar.state.machineTrouble.kind}`
+  );
+  fadeCar.state.brakeTempC = 650;
+  fadeCar.step(dt, makeNeutralInput({ throttle: 0.8 }), {
+    trackTempC: 38,
+    enableThermalModel: true,
+    enableMachineTrouble: true,
+    trackLimitsEnabled: false,
+    raceElapsedSec: 61,
+  });
+  assert(
+    fadeCar.state.machineTrouble.kind === 'none',
+    `브레이크 냉각 후 brake_fade 복구 실패: kind=${fadeCar.state.machineTrouble.kind}`
+  );
+
+  // 파워유닛 과열(122°C+) -> engine_overheat 발동 -> 냉각(<= 112°C) 후 복구 확인
+  const engCar = new CarPhysics(imolaSpline);
+  engCar.setCarStats(team.carStats);
+  engCar.placeAtTrackS(straightStartS, 0, 75, 0);
+  for (let i = 0; i < 1400; i++) {
+    engCar.step(dt, makeNeutralInput({ throttle: 0.7 }), {
+      trackTempC: 38,
+      enableThermalModel: false,
+      enableMachineTrouble: false,
+      trackLimitsEnabled: false,
+      raceElapsedSec: 30 + i * dt,
+    });
+  }
+  engCar.state.engineTempC = 125;
+  engCar.step(dt, makeNeutralInput({ throttle: 0.8 }), {
+    trackTempC: 38,
+    enableThermalModel: true,
+    enableMachineTrouble: true,
+    trackLimitsEnabled: false,
+    raceElapsedSec: 60,
+  });
+  assert(
+    engCar.state.machineTrouble.kind === 'engine_overheat',
+    `파워유닛 과열(125°C) 시 engine_overheat 자동 트리거 실패: kind=${engCar.state.machineTrouble.kind}`
+  );
+  engCar.state.engineTempC = 108;
+  engCar.step(dt, makeNeutralInput({ throttle: 0.8 }), {
+    trackTempC: 38,
+    enableThermalModel: true,
+    enableMachineTrouble: true,
+    trackLimitsEnabled: false,
+    raceElapsedSec: 61,
+  });
+  assert(
+    engCar.state.machineTrouble.kind === 'none',
+    `파워유닛 냉각 후 engine_overheat 복구 실패: kind=${engCar.state.machineTrouble.kind}`
+  );
+
+  // DRS 개방 고착 -> 강한 제동(0.35s)으로 복구 확인
+  trCar.triggerMachineTrouble('drs_stuck_open', 10);
+  trCar.step(dt, makeNeutralInput({ brake: 0 }), {
+    drsActive: false,
+    enableMachineTrouble: true,
+    trackLimitsEnabled: false,
+    raceElapsedSec: 50,
+  });
+  assert(
+    trCar.state.drsActive === true,
+    'drs_stuck_open 상태에서 drsActive 강제 개방 미적용'
+  );
+  for (let i = 0; i < 24; i++) {
+    trCar.step(dt, makeNeutralInput({ brake: 1.0 }), {
+      drsActive: false,
+      enableMachineTrouble: true,
+      trackLimitsEnabled: false,
+      raceElapsedSec: 51,
+    });
+  }
+  assert(
+    trCar.state.machineTrouble.kind === 'none',
+    `강제 제동 후 drs_stuck_open 복구 실패: kind=${trCar.state.machineTrouble.kind}`
+  );
+});
+
 if (failed > 0) {
   console.error(`\n총 ${failed}개 테스트 스위트 실패`);
   process.exitCode = 1;
 } else {
-  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (22/22 PASS)');
+  console.log('\n모든 시뮬레이션 회귀 테스트 통과 (23/23 PASS)');
 }
