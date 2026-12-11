@@ -82,6 +82,53 @@ const WEATHER_LABELS: Record<WeatherCondition, { text: string; short: string; cl
   HEAVY_RAIN: { text: '⛈ 폭우', short: '폭우', cls: 'heavy-rain' },
 };
 
+function lerpRgbHex(
+  a: [number, number, number],
+  b: [number, number, number],
+  t: number
+): string {
+  const u = Math.max(0, Math.min(1, t));
+  const r = Math.round(a[0] + (b[0] - a[0]) * u);
+  const g = Math.round(a[1] + (b[1] - a[1]) * u);
+  const bl = Math.round(a[2] + (b[2] - a[2]) * u);
+  return `rgb(${r}, ${g}, ${bl})`;
+}
+
+/** 타이어 온도(°C)와 컴파운드 적정 창에 따른 연속 열화상 색상 계산 */
+function getTireThermalColor(temp: number, compound: TireCompound): string {
+  const win = TIRE_TEMP_WINDOWS[compound];
+  const blue: [number, number, number] = [56, 189, 248];
+  const green: [number, number, number] = [34, 197, 94];
+  const amber: [number, number, number] = [245, 158, 11];
+  const red: [number, number, number] = [239, 68, 68];
+  if (temp < win.minOpt) {
+    const t = Math.max(0, Math.min(1, (temp - (win.minOpt - 35)) / 35));
+    return lerpRgbHex(blue, green, t);
+  }
+  if (temp <= win.maxOpt) {
+    return 'rgb(34, 197, 94)';
+  }
+  if (temp < win.overheat) {
+    return lerpRgbHex(green, amber, (temp - win.maxOpt) / Math.max(1, win.overheat - win.maxOpt));
+  }
+  return lerpRgbHex(amber, red, (temp - win.overheat) / 14);
+}
+
+/** 브레이크 디스크 온도(°C)에 따른 발열 색상 계산 */
+function getBrakeThermalColor(temp: number): string {
+  if (temp < 300) return '#64748b';
+  if (temp < 620) return lerpRgbHex([100, 116, 139], [245, 158, 11], (temp - 300) / 320);
+  if (temp < 820) return lerpRgbHex([245, 158, 11], [239, 68, 68], (temp - 620) / 200);
+  return '#ff3b30';
+}
+
+/** 파워유닛 온도(°C)에 따른 열화상 색상 계산 */
+function getEngineThermalColor(temp: number): string {
+  if (temp < 107) return lerpRgbHex([56, 189, 248], [34, 197, 94], (temp - 80) / 27);
+  if (temp < 118) return lerpRgbHex([34, 197, 94], [245, 158, 11], (temp - 107) / 11);
+  return lerpRgbHex([245, 158, 11], [239, 68, 68], (temp - 118) / 8);
+}
+
 function formatWeatherBadge(weather: WeatherState): { label: string; cls: string } {
   const meta = WEATHER_LABELS[weather.condition];
   const wetPct = Math.round(weather.trackWetness * 100);
@@ -200,17 +247,32 @@ export class HudController {
     (n) => document.getElementById(`light-pod-${n}`)!
   );
   private readonly quickTelemetryEl = document.getElementById('hud-quick-telemetry')!;
-  private readonly ttFlEl = document.getElementById('hud-tt-fl')!;
-  private readonly ttFrEl = document.getElementById('hud-tt-fr')!;
-  private readonly ttRlEl = document.getElementById('hud-tt-rl')!;
-  private readonly ttRrEl = document.getElementById('hud-tt-rr')!;
   private readonly tireLifeEl = document.getElementById('hud-tire-life')!;
-  private readonly trackTempPillEl = document.getElementById('hud-track-temp-pill')!;
-  private readonly thermalPillEl = document.getElementById('hud-thermal-pill')!;
   private readonly wingStatusEl = document.getElementById('hud-wing-status')!;
   private readonly trackLimitsPillEl = document.getElementById('hud-track-limits-pill')!;
   private readonly penaltyPillEl = document.getElementById('hud-penalty-pill')!;
   private readonly troublePillEl = document.getElementById('hud-trouble-pill')!;
+  // 우측 레이더 상단 F1 차량 부위별 온도 다이어그램 요소
+  private readonly carThermalWrapEl = document.getElementById('hud-car-thermal-wrap')!;
+  private readonly ctTrkEl = document.getElementById('hud-ct-trk')!;
+  private readonly ctWingEl = document.getElementById('hud-ct-wing')!;
+  private readonly ctPuEl = document.getElementById('hud-ct-pu')!;
+  private readonly ctGbxEl = document.getElementById('hud-ct-gbx')!;
+  private readonly ctDrsEl = document.getElementById('hud-ct-drs')!;
+  private readonly ctTireFlEl = document.getElementById('hud-ct-tire-fl')!;
+  private readonly ctTireFrEl = document.getElementById('hud-ct-tire-fr')!;
+  private readonly ctTireRlEl = document.getElementById('hud-ct-tire-rl')!;
+  private readonly ctTireRrEl = document.getElementById('hud-ct-tire-rr')!;
+  private readonly ctBrkFlEl = document.getElementById('hud-ct-brk-fl')!;
+  private readonly ctBrkFrEl = document.getElementById('hud-ct-brk-fr')!;
+  private readonly ctBrkRlEl = document.getElementById('hud-ct-brk-rl')!;
+  private readonly ctBrkRrEl = document.getElementById('hud-ct-brk-rr')!;
+  private readonly ctValFlEl = document.getElementById('hud-ct-val-fl')!;
+  private readonly ctValFrEl = document.getElementById('hud-ct-val-fr')!;
+  private readonly ctValRlEl = document.getElementById('hud-ct-val-rl')!;
+  private readonly ctValRrEl = document.getElementById('hud-ct-val-rr')!;
+  private readonly ctBrkValEl = document.getElementById('hud-ct-brk-val')!;
+  private readonly ctPuValEl = document.getElementById('hud-ct-pu-val')!;
   private readonly radarWrapEl = document.getElementById('hud-proximity-radar-wrap')!;
   private readonly radarCanvas = document.getElementById('hud-proximity-radar') as HTMLCanvasElement;
   private readonly radarCtx = this.radarCanvas.getContext('2d')!;
@@ -1646,7 +1708,79 @@ export class HudController {
       this.updateRaceControlBanner(snapshot);
     }
 
-    // Quick/Full Race Tire / Thermal / Wing / Track Limits / Penalty / Trouble telemetry
+    // 우측 레이더 상단 F1 차량 부위별 온도/상태 다이어그램 갱신
+    const showCarThermal =
+      isQuick &&
+      !inQualiGarage &&
+      !isPodium &&
+      !isSpectate &&
+      (snapshot.phase === 'QUALIFYING' ||
+        snapshot.phase === 'GRID_LIGHTS' ||
+        snapshot.phase === 'RACING');
+    this.carThermalWrapEl.classList.toggle('hidden', !showCarThermal);
+    if (showCarThermal) {
+      const trkC = Math.round(snapshot.weather.trackTempC);
+      this.ctTrkEl.textContent = `TRK ${trkC}°C`;
+      this.ctTrkEl.className = `car-thermal-trk${trkC >= 42 ? ' warm' : trkC <= 20 ? ' cold' : ''}`;
+
+      const updateWheelDiagram = (rectEl: HTMLElement, textEl: HTMLElement, temp: number): void => {
+        rectEl.setAttribute('fill', getTireThermalColor(temp, car.tireCompound));
+        textEl.textContent = `${Math.round(temp)}°`;
+      };
+      updateWheelDiagram(this.ctTireFlEl, this.ctValFlEl, car.wheelTemps.fl);
+      updateWheelDiagram(this.ctTireFrEl, this.ctValFrEl, car.wheelTemps.fr);
+      updateWheelDiagram(this.ctTireRlEl, this.ctValRlEl, car.wheelTemps.rl);
+      updateWheelDiagram(this.ctTireRrEl, this.ctValRrEl, car.wheelTemps.rr);
+
+      const brkC = Math.round(car.brakeTempC);
+      const brkColor = getBrakeThermalColor(car.brakeTempC);
+      this.ctBrkFlEl.setAttribute('fill', brkColor);
+      this.ctBrkFrEl.setAttribute('fill', brkColor);
+      this.ctBrkRlEl.setAttribute('fill', brkColor);
+      this.ctBrkRrEl.setAttribute('fill', brkColor);
+      this.ctBrkFlEl.classList.toggle('ct-fault-pulse', brkC >= 820 || car.machineTrouble.kind === 'brake_fade');
+      this.ctBrkFrEl.classList.toggle('ct-fault-pulse', brkC >= 820 || car.machineTrouble.kind === 'brake_fade');
+      this.ctBrkValEl.textContent = `BRK ${brkC}°`;
+      this.ctBrkValEl.className =
+        brkC >= 820 || car.machineTrouble.kind === 'brake_fade'
+          ? 'danger'
+          : brkC >= 700
+            ? 'warn'
+            : '';
+
+      const engC = Math.round(car.engineTempC);
+      const puColor = getEngineThermalColor(car.engineTempC);
+      this.ctPuEl.setAttribute('fill', puColor);
+      this.ctPuEl.classList.toggle('ct-fault-pulse', engC >= 122 || car.machineTrouble.kind === 'engine_overheat');
+      this.ctPuValEl.textContent = `PU ${engC}°`;
+      this.ctPuValEl.className =
+        engC >= 122 || car.machineTrouble.kind === 'engine_overheat'
+          ? 'danger'
+          : engC >= 114
+            ? 'warn'
+            : '';
+
+      const gbxFault = car.machineTrouble.kind === 'gearbox_stuck';
+      this.ctGbxEl.setAttribute('fill', gbxFault ? '#ef4444' : '#475569');
+      this.ctGbxEl.classList.toggle('ct-fault-pulse', gbxFault);
+
+      const wingRatio = Math.min(1, car.frontWingDamage / 0.4);
+      this.ctWingEl.setAttribute(
+        'fill',
+        car.retired || wingRatio >= 0.5 ? '#ef4444' : wingRatio > 0.05 ? '#f59e0b' : '#22c55e'
+      );
+
+      const drsFault =
+        car.machineTrouble.kind === 'drs_stuck_open' ||
+        car.machineTrouble.kind === 'drs_stuck_closed';
+      this.ctDrsEl.setAttribute(
+        'fill',
+        drsFault ? '#ef4444' : car.drsActive ? '#22d3ee' : '#475569'
+      );
+      this.ctDrsEl.classList.toggle('ct-fault-pulse', drsFault);
+    }
+
+    // Quick/Full Race Tire / Wing / Track Limits / Penalty / Trouble telemetry
     const showQuickTel =
       isQuick &&
       (snapshot.phase === 'QUALIFYING' ||
@@ -1654,40 +1788,6 @@ export class HudController {
         snapshot.phase === 'RACING');
     this.quickTelemetryEl.classList.toggle('hidden', !showQuickTel);
     if (showQuickTel) {
-      const win = TIRE_TEMP_WINDOWS[car.tireCompound];
-      const setWheelCell = (el: HTMLElement, code: string, temp: number): void => {
-        const rounded = Math.round(temp);
-        el.textContent = `${code} ${rounded}°`;
-        const cls =
-          temp < win.minOpt
-            ? 'cold'
-            : temp <= win.maxOpt
-              ? 'opt'
-              : temp < win.overheat
-                ? 'warm'
-                : 'hot';
-        el.className = `tt-cell ${cls}`;
-      };
-      setWheelCell(this.ttFlEl, 'FL', car.wheelTemps.fl);
-      setWheelCell(this.ttFrEl, 'FR', car.wheelTemps.fr);
-      setWheelCell(this.ttRlEl, 'RL', car.wheelTemps.rl);
-      setWheelCell(this.ttRrEl, 'RR', car.wheelTemps.rr);
-
-      const trkC = Math.round(snapshot.weather.trackTempC);
-      this.trackTempPillEl.textContent = `TRK ${trkC}°C`;
-      this.trackTempPillEl.className = `qt-pill${trkC >= 42 ? ' warn' : trkC <= 20 ? ' caution' : ''}`;
-
-      const brkC = Math.round(car.brakeTempC);
-      const engC = Math.round(car.engineTempC);
-      this.thermalPillEl.textContent = `BRK ${brkC}° · PU ${engC}°`;
-      this.thermalPillEl.className = `qt-pill${
-        brkC >= 820 || engC >= 122
-          ? ' danger'
-          : brkC >= 700 || engC >= 114
-            ? ' warn'
-            : ''
-      }`;
-
       const tr = car.machineTrouble;
       if (tr.kind !== 'none') {
         const rem = Math.max(0, Math.ceil(tr.remainingSec));

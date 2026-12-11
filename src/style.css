@@ -2040,47 +2040,6 @@ body,
   margin-top: 8px;
 }
 
-.tire-temps-grid {
-  display: grid;
-  grid-template-columns: repeat(2, auto);
-  gap: 2px 4px;
-  padding: 2px 5px;
-  border-radius: 5px;
-  background: rgba(15, 23, 42, 0.72);
-  border: 1px solid rgba(148, 163, 184, 0.25);
-}
-
-.tt-cell {
-  font-size: 9px;
-  font-weight: 800;
-  font-family: ui-monospace, Menlo, monospace;
-  padding: 1px 4px;
-  border-radius: 3px;
-  line-height: 1.15;
-  background: rgba(255, 255, 255, 0.08);
-  color: #cbd5e1;
-}
-
-.tt-cell.cold {
-  background: rgba(56, 189, 248, 0.22);
-  color: #7dd3fc;
-}
-
-.tt-cell.opt {
-  background: rgba(34, 197, 94, 0.24);
-  color: #86efac;
-}
-
-.tt-cell.warm {
-  background: rgba(245, 158, 11, 0.26);
-  color: #fcd34d;
-}
-
-.tt-cell.hot {
-  background: rgba(239, 68, 68, 0.34);
-  color: #fca5a5;
-}
-
 .qt-pill {
   font-size: 10px;
   font-weight: 800;
@@ -2122,6 +2081,107 @@ body,
   50% {
     box-shadow: 0 0 10px rgba(239, 68, 68, 0.65);
   }
+}
+
+/* 우측 레이더 상단 F1 차량 부위별 온도 다이어그램 */
+.car-thermal-wrap {
+  position: absolute;
+  right: 14px;
+  bottom: 154px;
+  width: 132px;
+  padding: 6px 7px;
+  border-radius: 10px;
+  background: rgba(9, 13, 24, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+  z-index: 11;
+}
+
+.car-thermal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 3px;
+}
+
+.car-thermal-title {
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #94a3b8;
+}
+
+.car-thermal-trk {
+  font-size: 9px;
+  font-weight: 800;
+  font-family: ui-monospace, Menlo, monospace;
+  color: #cbd5e1;
+}
+
+.car-thermal-trk.warm {
+  color: #fcd34d;
+}
+
+.car-thermal-trk.cold {
+  color: #7dd3fc;
+}
+
+.car-thermal-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.ct-tire-val {
+  font-size: 8.5px;
+  font-weight: 900;
+  font-family: ui-monospace, Menlo, monospace;
+  fill: #f8fafc;
+  paint-order: stroke;
+  stroke: rgba(2, 6, 23, 0.85);
+  stroke-width: 2.2px;
+}
+
+.ct-inner-lbl {
+  font-size: 6.8px;
+  font-weight: 800;
+  font-family: ui-monospace, Menlo, monospace;
+  fill: #f8fafc;
+  letter-spacing: 0.03em;
+}
+
+.ct-fault-pulse {
+  animation: ctFaultPulse 0.9s ease-in-out infinite;
+}
+
+@keyframes ctFaultPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
+.car-thermal-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 3px;
+  font-size: 9px;
+  font-weight: 800;
+  font-family: ui-monospace, Menlo, monospace;
+  color: #cbd5e1;
+}
+
+.car-thermal-foot .warn {
+  color: #fcd34d;
+}
+
+.car-thermal-foot .danger {
+  color: #fca5a5;
 }
 
 /* F1/ACC 스타일 우측 하단 근접 차량 레이더 (레이스 중 상시 표시) */

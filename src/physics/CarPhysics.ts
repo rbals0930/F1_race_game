@@ -1086,8 +1086,16 @@ export class CarPhysics {
       evoMult;
     const frontAeroDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.55 : 1.0;
     const rearStabilityDamageMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.22 : 1.0;
+    const brakeTempMult = enableThermal
+      ? s.brakeTempC < 260
+        ? 1 - 0.08 * Math.max(0, Math.min(1, (260 - s.brakeTempC) / 100))
+        : s.brakeTempC > 760 && s.brakeTempC < 820
+          ? 1 - 0.12 * Math.max(0, Math.min(1, (s.brakeTempC - 760) / 60))
+          : 1.0
+      : 1.0;
     const brakeFadeMult = s.machineTrouble.kind === 'brake_fade' ? 0.72 : 1.0;
-    const brakeDamageMult = (ext?.enableDamage ? 1 - s.frontWingDamage * 0.16 : 1.0) * brakeFadeMult;
+    const brakeDamageMult =
+      (ext?.enableDamage ? 1 - s.frontWingDamage * 0.16 : 1.0) * brakeFadeMult * brakeTempMult;
     const damageCornerMult = ext?.enableDamage ? 1 - s.frontWingDamage * 0.28 : 1.0;
 
     // 퀵 레이스(피트스톱 없음)에서는 프론트윙 손상을 서서히 자동 완화, 풀 레이스는 피트 수리 필요
@@ -1629,15 +1637,23 @@ export class CarPhysics {
       const spdNormThermal = Math.min(1, s.speedMps / 88);
       // 좌회전(yawRate > 0) 시 우측 바퀴(FR/RR)에 외측 하중 집중, 우회전 시 좌측(FL/RL)에 집중
       const aLatSigned = vForward * s.yawRate;
-      const rightLoadFactor = aLatSigned >= 0 ? 1.38 : 0.62;
-      const leftLoadFactor = aLatSigned >= 0 ? 0.62 : 1.38;
-      const latHeat = Math.min(42, Math.abs(aLatSigned)) * 0.13;
-      const brakeHeat = input.brake * spdNormThermal * 9.5;
-      const steerSlipHeat = maxFrontSlipAbs * spdNormThermal * 14.0;
-      const driveHeat = input.throttle * spdNormThermal * 8.0 + s.slipRatio * 10.5;
-      const wetMismatchHeat = wetFactors.mismatch && wetness < 0.25 ? 6.5 * spdNormThermal : 0;
-      const coolRate = (0.018 + 0.032 * spdNormThermal + wetness * 0.055) * (1 - s.dirtyAir * 0.25);
-      const ambientWheelTarget = trackTempC + 14;
+      const rightLoadFactor = aLatSigned >= 0 ? 1.32 : 0.68;
+      const leftLoadFactor = aLatSigned >= 0 ? 0.68 : 1.32;
+      const latHeat = Math.min(42, Math.abs(aLatSigned)) * 0.052;
+      const brakeLoadHeat = input.brake * spdNormThermal * 2.0;
+      // 카본 브레이크 디스크 열이 림을 통해 전륜 타이어로 전도되는 실제 F1 현상 반영
+      const brakeRimHeat = Math.max(0, (s.brakeTempC - 300) / 500) * 0.72;
+      const steerSlipHeat = Math.min(0.45, maxFrontSlipAbs) * spdNormThermal * 7.0;
+      const frontRollingHeat = 0.38 * spdNormThermal;
+      // 고속 직선 풀스로틀은 휠스핀이 없으므로 저속 고토크 가속·실제 슬립 구간에만 후륜 발열을 집중한다.
+      const lowSpeedTorqueFactor = Math.max(0.16, 1 - 0.78 * spdNormThermal);
+      const driveHeat =
+        input.throttle * lowSpeedTorqueFactor * 1.15 +
+        s.slipRatio * (2.6 + 3.8 * spdNormThermal) +
+        0.42 * spdNormThermal;
+      const wetMismatchHeat = wetFactors.mismatch && wetness < 0.25 ? 2.4 * spdNormThermal : 0;
+      const coolRate = (0.014 + 0.03 * spdNormThermal + wetness * 0.055) * (1 - s.dirtyAir * 0.24);
+      const ambientWheelTarget = trackTempC + 20 * (1 - wetness * 0.55);
 
       const stepWheel = (cur: number, heat: number): number => {
         const next = cur + (heat - (cur - ambientWheelTarget) * coolRate) * dt;
@@ -1646,11 +1662,11 @@ export class CarPhysics {
 
       s.wheelTemps.fl = stepWheel(
         s.wheelTemps.fl,
-        latHeat * leftLoadFactor + brakeHeat + steerSlipHeat + wetMismatchHeat
+        latHeat * leftLoadFactor + brakeLoadHeat + brakeRimHeat + steerSlipHeat + frontRollingHeat + wetMismatchHeat
       );
       s.wheelTemps.fr = stepWheel(
         s.wheelTemps.fr,
-        latHeat * rightLoadFactor + brakeHeat + steerSlipHeat + wetMismatchHeat
+        latHeat * rightLoadFactor + brakeLoadHeat + brakeRimHeat + steerSlipHeat + frontRollingHeat + wetMismatchHeat
       );
       s.wheelTemps.rl = stepWheel(
         s.wheelTemps.rl,
@@ -1671,14 +1687,15 @@ export class CarPhysics {
         Math.min(1050, s.brakeTempC + (brakeHeatGen - brakeCool) * dt)
       );
 
-      // 파워유닛 온도: 고부하·고RPM·더티 에어 추격 시 상승, 클린 에어 주행 시 냉각
+      // 파워유닛 온도: 클린 에어 풀스로틀 ~105°C 평형 유지, 앞차 더티 에어 장시간 추격 시에만 122°C+ 과열
+      const engineAmbientTarget = trackTempC + 44;
       const engineHeatGen =
-        (input.throttle * 4.6 + rpmNorm * 3.8) * (1 + s.dirtyAir * 0.58) +
-        Math.max(0, (trackTempC - 30) * 0.14);
+        (input.throttle * 1.9 + rpmNorm * 1.45) * (1 + s.dirtyAir * 0.52) +
+        Math.max(0, (trackTempC - 32) * 0.06);
       const engineCool =
-        (s.engineTempC - (trackTempC + 55)) *
-        (0.055 + 0.085 * spdNormThermal * (1 - s.dirtyAir * 0.45));
-      s.engineTempC = Math.max(75, Math.min(140, s.engineTempC + (engineHeatGen - engineCool) * dt));
+        (s.engineTempC - engineAmbientTarget) *
+        (0.055 + 0.115 * spdNormThermal * (1 - s.dirtyAir * 0.58) + wetness * 0.02);
+      s.engineTempC = Math.max(72, Math.min(140, s.engineTempC + (engineHeatGen - engineCool) * dt));
     }
 
     if (!enableTrouble || s.retired || s.finished) {

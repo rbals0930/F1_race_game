@@ -637,7 +637,119 @@
           </div>
         </div>
 
-        <!-- Bottom-Right: Proximity Radar & Bottom-Center: Compact Telemetry Cluster -->
+        <!-- Bottom-Right: Car Thermal Diagram (above Radar) & Proximity Radar -->
+        <div class="car-thermal-wrap hidden" id="hud-car-thermal-wrap">
+          <div class="car-thermal-head">
+            <span class="car-thermal-title">CAR THERMAL</span>
+            <span class="car-thermal-trk" id="hud-ct-trk">TRK 36°C</span>
+          </div>
+          <svg
+            class="car-thermal-svg"
+            viewBox="0 0 124 148"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-label="차량 부위별 온도"
+          >
+            <!-- 서스펜션 암 & 차체 베이스 실루엣 -->
+            <g stroke="rgba(148, 163, 184, 0.45)" stroke-width="1.8" stroke-linecap="round">
+              <line x1="33" y1="36" x2="55" y2="33" />
+              <line x1="33" y1="44" x2="55" y2="41" />
+              <line x1="91" y1="36" x2="69" y2="33" />
+              <line x1="91" y1="44" x2="69" y2="41" />
+              <line x1="35" y1="110" x2="53" y2="108" />
+              <line x1="35" y1="118" x2="53" y2="118" />
+              <line x1="89" y1="110" x2="71" y2="108" />
+              <line x1="89" y1="118" x2="71" y2="118" />
+            </g>
+
+            <!-- 프론트 윙 -->
+            <path
+              id="hud-ct-wing"
+              d="M16 11 C38 7, 86 7, 108 11 L105 19 C84 16, 40 16, 19 19 Z"
+              fill="#22c55e"
+              fill-opacity="0.72"
+              stroke="rgba(226, 232, 240, 0.45)"
+              stroke-width="1"
+            />
+
+            <!-- 노즈 · 모노코크 · 사이드포드 · 엔진 커버 -->
+            <path
+              d="M57 14 L67 14 L70 46 L81 56 L80 96 L71 124 L53 124 L44 96 L43 56 L54 46 Z"
+              fill="rgba(30, 41, 59, 0.92)"
+              stroke="rgba(148, 163, 184, 0.52)"
+              stroke-width="1.1"
+            />
+            <!-- 콕핏 & 헤일로 -->
+            <ellipse cx="62" cy="59" rx="5.5" ry="9" fill="rgba(2, 6, 23, 0.9)" stroke="rgba(148, 163, 184, 0.45)" stroke-width="0.9" />
+
+            <!-- 중앙 파워유닛(PU) 코어 -->
+            <rect
+              id="hud-ct-pu"
+              x="53"
+              y="73"
+              width="18"
+              height="27"
+              rx="4"
+              fill="#22c55e"
+              fill-opacity="0.82"
+              stroke="rgba(248, 250, 252, 0.4)"
+              stroke-width="0.9"
+            />
+            <text x="62" y="90" text-anchor="middle" class="ct-inner-lbl">PU</text>
+
+            <!-- 리어 기어박스(GBX) -->
+            <rect
+              id="hud-ct-gbx"
+              x="55"
+              y="104"
+              width="14"
+              height="18"
+              rx="3"
+              fill="#475569"
+              fill-opacity="0.88"
+              stroke="rgba(248, 250, 252, 0.35)"
+              stroke-width="0.9"
+            />
+            <text x="62" y="116" text-anchor="middle" class="ct-inner-lbl">GBX</text>
+
+            <!-- 리어 윙 / DRS -->
+            <rect
+              id="hud-ct-drs"
+              x="29"
+              y="131"
+              width="66"
+              height="10"
+              rx="2.5"
+              fill="#475569"
+              fill-opacity="0.82"
+              stroke="rgba(226, 232, 240, 0.45)"
+              stroke-width="1"
+            />
+            <text x="62" y="139" text-anchor="middle" class="ct-inner-lbl">DRS</text>
+
+            <!-- 4바퀴 타이어 (FL / FR / RL / RR) -->
+            <rect id="hud-ct-tire-fl" x="11" y="27" width="21" height="27" rx="4.5" fill="#22c55e" stroke="rgba(255,255,255,0.45)" stroke-width="1" />
+            <rect id="hud-ct-tire-fr" x="92" y="27" width="21" height="27" rx="4.5" fill="#22c55e" stroke="rgba(255,255,255,0.45)" stroke-width="1" />
+            <rect id="hud-ct-tire-rl" x="9" y="99" width="24" height="29" rx="4.5" fill="#22c55e" stroke="rgba(255,255,255,0.45)" stroke-width="1" />
+            <rect id="hud-ct-tire-rr" x="91" y="99" width="24" height="29" rx="4.5" fill="#22c55e" stroke="rgba(255,255,255,0.45)" stroke-width="1" />
+
+            <!-- 4륜 브레이크 디스크 허브 -->
+            <rect id="hud-ct-brk-fl" x="33" y="34" width="5" height="13" rx="1.8" fill="#64748b" />
+            <rect id="hud-ct-brk-fr" x="86" y="34" width="5" height="13" rx="1.8" fill="#64748b" />
+            <rect id="hud-ct-brk-rl" x="34" y="107" width="5" height="13" rx="1.8" fill="#64748b" />
+            <rect id="hud-ct-brk-rr" x="85" y="107" width="5" height="13" rx="1.8" fill="#64748b" />
+
+            <!-- 타이어 온도 수치 -->
+            <text id="hud-ct-val-fl" x="21.5" y="44" text-anchor="middle" class="ct-tire-val">72°</text>
+            <text id="hud-ct-val-fr" x="102.5" y="44" text-anchor="middle" class="ct-tire-val">72°</text>
+            <text id="hud-ct-val-rl" x="21" y="117" text-anchor="middle" class="ct-tire-val">72°</text>
+            <text id="hud-ct-val-rr" x="103" y="117" text-anchor="middle" class="ct-tire-val">72°</text>
+          </svg>
+          <div class="car-thermal-foot">
+            <span id="hud-ct-brk-val">BRK 280°</span>
+            <span id="hud-ct-pu-val">PU 96°</span>
+          </div>
+        </div>
+
         <div class="proximity-radar-wrap hidden" id="hud-proximity-radar-wrap">
           <canvas id="hud-proximity-radar" width="156" height="156"></canvas>
         </div>
@@ -672,15 +784,7 @@
           </div>
 
           <div class="quick-telemetry hidden" id="hud-quick-telemetry">
-            <div class="tire-temps-grid" id="hud-tire-temps" title="4바퀴 타이어 온도 (°C)">
-              <span class="tt-cell" id="hud-tt-fl">FL 72°</span>
-              <span class="tt-cell" id="hud-tt-fr">FR 72°</span>
-              <span class="tt-cell" id="hud-tt-rl">RL 72°</span>
-              <span class="tt-cell" id="hud-tt-rr">RR 72°</span>
-            </div>
             <span class="qt-pill" id="hud-tire-life">TIRE 100%</span>
-            <span class="qt-pill" id="hud-track-temp-pill">TRK 36°C</span>
-            <span class="qt-pill" id="hud-thermal-pill">BRK 280° · PU 96°</span>
             <span class="qt-pill" id="hud-wing-status">WING OK</span>
             <span class="qt-pill" id="hud-track-limits-pill">TL 0/4</span>
             <span class="qt-pill" id="hud-penalty-pill">PEN +0s</span>

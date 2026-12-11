@@ -3204,6 +3204,62 @@ runSuite('퀄리파잉 2배 · DRS 기어 버그 수정 · 온도 모델 · 머�
     `풀 브레이킹 시 브레이크 온도 상승 부족: init=${initBrk}, now=${thermCar.state.brakeTempC.toFixed(1)}`
   );
 
+  // 고속 직선 풀스로틀 시 과열 폭주 없이 주행풍 냉각되는지 검증
+  thermCar.placeAtTrackS(straightStartS, 0, 75, 0);
+  thermCar.state.wheelTemps = { fl: 105, fr: 105, rl: 105, rr: 105 };
+  for (let i = 0; i < 120; i++) {
+    const sample = imolaSpline.getSampleAt(thermCar.state.splineIndex);
+    const desiredYaw = Math.atan2(sample.tangent.x, sample.tangent.z);
+    const yawErr = Math.atan2(
+      Math.sin(desiredYaw - thermCar.state.yaw),
+      Math.cos(desiredYaw - thermCar.state.yaw)
+    );
+    const steer = Math.max(
+      -0.3,
+      Math.min(0.3, -yawErr * 1.5 - thermCar.state.lateralOffset * 0.04)
+    );
+    thermCar.step(dt, makeNeutralInput({ throttle: 1, steer }), {
+      trackTempC: 39,
+      enableThermalModel: true,
+      enableMachineTrouble: false,
+      trackLimitsEnabled: false,
+      enableDamage: false,
+    });
+  }
+  assert(
+    thermCar.state.wheelTemps.fl < 105 &&
+      thermCar.state.wheelTemps.fr < 105 &&
+      thermCar.state.wheelTemps.rl < 105 &&
+      thermCar.state.wheelTemps.rr < 105,
+    `고속 직선 주행 중 타이어 냉각 실패(과열 폭주): FL=${thermCar.state.wheelTemps.fl.toFixed(1)}, RL=${thermCar.state.wheelTemps.rl.toFixed(1)}`
+  );
+
+  // 블랭킷(72°C) 출발 후 5초 가속 시 급격한 과열(110°C+) 없이 점진 워밍업 범위 유지 확인
+  thermCar.placeAtTrackS(straightStartS, 0, 20, 0);
+  for (let i = 0; i < 300; i++) {
+    const sample = imolaSpline.getSampleAt(thermCar.state.splineIndex);
+    const desiredYaw = Math.atan2(sample.tangent.x, sample.tangent.z);
+    const yawErr = Math.atan2(
+      Math.sin(desiredYaw - thermCar.state.yaw),
+      Math.cos(desiredYaw - thermCar.state.yaw)
+    );
+    const steer = Math.max(
+      -0.3,
+      Math.min(0.3, -yawErr * 1.5 - thermCar.state.lateralOffset * 0.04)
+    );
+    thermCar.step(dt, makeNeutralInput({ throttle: 1, steer }), {
+      trackTempC: 39,
+      enableThermalModel: true,
+      enableMachineTrouble: false,
+      trackLimitsEnabled: false,
+      enableDamage: false,
+    });
+  }
+  assert(
+    thermCar.state.wheelTemps.rl <= 85 && thermCar.state.wheelTemps.fl <= 85,
+    `블랭킷 출발 후 5초 내 비정상 급과열 발생: FL=${thermCar.state.wheelTemps.fl.toFixed(1)}, RL=${thermCar.state.wheelTemps.rl.toFixed(1)}`
+  );
+
   // 4) 머신 트러블 4종 작동 및 플레이어 능동 복구 검증
   const trCar = new CarPhysics(imolaSpline);
   trCar.setCarStats(team.carStats);
@@ -3337,6 +3393,71 @@ runSuite('퀄리파잉 2배 · DRS 기어 버그 수정 · 온도 모델 · 머�
   assert(
     trCar.state.machineTrouble.kind === 'none',
     `강제 제동 후 drs_stuck_open 복구 실패: kind=${trCar.state.machineTrouble.kind}`
+  );
+
+  // 5) 파워유닛 열평형: 클린 에어 장시간 주행 시 비과열(<114°C), 더티 에어 추격 시 과열→클린 에어 냉각 복구 확인
+  const puCar = new CarPhysics(imolaSpline);
+  puCar.setCarStats(team.carStats);
+  puCar.placeAtTrackS(straightStartS, 0, 72, 0);
+  const puAi = new AiDriver(imolaSpline, team, drv);
+
+  // 1) 클린 에어(slipstream=0)로 25초 실트랙 주행 -> 과열(114°C+) 없이 안정 평형 유지
+  for (let i = 0; i < 1500; i++) {
+    const aiIn = puAi.computeInput(dt, puCar.state, [], 'hard', false, false, 0);
+    puCar.step(dt, aiIn, {
+      slipstream: 0,
+      trackTempC: 39,
+      enableThermalModel: true,
+      enableMachineTrouble: true,
+      trackLimitsEnabled: false,
+      enableDamage: false,
+      raceElapsedSec: 25 + i * dt,
+    });
+  }
+  assert(
+    puCar.state.engineTempC < 114 && puCar.state.machineTrouble.kind !== 'engine_overheat',
+    `클린 에어 주행 중 엔진 비정상 과열 발생: engineTempC=${puCar.state.engineTempC.toFixed(1)}, trouble=${puCar.state.machineTrouble.kind}`
+  );
+
+  // 2) 앞차 더티 에어(slipstream=0.95) 장시간 추격 -> engine_overheat 발동 -> 클린 에어 복귀 시 10초 내 냉각 복구
+  let sawPuOverheat = false;
+  for (let i = 0; i < 1800; i++) {
+    const aiIn = puAi.computeInput(dt, puCar.state, [], 'hard', false, false, 0);
+    puCar.step(dt, aiIn, {
+      slipstream: 0.95,
+      trackTempC: 39,
+      enableThermalModel: true,
+      enableMachineTrouble: true,
+      trackLimitsEnabled: false,
+      enableDamage: false,
+      raceElapsedSec: 55 + i * dt,
+    });
+    if (puCar.state.machineTrouble.kind === 'engine_overheat') {
+      sawPuOverheat = true;
+      break;
+    }
+  }
+  assert(
+    sawPuOverheat,
+    `더티 에어 추격 중 engine_overheat 미발동: engineTempC=${puCar.state.engineTempC.toFixed(1)}, trouble=${puCar.state.machineTrouble.kind}`
+  );
+
+  for (let i = 0; i < 600; i++) {
+    const aiIn = puAi.computeInput(dt, puCar.state, [], 'hard', false, false, 0);
+    puCar.step(dt, aiIn, {
+      slipstream: 0,
+      trackTempC: 39,
+      enableThermalModel: true,
+      enableMachineTrouble: true,
+      trackLimitsEnabled: false,
+      enableDamage: false,
+      raceElapsedSec: 90 + i * dt,
+    });
+    if (puCar.state.machineTrouble.kind === 'none') break;
+  }
+  assert(
+    puCar.state.engineTempC <= 112 && puCar.state.machineTrouble.kind === 'none',
+    `클린 에어 복귀 후 파워유닛 냉각 복구 실패: engineTempC=${puCar.state.engineTempC.toFixed(1)}, trouble=${puCar.state.machineTrouble.kind}`
   );
 });
 
